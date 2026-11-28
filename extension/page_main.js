@@ -7,8 +7,8 @@
         return;
     }
 
-    const SCRIPT_VERSION = 'v5.7.0';
-    const SCRIPT_BUILD = '5.7.0-r7';
+    const SCRIPT_VERSION = 'v5.8.0';
+    const SCRIPT_BUILD = '5.8.0-r1';
 
     function bootGenshinHelper() {
     if (window.__gh_booted_build === SCRIPT_BUILD) return;
@@ -630,7 +630,7 @@
     }
 
     function setLog(msg, color) {
-        console.log('[Genshin Helper v5.7.0]', msg);
+        console.log('[Genshin Helper v5.8.0]', msg);
         if (document.hidden) {
             return;
         }
@@ -707,12 +707,12 @@
                 gap: 8px;
                 max-width: min(480px, calc(100vw - 32px));
                 padding: 7px 14px;
-                border-radius: 999px;
-                background: rgba(15, 23, 42, 0.90);
+                border-radius: 10px;
+                background: rgba(26, 30, 40, 0.94);
                 backdrop-filter: blur(12px);
-                border: 1px solid rgba(56, 189, 248, 0.35);
-                box-shadow: 0 10px 26px rgba(2, 6, 23, 0.55);
-                color: #ECEFF4;
+                border: 1px solid rgba(211, 188, 142, 0.48);
+                box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.14), 0 10px 26px rgba(8, 10, 16, 0.62);
+                color: #F2ECE0;
                 font-size: 12px;
                 font-weight: 500;
                 line-height: 1.3;
@@ -730,9 +730,10 @@
             #gh-mini-toast-dot {
                 width: 8px;
                 height: 8px;
-                border-radius: 50%;
+                border-radius: 2px;
+                transform: rotate(45deg);
                 flex-shrink: 0;
-                background: #38bdf8;
+                background: #D3BC8E;
             }
             #gh-mini-toast-text {
                 white-space: nowrap;
@@ -753,10 +754,10 @@
                 height: 36px;
                 padding: 0 16px 0 13px;
                 border-radius: 999px;
-                background: rgba(11, 15, 25, 0.94);
-                border: 1px solid rgba(56, 189, 248, 0.5);
-                box-shadow: 0 10px 28px rgba(2, 6, 23, 0.6);
-                color: #BAE6FD;
+                background: rgba(26, 30, 40, 0.95);
+                border: 1px solid rgba(211, 188, 142, 0.52);
+                box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.14), 0 10px 28px rgba(8, 10, 16, 0.65);
+                color: #F2ECE0;
                 font-size: 12px;
                 font-weight: 600;
                 line-height: 1;
@@ -771,7 +772,7 @@
                 width: 16px;
                 height: 16px;
                 flex-shrink: 0;
-                color: #38bdf8;
+                color: #D3BC8E;
             }
             #gh-recenter-btn.gh-recenter-visible {
                 opacity: 1;
@@ -779,15 +780,15 @@
                 transform: translateX(-50%) translateY(0);
             }
             #gh-recenter-btn:hover {
-                background: rgba(3, 105, 161, 0.55);
-                border-color: #38bdf8;
-                color: #ECEFF4;
+                background: rgba(43, 50, 68, 0.96);
+                border-color: #DFC48C;
+                color: #FFF8EA;
             }
             #gh-recenter-btn:hover svg {
-                color: #ECEFF4;
+                color: #DFC48C;
             }
             #gh-recenter-btn:focus-visible {
-                outline: 2px solid #38bdf8;
+                outline: 2px solid #D3BC8E;
                 outline-offset: 3px;
             }
             #gh-recenter-btn:active {
@@ -818,9 +819,9 @@
                 height: 28px;
                 transform: translate(-50%, -50%);
                 border-radius: 50%;
-                background: rgba(15, 23, 42, 0.82);
-                border: 2px solid #ffffff;
-                box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.55), 0 2px 10px rgba(0, 0, 0, 0.55);
+                background: rgba(20, 24, 34, 0.88);
+                border: 2px solid #D3BC8E;
+                box-shadow: 0 0 0 3px rgba(126, 232, 255, 0.42), 0 2px 10px rgba(8, 10, 16, 0.65);
                 pointer-events: none;
             }
             .gh-player-pulse-ring {
@@ -830,8 +831,8 @@
                 width: 34px;
                 height: 34px;
                 border-radius: 50%;
-                border: 2px solid #38bdf8;
-                background: rgba(56, 189, 248, 0.22);
+                border: 2px solid #7EE8FF;
+                background: rgba(126, 232, 255, 0.2);
                 animation: gh-player-pulse 1.8s cubic-bezier(0.2, 0.6, 0.3, 1) infinite;
             }
             .gh-player-fov-svg {
@@ -860,7 +861,7 @@
                 transform: translate(-50%, -50%) rotate(var(--gh-dir, 0deg));
                 transition: transform 90ms linear;
                 will-change: transform;
-                filter: drop-shadow(0 2px 6px rgba(2, 132, 199, 0.85));
+                filter: drop-shadow(0 2px 6px rgba(20, 24, 34, 0.88));
                 pointer-events: none;
             }
 
@@ -904,10 +905,10 @@
                 gap: 6px 10px;
                 padding: 5px 5px 5px 14px;
                 border-radius: 9px;
-                background: rgba(11, 15, 25, 0.94);
-                border: 1px solid rgba(56, 189, 248, 0.32);
-                box-shadow: 0 10px 28px rgba(2, 6, 23, 0.6);
-                color: #ECEFF4;
+                background: rgba(26, 30, 40, 0.94);
+                border: 1px solid rgba(211, 188, 142, 0.44);
+                box-shadow: 0 10px 28px rgba(8, 10, 16, 0.65);
+                color: #F2ECE0;
                 font-size: 12px;
                 font-weight: 600;
                 line-height: 1.25;
@@ -962,11 +963,11 @@
             }
             #gh-route-bar .gh-route-sec b {
                 font-weight: 700;
-                color: #BAE6FD;
+                color: #E4CF9F;
             }
             #gh-route-bar .gh-route-sec span {
                 font-weight: 500;
-                color: #8B9BB5;
+                color: #A49B8C;
             }
             #gh-route-bar .gh-route-btn {
                 display: inline-flex;
@@ -976,10 +977,10 @@
                 height: 28px;
                 margin: 0;
                 padding: 0 11px;
-                border: 1px solid #32405D;
+                border: 1px solid rgba(211, 188, 142, 0.36);
                 border-radius: 7px;
-                background: #121826;
-                color: #ECEFF4;
+                background: #222836;
+                color: #F2ECE0;
                 font-size: 12px;
                 font-weight: 600;
                 line-height: 1;
@@ -997,12 +998,12 @@
                 padding: 0;
             }
             #gh-route-bar .gh-route-btn:hover:not(:disabled) {
-                border-color: rgba(56, 189, 248, 0.6);
-                background: #182134;
-                color: #ECEFF4;
+                border-color: rgba(211, 188, 142, 0.68);
+                background: #2B3244;
+                color: #F2ECE0;
             }
             #gh-route-bar .gh-route-btn:focus-visible {
-                outline: 2px solid #38bdf8;
+                outline: 2px solid #E4CF9F;
                 outline-offset: 2px;
             }
             #gh-route-bar .gh-route-btn:active:not(:disabled) {
@@ -1013,18 +1014,18 @@
                 cursor: default;
             }
             #gh-route-bar .gh-route-btn.is-primary {
-                border-color: rgba(56, 189, 248, 0.55);
-                background: rgba(3, 105, 161, 0.42);
-                color: #BAE6FD;
+                border-color: rgba(228, 207, 159, 0.68);
+                background: linear-gradient(135deg, #D3BC8E, #B59963);
+                color: #141822;
             }
             #gh-route-bar .gh-route-btn.is-primary:hover:not(:disabled) {
-                background: rgba(3, 105, 161, 0.7);
-                border-color: #38bdf8;
+                background: linear-gradient(135deg, #E4CF9F, #C2A56B);
+                border-color: #E4CF9F;
             }
             #gh-route-bar .gh-route-btn.is-follow {
-                border-color: rgba(217, 164, 65, 0.6);
-                background: rgba(217, 164, 65, 0.12);
-                color: #f3d28b;
+                border-color: rgba(211, 188, 142, 0.6);
+                background: rgba(211, 188, 142, 0.14);
+                color: #E4CF9F;
             }
             #gh-route-bar .gh-route-btn.is-follow:hover:not(:disabled) {
                 border-color: #d9a441;
@@ -1610,9 +1611,12 @@
                         '</radialGradient>' +
                     '</defs>' +
                     '<path d="M32 32 L15.94 9.06 A28 28 0 0 1 48.06 9.06 Z" fill="url(#gh-fov-grad)"/>' +
+                    '<path d="M15.94 9.06 A28 28 0 0 1 48.06 9.06" fill="none" stroke="#D3BC8E" stroke-opacity="0.72" stroke-width="1.35"/>' +
                 '</svg>' +
                 '<svg class="gh-player-arrow-svg" viewBox="0 0 32 32" aria-hidden="true">' +
-                    '<path d="M16 4.5 L25 24 L16 19.5 L7 24 Z" fill="#38bdf8" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>' +
+                    '<path d="M16 3 L25.5 25 L16 20 L6.5 25 Z" fill="#7EE8FF" stroke="#141822" stroke-width="2.4" stroke-linejoin="round" paint-order="stroke fill"/>' +
+                    '<path d="M16 7.0 L22.2 21.8 L16 18.4 L9.8 21.8 Z" fill="none" stroke="#F0FCFF" stroke-width="1.15" stroke-linejoin="round"/>' +
+                    '<path d="M16 12.2 L17.1 14.5 L19.4 15.6 L17.1 16.7 L16 19.0 L14.9 16.7 L12.6 15.6 L14.9 14.5 Z" fill="#D3BC8E" stroke="#141822" stroke-width="1.0" stroke-linejoin="round" paint-order="stroke fill"/>' +
                 '</svg>' +
             '</div>'
         );
@@ -1658,6 +1662,14 @@
         fovPath.setAttribute('d', 'M32 32 L15.94 9.06 A28 28 0 0 1 48.06 9.06 Z');
         fovPath.setAttribute('fill', 'url(#gh-fov-grad-dom)');
         fovSvg.appendChild(fovPath);
+
+        const fovRim = document.createElementNS(SVG_NS, 'path');
+        fovRim.setAttribute('d', 'M15.94 9.06 A28 28 0 0 1 48.06 9.06');
+        fovRim.setAttribute('fill', 'none');
+        fovRim.setAttribute('stroke', '#D3BC8E');
+        fovRim.setAttribute('stroke-opacity', '0.72');
+        fovRim.setAttribute('stroke-width', '1.35');
+        fovSvg.appendChild(fovRim);
         wrap.appendChild(fovSvg);
 
         const arrowSvg = document.createElementNS(SVG_NS, 'svg');
@@ -1666,12 +1678,31 @@
         arrowSvg.setAttribute('aria-hidden', 'true');
 
         const arrowPath = document.createElementNS(SVG_NS, 'path');
-        arrowPath.setAttribute('d', 'M16 4.5 L25 24 L16 19.5 L7 24 Z');
-        arrowPath.setAttribute('fill', '#38bdf8');
-        arrowPath.setAttribute('stroke', '#ffffff');
-        arrowPath.setAttribute('stroke-width', '2');
+        arrowPath.setAttribute('d', 'M16 3 L25.5 25 L16 20 L6.5 25 Z');
+        arrowPath.setAttribute('fill', '#7EE8FF');
+        arrowPath.setAttribute('stroke', '#141822');
+        arrowPath.setAttribute('stroke-width', '2.4');
         arrowPath.setAttribute('stroke-linejoin', 'round');
+        arrowPath.setAttribute('paint-order', 'stroke fill');
         arrowSvg.appendChild(arrowPath);
+
+        const arrowTrim = document.createElementNS(SVG_NS, 'path');
+        arrowTrim.setAttribute('d', 'M16 7.0 L22.2 21.8 L16 18.4 L9.8 21.8 Z');
+        arrowTrim.setAttribute('fill', 'none');
+        arrowTrim.setAttribute('stroke', '#F0FCFF');
+        arrowTrim.setAttribute('stroke-width', '1.15');
+        arrowTrim.setAttribute('stroke-linejoin', 'round');
+        arrowSvg.appendChild(arrowTrim);
+
+        const arrowStar = document.createElementNS(SVG_NS, 'path');
+        arrowStar.setAttribute('d', 'M16 12.2 L17.1 14.5 L19.4 15.6 L17.1 16.7 L16 19.0 L14.9 16.7 L12.6 15.6 L14.9 14.5 Z');
+        arrowStar.setAttribute('fill', '#D3BC8E');
+        arrowStar.setAttribute('stroke', '#141822');
+        arrowStar.setAttribute('stroke-width', '1.0');
+        arrowStar.setAttribute('stroke-linejoin', 'round');
+        arrowStar.setAttribute('paint-order', 'stroke fill');
+        arrowSvg.appendChild(arrowStar);
+
         wrap.appendChild(arrowSvg);
 
         return wrap;
@@ -2521,6 +2552,7 @@
             method: 'POST',
             body: {
                 tab_id: GH_TAB_ID,
+                provider_id: 'hoyolab',
                 visible: isVisible,
                 focused: isFocused,
                 interacted: Boolean(opts && opts.interacted),
@@ -2564,6 +2596,7 @@
                 method: 'POST',
                 body: {
                     tab_id: GH_TAB_ID,
+                    provider_id: 'hoyolab',
                     tab_visible: !document.hidden,
                     tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
                     center: [center.lat, center.lng],
@@ -2695,7 +2728,7 @@
             const errEl = overlay.querySelector('#gh-note-error');
 
             const formatModalDiscordTemplate = () => {
-                const appVer = summary.app_version || '5.7.0';
+                const appVer = summary.app_version || '5.8.0';
                 const osStr = summary.os_label || 'Windows';
                 const resStr = summary.resolution_label || 'N/A';
                 const dpiStr = summary.dpi_scale_pct ? `${summary.dpi_scale_pct}%` : 'N/A';
@@ -3013,12 +3046,29 @@
             return;
         }
 
+        const isEventForThisHoyolabTab = (ev) => {
+            if (!ev || typeof ev !== 'object') return true;
+            if (ev.target_provider && String(ev.target_provider).toLowerCase() !== 'hoyolab') return false;
+            if (ev.owner_tab_id && String(ev.owner_tab_id) !== GH_TAB_ID) return false;
+            return true;
+        };
+
         if (data.type === 'TARGET_LOCK_UPDATED') {
-            setActiveLockedPin(data.locked_target || null);
+            const locked = data.locked_target || null;
+            const lockedId = locked && locked.id !== undefined && locked.id !== null ? String(locked.id) : '';
+            if (locked && (lockedId.includes(':') || (data.target_provider && String(data.target_provider).toLowerCase() !== 'hoyolab'))) {
+                setActiveLockedPin(null);
+            } else {
+                setActiveLockedPin(locked);
+            }
             return;
         }
 
         if (data.type === 'TSP_ROUTE_UPDATED') {
+            if (data.target_provider && String(data.target_provider).toLowerCase() !== 'hoyolab') {
+                clearTspRouteFromMap();
+                return;
+            }
             const route = Object.prototype.hasOwnProperty.call(data, 'route') ? data.route : data;
             const hasRoute = Boolean(
                 route &&
@@ -3041,23 +3091,29 @@
         }
 
         if (data.type === 'NAV_MARK_PIN') {
+            const rawPid = (data.pin_id !== undefined && data.pin_id !== null) ? String(data.pin_id) : '';
+            if (rawPid.includes(':') || !isEventForThisHoyolabTab(data)) {
+                return;
+            }
             handleNavMarkPin(data);
             return;
         }
 
         if (data.type === 'LAN_FOCUS_PIN') {
+            if (!isEventForThisHoyolabTab(data)) return;
             handleLanFocusPin(data);
             return;
         }
 
         if (data.type === 'LAN_SET_FLOOR') {
+            if (!isEventForThisHoyolabTab(data)) return;
             handleLanSetFloor(data);
             return;
         }
 
         if (data.type === 'SYNC_POSITION_ONLY' || data.type === 'SYNC_AND_MARK') {
             nativeFeedbackActive = data.native_feedback === true;
-            const markAfterSync = (data.type === 'SYNC_AND_MARK');
+            const markAfterSync = (data.type === 'SYNC_AND_MARK') && isEventForThisHoyolabTab(data);
             const eventSeq = typeof data._seq === 'number' ? data._seq : 0;
             if (data.detected === false) {
                 if (markAfterSync) {
@@ -3309,6 +3365,58 @@
         });
     }
 
+    // Cheap lookup of the live Leaflet map (no full-DOM scan), used to spot a freshly mounted map.
+    function quickLeafletMap() {
+        const container = document.querySelector('.leaflet-container');
+        if (!container) return null;
+        if (container._leaflet_map) return container._leaflet_map;
+        let el = container;
+        while (el) {
+            if (el.__vue__ && el.__vue__.map) return el.__vue__.map;
+            el = el.parentElement;
+        }
+        return null;
+    }
+
+    // Resolves as soon as HoYoLAB has mounted a new, loaded Leaflet map (different from `oldMap`).
+    // Driven by a MutationObserver so it is not slowed down by background-tab timer throttling
+    // (the map tab is usually hidden behind the game); the timers below are only a safety net.
+    function waitForSwitchedMapReady(oldMap, timeoutMs = 4000) {
+        return new Promise((resolve) => {
+            const start = Date.now();
+            let settled = false;
+            let observer = null;
+            let timer = null;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                if (observer) observer.disconnect();
+                if (timer) clearTimeout(timer);
+                resolve(findMapContext());
+            };
+            const check = () => {
+                if (settled) return;
+                const map = quickLeafletMap();
+                if (map && map !== oldMap && map._loaded) {
+                    finish();
+                } else if (Date.now() - start >= timeoutMs) {
+                    finish();
+                }
+            };
+            try {
+                observer = new MutationObserver(check);
+                observer.observe(document.documentElement, { childList: true, subtree: true });
+            } catch (e) {
+                observer = null;
+            }
+            const tick = () => {
+                check();
+                if (!settled) timer = setTimeout(tick, 250);
+            };
+            timer = setTimeout(tick, 250);
+        });
+    }
+
     function performAutoSyncAndMark(data, markAfterSync = false, eventSeq = 0) {
         try {
             const targetMapId = data.map_id ? parseInt(data.map_id) : 2;
@@ -3318,6 +3426,7 @@
                 const mapName = data.map_name || `Map ${targetMapId}`;
                 setLog(tr('page.sync.switching_map', { name: mapName }), '#38bdf8');
                 if (markAfterSync && !nativeFeedbackActive) playBeep();
+                const oldMap = quickLeafletMap();
 
                 // Switch route via Vue Router or Hash
                 try {
@@ -3344,7 +3453,12 @@
                     }
                 }, 700);
 
-                waitForNewMapReady(4000).then((newCtx) => {
+                // Position-only M-Map sync uses the event-driven wait; SYNC_AND_MARK keeps the old
+                // timer wait because marking also needs the new map's pins to be loaded.
+                const mapReady = markAfterSync
+                    ? waitForNewMapReady(4000)
+                    : waitForSwitchedMapReady(oldMap, 4000);
+                mapReady.then((newCtx) => {
                     setLog(tr('page.sync.map_opened', { name: mapName }), '#22c55e');
                     executeSyncAndMarkOnContext(newCtx, data, markAfterSync, eventSeq);
                 });
@@ -4435,6 +4549,10 @@
     }
 
     async function handleNavMarkPin(data) {
+        const rawPinId = (data && data.pin_id !== undefined && data.pin_id !== null) ? String(data.pin_id) : '';
+        if (rawPinId.includes(':')) return;
+        if (data && data.target_provider && String(data.target_provider).toLowerCase() !== 'hoyolab') return;
+        if (data && data.owner_tab_id && String(data.owner_tab_id) !== GH_TAB_ID) return;
         const task = navMarkChain.then(async () => {
             const action = (data && data.action === 'unmark') ? 'unmark' : 'mark';
             const seq = typeof data._seq === 'number' ? data._seq : 0;
@@ -4665,78 +4783,57 @@
         return getText(el).replace(/\s+/g, ' ').trim().toLowerCase();
     }
 
+    // HoYoLAB pin-popup button labels for every UI language, copied verbatim from the map's own
+    // mi18n strings (keys `mark` / `unmark`; source:
+    // https://fastcdn.hoyoverse.com/mi18n/hk4e_global/m03311749131601/m03311749131601-<lang>.json,
+    // checked 2026-11-28), plus labels older builds of this script already matched.
+    // Match whole labels only: several unmark labels contain the mark label (ko "맵 핀" /
+    // "맵 핀 취소", id "Pin" / "Hapus Pin"), and the EN unmark label is "Unhide Pin", not "Unmark".
+    function _popupMarkLabelSets() {
+        if (_popupMarkLabelSets.cache) return _popupMarkLabelSets.cache;
+        const norm = (t) => t.replace(/\s+/g, ' ').trim().toLowerCase().normalize('NFC');
+        const mark = [
+            'Markierung', 'Mark Pin', 'Marcar', 'Marqueur', 'Pin', 'Posiziona', '標記する', '맵 핀',
+            'Pino', 'Метка', 'หมุด', 'İşaretle', 'Ghim', '标记', '標記',
+            'mark'
+        ];
+        const unmark = [
+            'Markierung löschen', 'Unhide Pin', 'Cancelar marcador', 'Supprimer', 'Hapus Pin', 'Rimuovi',
+            '標記解除', '맵 핀 취소', 'Excluir Pino', 'Удалить метку', 'ยกเลิกหมุด', 'İşareti Kaldır',
+            'Huỷ Ghim', '取消标记', '取消標記',
+            'bỏ ghim', 'hủy ghim', 'huỷ ghim', 'đã ghim', 'unmark', 'unmark pin', 'marked'
+        ];
+        _popupMarkLabelSets.cache = { mark: new Set(mark.map(norm)), unmark: new Set(unmark.map(norm)) };
+        return _popupMarkLabelSets.cache;
+    }
+
+    // Visible, enabled action buttons of the open pin popup, primary buttons first. Never returns the
+    // batch-mark button or our own injected navigate button.
+    function _popupActionButtons() {
+        const popup = findPopupContainer() || document;
+        const scope = (popup !== document && popup.matches && popup.matches('.map-popup'))
+            ? popup
+            : (Array.from(popup.querySelectorAll('.map-popup')).find(el => _isVisibleEl(el)) || popup);
+        const usable = (el) => Boolean(el) && el.offsetWidth > 0 && el.offsetHeight > 0 && !isButtonDisabled(el)
+            && el.id !== 'gh-popup-navigate-btn'
+            && !(el.classList && el.classList.contains('map-popup__btn--batch'));
+        const primary = Array.from(scope.querySelectorAll('.map-popup__btn.gt-button-ys--primary')).filter(usable);
+        const rest = Array.from(scope.querySelectorAll('.map-popup__btn, button, [role="button"]'))
+            .filter(el => usable(el) && !primary.includes(el));
+        return primary.concat(rest);
+    }
+
     function findGhimButton() {
         try {
-            const popup = findPopupContainer() || document;
-            const candidates = Array.from(popup.querySelectorAll('.map-popup__btn, button, [role="button"]'));
-            return candidates.find(el => {
-                if (el.offsetWidth === 0 || el.offsetHeight === 0 || isButtonDisabled(el)) return false;
-                const norm = normalizeBtnText(el);
-                if (!norm) return false;
-                if (
-                    norm.includes('nhiều') ||
-                    norm.includes('trong game') ||
-                    norm.includes('mới') ||
-                    norm.includes('đã') ||
-                    norm.includes('bỏ') ||
-                    norm.includes('hủy') ||
-                    norm.includes('huỷ') ||
-                    norm.includes('unmark') ||
-                    norm.includes('marked') ||
-                    norm.includes('unhide')
-                ) {
-                    return false;
-                }
-                return norm === 'ghim' || norm === 'mark' || norm === 'mark pin';
-            }) || findPrimaryMarkButton(popup);
-        } catch (e) { return null; }
-    }
-
-    // Language-independent fallback: HoYoLAB's "Mark Pin" button is the primary (filled) popup button;
-    // "Batch Mark" carries `map-popup__btn--batch` and the marked-state button is not primary.
-    function findPrimaryMarkButton(popup) {
-        try {
-            if (!popup || popup === document) return null;
-            const btns = Array.from(popup.querySelectorAll('.map-popup__btn.gt-button-ys--primary'));
-            return btns.find(el => {
-                if (el.offsetWidth === 0 || el.offsetHeight === 0 || isButtonDisabled(el)) return false;
-                if (el.classList.contains('map-popup__btn--batch')) return false;
-                const norm = normalizeBtnText(el);
-                return !!norm && !/(^|\s)(un|bỏ|hủy|huỷ|đã)/.test(norm) && !norm.includes('batch') && !norm.includes('marked');
-            }) || null;
-        } catch (e) { return null; }
-    }
-
-    function findLayerButton() {
-        try {
-            const candidates = Array.from(document.querySelectorAll('.map-popup__entrance, [class*="map-popup__entrance"], .map-popup__special-btns > div, .map-popup__special-btns span'));
-            return candidates.find(el => {
-                if (el.offsetWidth === 0 || el.offsetHeight === 0) return false;
-                const txt = getText(el);
-                return (txt === 'Thám Hiểm Phân Tầng' || txt.includes('Thám Hiểm Phân Tầng') || txt.includes('Phân Tầng') || txt.includes('Underground')) && !txt.includes('Lối Vào');
-            });
+            const { mark } = _popupMarkLabelSets();
+            return _popupActionButtons().find(el => mark.has(normalizeBtnText(el).normalize('NFC'))) || null;
         } catch (e) { return null; }
     }
 
     function findAlreadyMarkedButton() {
         try {
-            const popup = findPopupContainer() || document;
-            const candidates = Array.from(popup.querySelectorAll('.map-popup__btn, button, [role="button"]'));
-            return candidates.find(el => {
-                if (el.offsetWidth === 0 || el.offsetHeight === 0 || isButtonDisabled(el)) return false;
-                const norm = normalizeBtnText(el);
-                return (
-                    norm === 'bỏ ghim' ||
-                    norm === 'hủy ghim' ||
-                    norm === 'huỷ ghim' ||
-                    norm === 'đã ghim' ||
-                    norm === 'unmark' ||
-                    norm === 'unmark pin' ||
-                    norm === 'unhide' ||
-                    norm === 'unhide pin' ||
-                    norm === 'marked'
-                );
-            });
+            const { unmark } = _popupMarkLabelSets();
+            return _popupActionButtons().find(el => unmark.has(normalizeBtnText(el).normalize('NFC'))) || null;
         } catch (e) { return null; }
     }
 
@@ -4915,7 +5012,7 @@
             return markedFetchInFlight.get(mid);
         }
         const apiLang = (window.GHI18n && window.GHI18n.getLang() === 'vi') ? 'vi-vn' : 'en-us';
-        const url = `https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+        const url = `https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
         const p = _fetchHoyolabOriginJson(url)
             .then((env) => {
                 if (env && (env.retcode === 0 || env.retcode === undefined)) {
@@ -5506,6 +5603,7 @@
                 method: 'POST',
                 body: {
                     tab_id: GH_TAB_ID,
+                    provider_id: 'hoyolab',
                     tab_visible: !document.hidden,
                     tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
                     user_initiated: userInitiated,
@@ -5707,6 +5805,7 @@
                 method: 'POST',
                 body: {
                     tab_id: GH_TAB_ID,
+                    provider_id: 'hoyolab',
                     tab_visible: !document.hidden,
                     tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
                     user_initiated: Boolean(userInitiated || force),
@@ -6229,7 +6328,7 @@
         try {
             // Fetch FULL point/list WITHOUT narrow label_ids filter so hidden categories are never dropped
             const pointListUrl = `${apiBase}/v2/map/point/list?map_id=${encodeURIComponent(mapId)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
-            const markedListUrl = `${apiBase}/v1/map/mark_map_point_list?map_id=${encodeURIComponent(mapId)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+            const markedListUrl = `${apiBase}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mapId)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
 
             const [pointListEnvelope, markedListEnvelope] = await Promise.all([
                 _fetchHoyolabOriginJson(pointListUrl),
@@ -7442,6 +7541,18 @@
         clearTspRouteFromMap,
         requestPlanTspRoute,
         exportMarkedPins,
+        refreshMarkedPins: (mapId) => {
+            const mid = (mapId !== undefined && mapId !== null) ? Number(mapId) : getCurrentWebMapId();
+            cachedMarkedFetchedAt.delete(mid);
+            const ctx = findMapContext();
+            const vm = resolveGisVm(ctx);
+            if (vm && typeof vm.initMarkStatus === 'function') {
+                try { vm.initMarkStatus(); } catch (e) {}
+            } else if (vm && typeof vm.$gemit === 'function') {
+                try { vm.$gemit('markStatusChanged'); } catch (e) {}
+            }
+            return _refreshMarkedPinIds(mid, true);
+        },
         getActiveRoute: () => activeWebRoute,
         isRouteInspecting: () => routeInspecting,
         setRouteInspecting: (v) => {

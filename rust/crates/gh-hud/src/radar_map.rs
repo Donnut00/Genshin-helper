@@ -580,11 +580,32 @@ struct RadarUiState {
     live_interaction_rect: Option<RectI32>,
     // Tile prefetch throttle
     last_prefetch_ts: Option<Instant>,
+    /// When `true` (`HeadlessRadarRenderer`), asset decodes run synchronously inline with zero
+    /// background threads and zero Win32 HWND. Live `RadarMapController` keeps this `false`.
+    sync_decode: bool,
+    sync_decoded_any: AtomicBool,
 }
 
 impl RadarUiState {
     fn queue_tile_decode(&self, map_id: i32, z: i32, tx: i32, ty: i32) {
         let key = (map_id, z, tx, ty);
+        if self.sync_decode {
+            let already = {
+                let b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
+                b.tiles.contains(&key)
+            };
+            if !already
+                && let Some(pm) = self
+                    .assets
+                    .get_color_tile_bytes(map_id, z, tx, ty)
+                    .and_then(|bytes| decode_image_bytes_to_pixmap(&bytes))
+            {
+                let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
+                b.tiles.insert(key, pm);
+                self.sync_decoded_any.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
         let should_send = {
             let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
             if b.tiles.contains(&key) || b.pending_tiles.contains(&key) {
@@ -605,6 +626,27 @@ impl RadarUiState {
             return;
         }
         let key = (map_id, label_id);
+        if self.sync_decode {
+            let skip = {
+                let b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
+                b.icons.contains(&key) || b.icon_miss_gen.get(&key).copied() == Some(icon_gen)
+            };
+            if !skip {
+                let decoded = self
+                    .assets
+                    .get_icon_bytes_or_request(map_id, label_id)
+                    .and_then(|bytes| decode_image_bytes_to_pixmap(&bytes));
+                let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pm) = decoded {
+                    b.icon_miss_gen.remove(&key);
+                    b.icons.insert(key, pm);
+                    self.sync_decoded_any.store(true, Ordering::Relaxed);
+                } else {
+                    b.icon_miss_gen.insert(key, icon_gen);
+                }
+            }
+            return;
+        }
         let should_send = {
             let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
             if b.icons.contains(&key)
@@ -630,6 +672,28 @@ impl RadarUiState {
 
     fn ensure_ui_sprites_queued(&self, icon_gen: u64) {
         for &kind in MarkerUiKind::ALL {
+            if self.sync_decode {
+                let skip = {
+                    let b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
+                    b.ui_sprites.contains_key(&kind)
+                        || b.ui_miss_gen.get(&kind).copied() == Some(icon_gen)
+                };
+                if !skip {
+                    let decoded = self
+                        .assets
+                        .get_marker_ui_asset_or_request(kind.key())
+                        .and_then(|bytes| decode_image_bytes_to_pixmap(&bytes));
+                    let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pm) = decoded {
+                        b.ui_miss_gen.remove(&kind);
+                        b.ui_sprites.insert(kind, pm);
+                        self.sync_decoded_any.store(true, Ordering::Relaxed);
+                    } else {
+                        b.ui_miss_gen.insert(kind, icon_gen);
+                    }
+                }
+                continue;
+            }
             let should_send = {
                 let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
                 if b.ui_sprites.contains_key(&kind)
@@ -656,6 +720,23 @@ impl RadarUiState {
 
     fn queue_ug_decode(&self, map_id: i32, group_id: i32, floor_id: i32) {
         let key = (map_id, group_id, floor_id);
+        if self.sync_decode {
+            let already = {
+                let b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
+                b.ug.contains(&key)
+            };
+            if !already
+                && let Some(pm) = self
+                    .assets
+                    .get_ug_overlay_bytes(map_id, group_id, floor_id)
+                    .and_then(|bytes| decode_image_bytes_to_pixmap(&bytes))
+            {
+                let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
+                b.ug.insert(key, pm);
+                self.sync_decoded_any.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
         let should_send = {
             let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
             if b.ug.contains(&key) || b.pending_ug.contains(&key) {
@@ -1987,6 +2068,8 @@ impl RadarMapController {
             last_effective_alpha: 240,
             live_interaction_rect: None,
             last_prefetch_ts: None,
+            sync_decode: false,
+            sync_decoded_any: AtomicBool::new(false),
         };
         let _ = host.ensure_started(move || ui_state);
 
@@ -2039,6 +2122,15 @@ impl RadarMapController {
                 .host
                 .post_message(WM_APP_RADAR_EDIT, usize::from(enabled), 0);
         }
+    }
+
+    pub fn is_edit_mode(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+            && self
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .edit_mode
     }
 
     pub fn set_layout_params(&self, rel_rect: Option<[f64; 4]>, zoom: f64, opacity: f64) {
@@ -2114,6 +2206,119 @@ impl RadarMapController {
 impl Drop for RadarMapController {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// Pure, zero-HWND, synchronous Radar renderer for headless QA visual verification (`gh-sim`).
+///
+/// Reuses the exact production `RadarUiState::render_frame_into_pixmap` drawing pipeline while
+/// decoding offline tiles/overlays/icons inline from [`RadarAssetSource`] without spawning any
+/// Win32 window or background thread.
+pub struct HeadlessRadarRenderer {
+    ui: RadarUiState,
+}
+
+impl HeadlessRadarRenderer {
+    pub fn new(assets: Arc<dyn RadarAssetSource>) -> Self {
+        let shared = Arc::new(Mutex::new(RadarShared {
+            scene: None,
+            edit_mode: false,
+            rel_rect: None,
+            zoom: DEFAULT_RADAR_ZOOM,
+            opacity: 0.94,
+            capture_visible: false,
+            last_scene_at: None,
+            last_tile_gen: 0,
+            last_icon_gen: 0,
+        }));
+        let bank = Arc::new(Mutex::new(DecodedAssetBank::new()));
+        let (decode_tx, _decode_rx) = mpsc::sync_channel::<DecodeReq>(1);
+        let ui = RadarUiState {
+            shared,
+            assets,
+            bank,
+            decode_tx,
+            on_layout_saved: None,
+            fonts: HudFonts::new(),
+            pixmap: None,
+            clip_mask: None,
+            clip_mask_size: (0, 0),
+            smooth_wx: None,
+            smooth_wy: None,
+            smooth_vx: 0.0,
+            smooth_vy: 0.0,
+            smooth_body_deg: None,
+            smooth_cam_deg: None,
+            last_map_id: None,
+            last_anim_ts: None,
+            anim_timer_active: false,
+            lease_timer_active: false,
+            hover_fade: HoverFadeController::default(),
+            last_presented_rect: None,
+            last_forced_wda_exclude: None,
+            last_effective_alpha: 240,
+            live_interaction_rect: None,
+            last_prefetch_ts: None,
+            sync_decode: true,
+            sync_decoded_any: AtomicBool::new(false),
+        };
+        Self { ui }
+    }
+
+    /// Renders `scene` synchronously into a `w × h` premultiplied RGBA [`Pixmap`].
+    /// Any missing tiles/overlays/icons available from [`RadarAssetSource`] are decoded inline
+    /// before the returned pixmap is finalized so the first frame is already populated.
+    pub fn render_scene(
+        &mut self,
+        scene: &RadarScene,
+        w: u32,
+        h: u32,
+        zoom: f64,
+        edit_mode: bool,
+    ) -> Option<&Pixmap> {
+        let zoom_clamped = zoom.clamp(RADAR_ZOOM_MIN, RADAR_ZOOM_MAX);
+        let body_deg = scene.body_heading.or(scene.camera_heading).unwrap_or(0.0);
+        let cam_deg = scene.camera_heading.or(scene.body_heading).unwrap_or(body_deg);
+        self.ui.sync_decoded_any.store(false, Ordering::Relaxed);
+        self.ui.render_frame_into_pixmap(
+            w,
+            h,
+            scene,
+            scene.world_x,
+            scene.world_y,
+            body_deg,
+            cam_deg,
+            zoom_clamped,
+            edit_mode,
+        );
+        if self.ui.sync_decoded_any.swap(false, Ordering::Relaxed) {
+            self.ui.render_frame_into_pixmap(
+                w,
+                h,
+                scene,
+                scene.world_x,
+                scene.world_y,
+                body_deg,
+                cam_deg,
+                zoom_clamped,
+                edit_mode,
+            );
+        }
+        self.ui.pixmap.as_ref()
+    }
+
+    /// Convenience wrapper returning `(width, height, premultiplied_rgba_bytes)` so callers
+    /// (such as `gh-sim`) do not need a direct `tiny-skia` dependency.
+    pub fn render_scene_rgba(
+        &mut self,
+        scene: &RadarScene,
+        w: u32,
+        h: u32,
+        zoom: f64,
+        edit_mode: bool,
+    ) -> Option<(u32, u32, &[u8])> {
+        let pm = self.render_scene(scene, w, h, zoom, edit_mode)?;
+        Some((pm.width(), pm.height(), pm.data()))
     }
 }
 
@@ -2425,37 +2630,13 @@ fn draw_offscreen_target_edge_arrow(
     let ex = cx + ux * t;
     let ey = cy + uy * t;
 
-    let perp_x = -uy;
-    let perp_y = ux;
-    let mut pb = PathBuilder::new();
-    pb.move_to(ex + ux * 7.0, ey + uy * 7.0);
-    pb.line_to(ex - ux * 4.5 + perp_x * 5.2, ey - uy * 4.5 + perp_y * 5.2);
-    pb.line_to(ex - ux * 2.0, ey - uy * 2.0);
-    pb.line_to(ex - ux * 4.5 - perp_x * 5.2, ey - uy * 4.5 - perp_y * 5.2);
-    pb.close();
-    if let Some(path) = pb.finish() {
-        let mut outline = Paint {
-            anti_alias: true,
-            ..Default::default()
-        };
-        outline.set_color_rgba8(10, 14, 22, 230);
-        let st = Stroke {
-            width: 2.0,
-            ..Stroke::default()
-        };
-        pm.stroke_path(&path, &outline, &st, Transform::identity(), mask);
-
-        let mut fill = Paint {
-            anti_alias: true,
-            ..Default::default()
-        };
-        if is_locked {
-            fill.set_color_rgba8(251, 191, 36, 245);
-        } else {
-            fill.set_color_rgba8(56, 189, 248, 245);
-        }
-        pm.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), mask);
-    }
+    let ang = dy.atan2(dx) + std::f32::consts::FRAC_PI_2;
+    let style = if is_locked {
+        crate::star_dart::StarDartStyle::EDGE_GOLD
+    } else {
+        crate::star_dart::StarDartStyle::EDGE_CYAN
+    };
+    crate::star_dart::draw_star_dart(pm, ex, ey, 8.5, ang, style, Transform::identity(), mask);
 }
 
 fn draw_player_fov_and_arrow(
@@ -2466,7 +2647,7 @@ fn draw_player_fov_and_arrow(
     body_deg: f64,
     mask: Option<&Mask>,
 ) {
-    // 1. Translucent cyan camera FOV cone (`0° = North`, clockwise, ~84° FOV matching Genshin).
+    // 1. Translucent cyan camera FOV cone (`0° = North`, clockwise, ~84° FOV) with antique-gold outer rim.
     let cam_rad = (cam_deg - 90.0).to_radians() as f32;
     let spread = 42.0f32.to_radians();
     for (cone_r, alpha) in [(50.0f32, 34u8), (32.0f32, 36u8)] {
@@ -2487,50 +2668,41 @@ fn draw_player_fov_and_arrow(
             pm.fill_path(&cone_path, &p, FillRule::Winding, Transform::identity(), mask);
         }
     }
-
-    // 2. Crisp Genshin-style cyan-teal player arrow with dark outline.
-    let body_rad = body_deg.to_radians() as f32;
-    let (sin_a, cos_a) = body_rad.sin_cos();
-    let rot = |lx: f32, ly: f32| -> (f32, f32) {
-        (cx + lx * cos_a - ly * sin_a, cy + lx * sin_a + ly * cos_a)
-    };
-    let pts = [rot(0.0, -10.5), rot(7.4, 7.6), rot(0.0, 3.6), rot(-7.4, 7.6)];
-    let mut pb = PathBuilder::new();
-    pb.move_to(pts[0].0, pts[0].1);
-    pb.line_to(pts[1].0, pts[1].1);
-    pb.line_to(pts[2].0, pts[2].1);
-    pb.line_to(pts[3].0, pts[3].1);
-    pb.close();
-    if let Some(arrow_path) = pb.finish() {
-        let mut outline = Paint {
+    let mut arc_pb = PathBuilder::new();
+    for i in 0..=16 {
+        let a = cam_rad - spread + (2.0 * spread) * (i as f32 / 16.0);
+        let px = cx + a.cos() * 50.0;
+        let py = cy + a.sin() * 50.0;
+        if i == 0 {
+            arc_pb.move_to(px, py);
+        } else {
+            arc_pb.line_to(px, py);
+        }
+    }
+    if let Some(arc_path) = arc_pb.finish() {
+        let mut gp = Paint {
             anti_alias: true,
             ..Default::default()
         };
-        outline.set_color_rgba8(11, 18, 32, 240);
-        let st = Stroke {
-            width: 2.6,
-            line_join: LineJoin::Round,
+        gp.set_color_rgba8(211, 188, 142, 175);
+        let gs = Stroke {
+            width: 1.2,
             ..Stroke::default()
         };
-        pm.stroke_path(&arrow_path, &outline, &st, Transform::identity(), mask);
-
-        let mut fill = Paint {
-            anti_alias: true,
-            ..Default::default()
-        };
-        fill.set_color_rgba8(56, 217, 255, 255);
-        pm.fill_path(&arrow_path, &fill, FillRule::Winding, Transform::identity(), mask);
+        pm.stroke_path(&arc_path, &gp, &gs, Transform::identity(), mask);
     }
 
-    // Subtle white inner glint at center.
-    if let Some(dot) = PathBuilder::from_circle(cx, cy, 1.8) {
-        let mut p = Paint {
-            anti_alias: true,
-            ..Default::default()
-        };
-        p.set_color_rgba8(240, 253, 255, 235);
-        pm.fill_path(&dot, &p, FillRule::Winding, Transform::identity(), mask);
-    }
+    // 2. Unified symmetrical Tinh Tú (Star Dart) player arrow.
+    crate::star_dart::draw_star_dart(
+        pm,
+        cx,
+        cy,
+        11.5,
+        (body_deg as f32).to_radians(),
+        crate::star_dart::StarDartStyle::PLAYER,
+        Transform::identity(),
+        mask,
+    );
 }
 
 fn draw_inner_vignette(pm: &mut Pixmap, pad: f32, wf: f32, hf: f32, radius: f32, mask: Option<&Mask>) {
@@ -2984,10 +3156,55 @@ mod tests {
             capture_visible: false,
             edit_hint: "Edit".to_owned(),
         });
-        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            ctrl.host.wait_until_state(Duration::from_secs(15), || ctrl.is_visible()),
+            "timed out waiting for offscreen radar to present"
+        );
         ctrl.close();
         assert!(!ctrl.is_running());
         assert_eq!(ctrl.raw_hwnd(), None);
         assert!(!ctrl.is_visible());
+    }
+
+    #[test]
+    fn headless_radar_renderer_draws_non_empty_pixmap_without_hwnd() {
+        let assets: Arc<dyn RadarAssetSource> = Arc::new(MockRadarAssets::new());
+        let mut renderer = HeadlessRadarRenderer::new(assets);
+        let scene = RadarScene {
+            game_rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            map_id: 2,
+            world_x: 100.0,
+            world_y: -50.0,
+            vx: 0.0,
+            vy: 0.0,
+            body_heading: Some(45.0),
+            camera_heading: Some(60.0),
+            is_underground: false,
+            group_id: None,
+            floor_id: None,
+            floor_short: String::new(),
+            pins: Arc::new(Vec::new()),
+            excluded_ids: Arc::new(HashSet::new()),
+            target: None,
+            route_anchor: None,
+            route_legs: Arc::new(Vec::new()),
+            capture_visible: false,
+            edit_hint: String::new(),
+        };
+        let (w, h, rgba) = renderer
+            .render_scene_rgba(&scene, 420, 300, 0.0, false)
+            .expect("headless radar must render pixmap");
+        assert_eq!((w, h), (420, 300));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        let opaque_pixels = rgba.as_chunks::<4>().0.iter().filter(|px| px[3] > 200).count();
+        assert!(
+            opaque_pixels > (w * h / 2) as usize,
+            "expected solid radar card interior, got only {opaque_pixels} opaque pixels"
+        );
     }
 }

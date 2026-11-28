@@ -1,5 +1,8 @@
 //! Bilingual `(lang_tag, pin_id)` `PinGuideFetcher` & `HoYoLABLabelCatalog` (`src/pin_guide.py`).
 
+use crate::community_guide::{
+    CommunitySource, GuideSuggestion, build_suggestions, looks_like_screenshot, text_for_hud_lang,
+};
 use crate::hd_assets::run_blocking_http;
 use gh_core::{CoreError, CoreResult, atomic_io};
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
@@ -48,6 +51,9 @@ pub struct PinGuide {
     pub image_bytes: Option<Vec<u8>>,
     pub ok: bool,
     pub lang: String,
+    /// `(index, total)`, 1-based, when this guide is one of several community suggestions
+    /// the player can step through (`next_community_suggestion`).
+    pub suggestion: Option<(usize, usize)>,
 }
 
 /// Strips HoYoLAB rich-text markup down to plain multi-line text.
@@ -173,7 +179,20 @@ fn url_path_is_gif(url: &str) -> bool {
 
 const ALLOWED_IMAGE_DOMAINS: &[&str] = &["hoyoverse.com", "hoyolab.com", "mihoyo.com"];
 
-fn is_allowed_hoyolab_host(host: &str) -> bool {
+/// Additional HTTPS image hosts verified for third-party map providers (Kongying, AppSample,
+/// MapGenie, GameDot) used strictly for extension-supplied inline guide images (SSRF-safe).
+const ALLOWED_PROVIDER_IMAGE_DOMAINS: &[&str] = &[
+    "hoyoverse.com",
+    "hoyolab.com",
+    "mihoyo.com",
+    "assets.yuanshen.site",
+    "tiles.yuanshen.site",
+    "game-cdn.appsample.com",
+    "media.mapgenie.io",
+    "assets.gamedot.org",
+];
+
+fn host_matches_allowlist(host: &str, allowlist: &[&str]) -> bool {
     if host.is_empty()
         || host.starts_with('.')
         || host.ends_with('.')
@@ -184,7 +203,7 @@ fn is_allowed_hoyolab_host(host: &str) -> bool {
     {
         return false;
     }
-    ALLOWED_IMAGE_DOMAINS.iter().any(|d| {
+    allowlist.iter().any(|d| {
         host == *d
             || host
                 .strip_suffix(d)
@@ -192,20 +211,20 @@ fn is_allowed_hoyolab_host(host: &str) -> bool {
     })
 }
 
-/// Returns `true` iff `url` is a valid HTTPS URL pointing to an official HoYoLAB /
-/// HoYoverse / miHoYo image host (SSRF-safe).
-pub fn is_allowed_image_url(url: &str) -> bool {
+fn is_allowed_hoyolab_host(host: &str) -> bool {
+    host_matches_allowlist(host, ALLOWED_IMAGE_DOMAINS)
+}
+
+fn extract_verified_https_host(url: &str) -> Option<String> {
     let trimmed = url.trim();
     if trimmed.is_empty()
         || trimmed
             .chars()
             .any(|c| c.is_control() || c.is_whitespace())
     {
-        return false;
+        return None;
     }
-    let Some(rest) = trimmed.strip_prefix("https://") else {
-        return false;
-    };
+    let rest = trimmed.strip_prefix("https://")?;
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.is_empty()
@@ -213,10 +232,22 @@ pub fn is_allowed_image_url(url: &str) -> bool {
         || authority.contains(':')
         || authority.contains('\\')
     {
-        return false;
+        return None;
     }
-    let host = authority.to_ascii_lowercase();
-    is_allowed_hoyolab_host(&host)
+    Some(authority.to_ascii_lowercase())
+}
+
+/// Returns `true` iff `url` is a valid HTTPS URL pointing to an official HoYoLAB /
+/// HoYoverse / miHoYo image host (SSRF-safe).
+pub fn is_allowed_image_url(url: &str) -> bool {
+    extract_verified_https_host(url).is_some_and(|h| is_allowed_hoyolab_host(&h))
+}
+
+/// Returns `true` iff `url` is a valid HTTPS URL pointing to an allowlisted official or
+/// verified third-party map provider image CDN (SSRF-safe).
+pub fn is_allowed_provider_image_url(url: &str) -> bool {
+    extract_verified_https_host(url)
+        .is_some_and(|h| host_matches_allowlist(&h, ALLOWED_PROVIDER_IMAGE_DOMAINS))
 }
 
 fn http_loopback_authority(url: &str) -> Option<&str> {
@@ -327,6 +358,8 @@ pub struct PinGuideConfig {
     pub fetch_json: Option<JsonFetchHook>,
     pub fetch_bytes: Option<BytesFetchHook>,
     pub timeout: Duration,
+    /// When `true` (used by offline replay), skips all network requests and worker spawns.
+    pub offline: bool,
 }
 
 impl Default for PinGuideConfig {
@@ -337,11 +370,47 @@ impl Default for PinGuideConfig {
             fetch_json: None,
             fetch_bytes: None,
             timeout: Duration::from_secs(8),
+            offline: false,
         }
     }
 }
 
-type PendingJob = (String, String, i32, GuideCallback);
+enum GuideJobKind {
+    Hoyolab { map_id: i32 },
+    Inline { description: String, image_url: String },
+    Community {
+        source: CommunitySource,
+        official_text: String,
+        official_image: String,
+        advance: bool,
+    },
+}
+
+type PendingJob = (String, String, GuideJobKind, GuideCallback);
+
+/// Most pins whose community source is remembered; the map is cleared past this and refilled by
+/// the next `/nearby_pins` push.
+const MAX_COMMUNITY_SOURCES: usize = 20_000;
+/// Downloads tried per step before giving up on the rest of a suggestion list.
+const MAX_SUGGESTION_ATTEMPTS: usize = 4;
+
+/// The suggestion list of one pin and which entry is shown.
+#[derive(Debug, Clone, Default)]
+struct CommunityThread {
+    suggestions: Vec<GuideSuggestion>,
+    index: usize,
+}
+
+/// What `next_community_suggestion` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextSuggestion {
+    /// The next suggestion is loading; `on_done` gets it.
+    Queued,
+    /// The pin has one guide only.
+    Single,
+    /// The pin has no community guide (HoYoLAB / Kongying pins, or nothing loaded).
+    Unavailable,
+}
 
 #[derive(Default)]
 struct PinGuideState {
@@ -351,6 +420,8 @@ struct PinGuideState {
     inflight: Option<(String, String)>,
     thread_alive: bool,
     stopped: bool,
+    community_sources: HashMap<String, CommunitySource>,
+    community_threads: HashMap<(String, String), CommunityThread>,
 }
 
 #[inline]
@@ -364,6 +435,7 @@ struct PinGuideInner {
     fetch_json: Option<JsonFetchHook>,
     fetch_bytes: Option<BytesFetchHook>,
     timeout: Duration,
+    offline: bool,
     state: Mutex<PinGuideState>,
     cv: Condvar,
 }
@@ -396,6 +468,20 @@ impl PinGuideFetcher {
         })
     }
 
+    /// Creates an offline-only `PinGuideFetcher` (for deterministic replay) that never spawns
+    /// background fetch workers or issues any HTTP requests.
+    pub fn new_offline(lang_getter: Arc<dyn Fn() -> String + Send + Sync>) -> Self {
+        Self::with_config(PinGuideConfig {
+            lang_getter,
+            offline: true,
+            ..Default::default()
+        })
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.inner.offline
+    }
+
     pub fn with_config(cfg: PinGuideConfig) -> Self {
         let trimmed = cfg.api_base.trim().trim_end_matches('/').to_owned();
         Self {
@@ -409,6 +495,7 @@ impl PinGuideFetcher {
                 fetch_json: cfg.fetch_json,
                 fetch_bytes: cfg.fetch_bytes,
                 timeout: cfg.timeout.max(Duration::from_millis(50)),
+                offline: cfg.offline,
                 state: Mutex::new(PinGuideState::default()),
                 cv: Condvar::new(),
             }),
@@ -464,6 +551,9 @@ impl PinGuideFetcher {
         on_done: GuideCallback,
         lang: Option<&str>,
     ) -> bool {
+        if self.inner.offline {
+            return false;
+        }
         let pid = pin_id.trim().to_owned();
         if !Self::is_fetchable_id(&pid) {
             return false;
@@ -482,7 +572,271 @@ impl PinGuideFetcher {
             return false;
         }
 
-        st.pending = Some((lang_tag, pid, map_id, on_done));
+        st.pending = Some((lang_tag, pid, GuideJobKind::Hoyolab { map_id }, on_done));
+        if !st.thread_alive {
+            st.thread_alive = true;
+            let inner = Arc::clone(&self.inner);
+            if std::thread::Builder::new()
+                .name("GH_PinGuide".to_owned())
+                .spawn(move || worker_loop(inner))
+                .is_err()
+            {
+                st.thread_alive = false;
+                st.pending = None;
+                return false;
+            }
+        }
+        self.inner.cv.notify_one();
+        true
+    }
+
+    /// Registers a text-only inline guide supplied directly by a third-party map provider
+    /// (e.g. Kongying / AppSample) into the LRU cache without hitting HoYoLAB HTTP APIs.
+    pub fn register_inline_guide(
+        &self,
+        pin_id: &str,
+        description: &str,
+        image_url: &str,
+        lang: Option<&str>,
+    ) {
+        let pid = pin_id.trim().to_owned();
+        if pid.is_empty() {
+            return;
+        }
+        let lang_tag = self.active_lang_tag(lang).to_owned();
+        // Same text rule as HoYoLAB guides: no CJK-only text in a VI/EN HUD (Kongying).
+        let clean_desc = text_for_hud_lang(&clean_guide_text(description), &lang_tag);
+        let safe_img = if is_allowed_provider_image_url(image_url) {
+            image_url.trim().to_owned()
+        } else {
+            String::new()
+        };
+        if clean_desc.is_empty() && safe_img.is_empty() {
+            return;
+        }
+        let cache_key = (lang_tag.clone(), pid.clone());
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.community_sources.contains_key(&pid) {
+            // The community job owns this pin's guide (it already includes the official image).
+            return;
+        }
+        if let Some((_, existing)) = st.cache.iter().find(|(k, _)| k == &cache_key)
+            && existing.image_bytes.as_ref().is_some_and(|b| !b.is_empty())
+        {
+            return;
+        }
+        if safe_img.is_empty() {
+            let guide = PinGuide {
+                pin_id: pid,
+                description: clean_desc,
+                image_url: String::new(),
+                image_bytes: None,
+                ok: true,
+                lang: lang_tag,
+                suggestion: None,
+            };
+            insert_guide_into_cache(&mut st, cache_key, guide);
+        }
+    }
+
+    /// Queues an SSRF-safe background image fetch for a third-party map provider pin whose
+    /// description and allowlisted HTTPS `image_url` were supplied by the browser extension.
+    pub fn request_inline_guide<F>(
+        &self,
+        pin_id: &str,
+        description: &str,
+        image_url: &str,
+        on_done: F,
+        lang: Option<&str>,
+    ) -> bool
+    where
+        F: FnOnce(PinGuide) + Send + 'static,
+    {
+        if self.inner.offline {
+            return false;
+        }
+        let pid = pin_id.trim().to_owned();
+        if pid.is_empty() {
+            return false;
+        }
+        let safe_img = if is_allowed_provider_image_url(image_url) {
+            image_url.trim().to_owned()
+        } else {
+            String::new()
+        };
+        if safe_img.is_empty() {
+            return false;
+        }
+        let lang_tag = self.active_lang_tag(lang).to_owned();
+        let clean_desc = text_for_hud_lang(&clean_guide_text(description), &lang_tag);
+        let cache_key = (lang_tag.clone(), pid.clone());
+
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stopped {
+            return false;
+        }
+        if let Some((_, existing)) = st.cache.iter().find(|(k, _)| k == &cache_key)
+            && existing.image_bytes.as_ref().is_some_and(|b| !b.is_empty())
+        {
+            return false;
+        }
+        if st.inflight.as_ref() == Some(&cache_key) {
+            return false;
+        }
+
+        st.pending = Some((
+            lang_tag,
+            pid,
+            GuideJobKind::Inline {
+                description: clean_desc,
+                image_url: safe_img,
+            },
+            Box::new(on_done),
+        ));
+        if !st.thread_alive {
+            st.thread_alive = true;
+            let inner = Arc::clone(&self.inner);
+            if std::thread::Builder::new()
+                .name("GH_PinGuide".to_owned())
+                .spawn(move || worker_loop(inner))
+                .is_err()
+            {
+                st.thread_alive = false;
+                st.pending = None;
+                return false;
+            }
+        }
+        self.inner.cv.notify_one();
+        true
+    }
+
+    /// Remembers where a third-party pin's community guide lives (AppSample comments thread).
+    /// Called for every pin the extension reports with a community guide.
+    pub fn register_community_source(&self, pin_id: &str, source: CommunitySource) {
+        let pid = pin_id.trim();
+        if pid.is_empty() || Self::is_fetchable_id(pid) {
+            return;
+        }
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.community_sources.len() >= MAX_COMMUNITY_SOURCES
+            && !st.community_sources.contains_key(pid)
+        {
+            st.community_sources.clear();
+        }
+        st.community_sources.insert(pid.to_owned(), source);
+    }
+
+    pub fn has_community_source(&self, pin_id: &str) -> bool {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.community_sources.contains_key(pin_id.trim())
+    }
+
+    /// `(index, total)` of the suggestion currently shown for `pin_id`, if it has a list.
+    pub fn community_position(&self, pin_id: &str, lang: Option<&str>) -> Option<(usize, usize)> {
+        let key = (self.active_lang_tag(lang).to_owned(), pin_id.trim().to_owned());
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.community_threads
+            .get(&key)
+            .filter(|t| !t.suggestions.is_empty())
+            .map(|t| (t.index + 1, t.suggestions.len()))
+    }
+
+    /// Queues the first community guide of a pin registered with `register_community_source`.
+    /// `official_text` / `official_image` are what the extension sent for the pin; the official
+    /// image becomes the first suggestion. Returns `false` when the pin has no community source,
+    /// is already cached or loading, or the fetcher is offline.
+    pub fn request_community_guide<F>(
+        &self,
+        pin_id: &str,
+        official_text: &str,
+        official_image: &str,
+        on_done: F,
+        lang: Option<&str>,
+    ) -> bool
+    where
+        F: FnOnce(PinGuide) + Send + 'static,
+    {
+        if self.inner.offline {
+            return false;
+        }
+        let pid = pin_id.trim().to_owned();
+        let lang_tag = self.active_lang_tag(lang).to_owned();
+        let cache_key = (lang_tag.clone(), pid.clone());
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(source) = st.community_sources.get(&pid).cloned() else {
+            return false;
+        };
+        if st.stopped
+            || st.cache.iter().any(|(k, _)| k == &cache_key)
+            || st.inflight.as_ref() == Some(&cache_key)
+        {
+            return false;
+        }
+        let official_image = if is_allowed_provider_image_url(official_image) {
+            official_image.trim().to_owned()
+        } else {
+            String::new()
+        };
+        let job = GuideJobKind::Community {
+            source,
+            official_text: official_text.to_owned(),
+            official_image,
+            advance: false,
+        };
+        self.enqueue_locked(st, (lang_tag, pid, job, Box::new(on_done)))
+    }
+
+    /// Moves a pin's guide to its next community suggestion (wrapping to the first).
+    pub fn next_community_suggestion<F>(
+        &self,
+        pin_id: &str,
+        on_done: F,
+        lang: Option<&str>,
+    ) -> NextSuggestion
+    where
+        F: FnOnce(PinGuide) + Send + 'static,
+    {
+        if self.inner.offline {
+            return NextSuggestion::Unavailable;
+        }
+        let pid = pin_id.trim().to_owned();
+        let lang_tag = self.active_lang_tag(lang).to_owned();
+        let key = (lang_tag.clone(), pid.clone());
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(source) = st.community_sources.get(&pid).cloned() else {
+            return NextSuggestion::Unavailable;
+        };
+        let Some(total) = st.community_threads.get(&key).map(|t| t.suggestions.len()) else {
+            return NextSuggestion::Unavailable;
+        };
+        if total == 0 {
+            return NextSuggestion::Unavailable;
+        }
+        if total == 1 {
+            return NextSuggestion::Single;
+        }
+        if st.stopped {
+            return NextSuggestion::Unavailable;
+        }
+        let job = GuideJobKind::Community {
+            source,
+            official_text: String::new(),
+            official_image: String::new(),
+            advance: true,
+        };
+        if self.enqueue_locked(st, (lang_tag, pid, job, Box::new(on_done))) {
+            NextSuggestion::Queued
+        } else {
+            NextSuggestion::Unavailable
+        }
+    }
+
+    fn enqueue_locked(
+        &self,
+        mut st: std::sync::MutexGuard<'_, PinGuideState>,
+        job: PendingJob,
+    ) -> bool {
+        st.pending = Some(job);
         if !st.thread_alive {
             st.thread_alive = true;
             let inner = Arc::clone(&self.inner);
@@ -509,6 +863,19 @@ impl PinGuideFetcher {
 
     pub fn fetch_sync(&self, pin_id: &str, map_id: i32, lang: Option<&str>) -> PinGuide {
         let lang_tag = self.active_lang_tag(lang).to_owned();
+        // Same rule as `request`: only bare HoYoLAB numeric ids reach the HoYoLAB API,
+        // so namespaced third-party ids (`appsample:`, `kongying:`) never leak there.
+        if self.inner.offline || !Self::is_fetchable_id(pin_id) {
+            return PinGuide {
+                pin_id: pin_id.to_owned(),
+                description: String::new(),
+                image_url: String::new(),
+                image_bytes: None,
+                ok: false,
+                lang: lang_tag,
+                suggestion: None,
+            };
+        }
         fetch_sync_inner(&self.inner, pin_id, map_id, &lang_tag)
     }
 }
@@ -653,6 +1020,7 @@ fn fetch_sync_inner(
             image_bytes: None,
             ok: false,
             lang: lang_tag.to_owned(),
+            suggestion: None,
         };
     };
 
@@ -664,6 +1032,7 @@ fn fetch_sync_inner(
             image_bytes: None,
             ok: false,
             lang: lang_tag.to_owned(),
+            suggestion: None,
         };
     }
 
@@ -749,12 +1118,197 @@ fn fetch_sync_inner(
         image_bytes,
         ok: true,
         lang: effective_lang.to_owned(),
+        suggestion: None,
+    }
+}
+
+fn insert_guide_into_cache(st: &mut PinGuideState, cache_key: (String, String), guide: PinGuide) {
+    if let Some(pos) = st.cache.iter().position(|(k, _)| k == &cache_key)
+        && let Some((_, old)) = st.cache.remove(pos)
+    {
+        st.cache_image_bytes = st
+            .cache_image_bytes
+            .saturating_sub(guide_image_bytes(&old));
+    }
+    st.cache_image_bytes = st
+        .cache_image_bytes
+        .saturating_add(guide_image_bytes(&guide));
+    st.cache.push_back((cache_key, guide));
+    while st.cache.len() > MAX_CACHE
+        || (st.cache_image_bytes > MAX_CACHE_IMAGE_BYTES && st.cache.len() > 1)
+    {
+        if let Some((_, evicted)) = st.cache.pop_front() {
+            st.cache_image_bytes = st
+                .cache_image_bytes
+                .saturating_sub(guide_image_bytes(&evicted));
+        } else {
+            break;
+        }
+    }
+}
+
+fn fetch_inline_image_inner(
+    inner: &PinGuideInner,
+    pin_id: &str,
+    description: &str,
+    image_url: &str,
+    lang_tag: &str,
+) -> PinGuide {
+    let mut image_bytes = None;
+    if is_allowed_provider_image_url(image_url) {
+        let img_total_timeout = inner
+            .timeout
+            .saturating_mul(3)
+            .min(Duration::from_secs(25))
+            .max(inner.timeout);
+        let bytes_res = match &inner.fetch_bytes {
+            Some(hook) => hook(image_url),
+            None => http_get_bytes_with_timeouts(
+                image_url,
+                inner.timeout,
+                img_total_timeout,
+                MAX_IMAGE_BYTES,
+            ),
+        };
+        if let Ok(bytes) = bytes_res
+            && !bytes.is_empty()
+        {
+            image_bytes = Some(bytes);
+        }
+    }
+    PinGuide {
+        pin_id: pin_id.to_owned(),
+        description: description.to_owned(),
+        image_url: image_url.to_owned(),
+        image_bytes,
+        ok: true,
+        lang: lang_tag.to_owned(),
+        suggestion: None,
+    }
+}
+
+fn download_provider_image(inner: &PinGuideInner, url: &str) -> Result<Vec<u8>, String> {
+    if !is_allowed_provider_image_url(url) {
+        return Err("image host not allowlisted".to_owned());
+    }
+    let img_total_timeout = inner
+        .timeout
+        .saturating_mul(3)
+        .min(Duration::from_secs(25))
+        .max(inner.timeout);
+    let bytes = match &inner.fetch_bytes {
+        Some(hook) => hook(url)?,
+        None => http_get_bytes_with_timeouts(url, inner.timeout, img_total_timeout, MAX_IMAGE_BYTES)?,
+    };
+    if bytes.is_empty() {
+        return Err("empty image response".to_owned());
+    }
+    Ok(bytes)
+}
+
+/// Loads the community suggestion list of a pin once, then the image of the suggestion to show
+/// (the current one, or the next one when `advance`). Images that download but are not
+/// screenshot-shaped are dropped from the list for good; failed downloads are skipped this time
+/// only. Gives up after `MAX_SUGGESTION_ATTEMPTS` downloads.
+fn fetch_community_inner(
+    inner: &PinGuideInner,
+    pin_id: &str,
+    lang_tag: &str,
+    source: &CommunitySource,
+    official_text: &str,
+    official_image: &str,
+    advance: bool,
+) -> PinGuide {
+    let key = (lang_tag.to_owned(), pin_id.to_owned());
+    let guide = |description: String, image_url: String, image_bytes: Option<Vec<u8>>, ok: bool, pos| PinGuide {
+        pin_id: pin_id.to_owned(),
+        description,
+        image_url,
+        image_bytes,
+        ok,
+        lang: lang_tag.to_owned(),
+        suggestion: pos,
+    };
+
+    let existing = {
+        let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.community_threads.get(&key).cloned()
+    };
+    let mut thread = match existing {
+        Some(t) => t,
+        None => {
+            let Ok(body) =
+                fetch_json_with_limit(inner, &source.comments_url(), MAX_COMMENT_LIST_JSON_BYTES)
+            else {
+                return guide(String::new(), String::new(), None, false, None);
+            };
+            CommunityThread {
+                suggestions: build_suggestions(&body, lang_tag, official_text, official_image),
+                index: 0,
+            }
+        }
+    };
+
+    let mut idx = if thread.suggestions.is_empty() {
+        0
+    } else if advance {
+        (thread.index + 1) % thread.suggestions.len()
+    } else {
+        thread.index.min(thread.suggestions.len() - 1)
+    };
+    let mut bytes: Option<Vec<u8>> = None;
+    let mut attempts = 0usize;
+    while !thread.suggestions.is_empty() {
+        let cand = thread.suggestions[idx].clone();
+        if cand.image_url.is_empty() {
+            break;
+        }
+        if attempts >= MAX_SUGGESTION_ATTEMPTS {
+            break;
+        }
+        attempts += 1;
+        match download_provider_image(inner, &cand.image_url) {
+            Ok(b) if cand.official || looks_like_screenshot(&b) => {
+                bytes = Some(b);
+                break;
+            }
+            Ok(_) => {
+                thread.suggestions.remove(idx);
+                if idx >= thread.suggestions.len() {
+                    idx = 0;
+                }
+            }
+            Err(_) => {
+                idx = (idx + 1) % thread.suggestions.len();
+            }
+        }
+    }
+    thread.index = idx;
+    let total = thread.suggestions.len();
+    let shown = thread.suggestions.get(idx).cloned();
+
+    {
+        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.community_threads.len() >= MAX_CACHE && !st.community_threads.contains_key(&key) {
+            let live: HashSet<(String, String)> = st.cache.iter().map(|(k, _)| k.clone()).collect();
+            st.community_threads.retain(|k, _| live.contains(k));
+        }
+        st.community_threads.insert(key, thread);
+    }
+
+    match shown {
+        None => guide(String::new(), String::new(), None, true, None),
+        Some(s) if s.image_url.is_empty() => guide(s.text, String::new(), None, true, Some((idx + 1, total))),
+        Some(s) if bytes.is_some() => guide(s.text, s.image_url, bytes, true, Some((idx + 1, total))),
+        // Every download tried failed: report the image error (not cached, so the next request
+        // retries from here).
+        Some(s) => guide(s.text, s.image_url, None, true, Some((idx + 1, total))),
     }
 }
 
 fn worker_loop(inner: Arc<PinGuideInner>) {
     loop {
-        let (lang_tag, pid, map_id, cb) = {
+        let (lang_tag, pid, job_kind, cb) = {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             while st.pending.is_none() && !st.stopped {
                 let (guard, _wait_res) = inner
@@ -771,14 +1325,34 @@ fn worker_loop(inner: Arc<PinGuideInner>) {
                 st.thread_alive = false;
                 return;
             }
-            let Some((lt, p, mid, callback)) = st.pending.take() else {
+            let Some((lt, p, kind, callback)) = st.pending.take() else {
                 continue;
             };
             st.inflight = Some((lt.clone(), p.clone()));
-            (lt, p, mid, callback)
+            (lt, p, kind, callback)
         };
 
-        let guide = fetch_sync_inner(&inner, &pid, map_id, &lang_tag);
+        let guide = match job_kind {
+            GuideJobKind::Hoyolab { map_id } => fetch_sync_inner(&inner, &pid, map_id, &lang_tag),
+            GuideJobKind::Inline {
+                description,
+                image_url,
+            } => fetch_inline_image_inner(&inner, &pid, &description, &image_url, &lang_tag),
+            GuideJobKind::Community {
+                source,
+                official_text,
+                official_image,
+                advance,
+            } => fetch_community_inner(
+                &inner,
+                &pid,
+                &lang_tag,
+                &source,
+                &official_text,
+                &official_image,
+                advance,
+            ),
+        };
         let cache_key = (lang_tag, pid);
 
         let should_cache = guide.ok
@@ -789,28 +1363,7 @@ fn worker_loop(inner: Arc<PinGuideInner>) {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.inflight = None;
             if should_cache {
-                if let Some(pos) = st.cache.iter().position(|(k, _)| k == &cache_key)
-                    && let Some((_, old)) = st.cache.remove(pos)
-                {
-                    st.cache_image_bytes = st
-                        .cache_image_bytes
-                        .saturating_sub(guide_image_bytes(&old));
-                }
-                st.cache_image_bytes = st
-                    .cache_image_bytes
-                    .saturating_add(guide_image_bytes(&guide));
-                st.cache.push_back((cache_key, guide.clone()));
-                while st.cache.len() > MAX_CACHE
-                    || (st.cache_image_bytes > MAX_CACHE_IMAGE_BYTES && st.cache.len() > 1)
-                {
-                    if let Some((_, evicted)) = st.cache.pop_front() {
-                        st.cache_image_bytes = st
-                            .cache_image_bytes
-                            .saturating_sub(guide_image_bytes(&evicted));
-                    } else {
-                        break;
-                    }
-                }
+                insert_guide_into_cache(&mut st, cache_key, guide.clone());
             }
         }
 
@@ -825,6 +1378,8 @@ pub struct LabelCatalogConfig {
     pub fetch_json: Option<JsonFetchHook>,
     pub on_loaded: Option<OnLabelsLoadedHook>,
     pub timeout: Duration,
+    /// When `true` (used by offline replay), disables all network fetches and background threads.
+    pub offline: bool,
 }
 
 impl Default for LabelCatalogConfig {
@@ -834,6 +1389,7 @@ impl Default for LabelCatalogConfig {
             fetch_json: None,
             on_loaded: None,
             timeout: Duration::from_secs(8),
+            offline: false,
         }
     }
 }
@@ -860,6 +1416,7 @@ struct LabelCatalogInner {
     fetch_json: Option<JsonFetchHook>,
     on_loaded: Option<OnLabelsLoadedHook>,
     timeout: Duration,
+    offline: bool,
     state: Mutex<LabelCatalogState>,
 }
 
@@ -887,6 +1444,13 @@ impl HoYoLABLabelCatalog {
         Self::default()
     }
 
+    pub fn new_offline() -> Self {
+        Self::with_config(LabelCatalogConfig {
+            offline: true,
+            ..Default::default()
+        })
+    }
+
     pub fn with_config(cfg: LabelCatalogConfig) -> Self {
         let trimmed = cfg.api_base.trim().trim_end_matches('/').to_owned();
         Self {
@@ -899,6 +1463,7 @@ impl HoYoLABLabelCatalog {
                 fetch_json: cfg.fetch_json,
                 on_loaded: cfg.on_loaded,
                 timeout: cfg.timeout.max(Duration::from_millis(50)),
+                offline: cfg.offline,
                 state: Mutex::new(LabelCatalogState::default()),
             }),
         }
@@ -937,6 +1502,9 @@ impl HoYoLABLabelCatalog {
     }
 
     pub fn fetch_sync(&self, map_id: i32, lang: Option<&str>) -> CoreResult<BTreeMap<i32, String>> {
+        if self.inner.offline {
+            return Err(CoreError::Sync("label catalog is offline".to_owned()));
+        }
         let short = short_lang(lang).to_owned();
         let lang_tag = hoyolab_lang_tag(Some(&short));
         let url = format!(
@@ -980,6 +1548,9 @@ impl HoYoLABLabelCatalog {
     }
 
     pub fn prefetch(&self, map_id: i32, lang: Option<&str>) {
+        if self.inner.offline {
+            return;
+        }
         let short = short_lang(lang).to_owned();
         let key = (map_id, short.clone());
         {
@@ -1255,6 +1826,7 @@ struct PinIconInner {
     disk_dir: PathBuf,
     catalog: Arc<HoYoLABLabelCatalog>,
     timeout: Duration,
+    offline: bool,
     generation: AtomicU64,
     state: Mutex<PinIconState>,
     worker_tx: Mutex<Option<mpsc::Sender<IconWorkerJob>>>,
@@ -1281,11 +1853,29 @@ impl std::fmt::Debug for PinIconCache {
 
 impl PinIconCache {
     pub fn new(disk_dir: PathBuf, catalog: Arc<HoYoLABLabelCatalog>, timeout: Duration) -> Self {
+        Self::new_with_offline(disk_dir, catalog, timeout, false)
+    }
+
+    pub fn new_offline(
+        disk_dir: PathBuf,
+        catalog: Arc<HoYoLABLabelCatalog>,
+        timeout: Duration,
+    ) -> Self {
+        Self::new_with_offline(disk_dir, catalog, timeout, true)
+    }
+
+    fn new_with_offline(
+        disk_dir: PathBuf,
+        catalog: Arc<HoYoLABLabelCatalog>,
+        timeout: Duration,
+        offline: bool,
+    ) -> Self {
         Self {
             inner: Arc::new(PinIconInner {
                 disk_dir,
                 catalog,
                 timeout: timeout.max(Duration::from_millis(50)),
+                offline,
                 generation: AtomicU64::new(0),
                 state: Mutex::new(PinIconState::default()),
                 worker_tx: Mutex::new(None),
@@ -1348,6 +1938,9 @@ impl PinIconCache {
         if let Some(cached) = self.get_cached_bytes(map_id, label_id) {
             return Some(cached);
         }
+        if self.inner.offline {
+            return None;
+        }
         self.inner.fetch_and_save_one_sync(map_id, label_id)
     }
 
@@ -1356,6 +1949,9 @@ impl PinIconCache {
     pub fn get_or_fetch_ui_asset_bytes_sync(&self, asset: MarkerUiAsset) -> Option<Vec<u8>> {
         if let Some(cached) = self.get_ui_asset_bytes(asset) {
             return Some(cached);
+        }
+        if self.inner.offline {
+            return None;
         }
         self.inner.fetch_and_save_ui_asset_sync(asset)
     }
@@ -1406,7 +2002,7 @@ impl PinIconCache {
 
     /// Enqueues an async background download for `(map_id, label_id)` if not cached/inflight/missing.
     pub fn request_icon_async(&self, map_id: i32, label_id: i32) {
-        if label_id <= 0 {
+        if self.inner.offline || label_id <= 0 {
             return;
         }
         if self.icon_path(map_id, label_id).is_file() {
@@ -1429,7 +2025,7 @@ impl PinIconCache {
 
     /// Enqueues an async background download for an official HoYoLAB marker UI sprite.
     pub fn request_ui_asset_async(&self, asset: MarkerUiAsset) {
-        if self.ui_asset_path(asset).is_file() {
+        if self.inner.offline || self.ui_asset_path(asset).is_file() {
             return;
         }
         {
@@ -1859,7 +2455,7 @@ mod tests {
 
         // Async prefetch triggers on_loaded callback
         catalog.prefetch(7, Some("en"));
-        for _ in 0..40 {
+        for _ in 0..750 {
             if !loaded_events.lock().unwrap().is_empty() {
                 break;
             }
@@ -2484,6 +3080,50 @@ mod tests {
     }
 
     #[test]
+    fn third_party_provider_inline_guide_ssrf_allowlist_and_async_fetch() {
+        assert!(is_allowed_provider_image_url(
+            "https://assets.yuanshen.site/images/560.jpg"
+        ));
+        assert!(is_allowed_provider_image_url(
+            "https://game-cdn.appsample.com/gim/images/123.jpg"
+        ));
+        assert!(!is_allowed_provider_image_url(
+            "http://assets.yuanshen.site/images/560.jpg"
+        ));
+        assert!(!is_allowed_provider_image_url(
+            "https://127.0.0.1/evil.png"
+        ));
+        assert!(!is_allowed_provider_image_url(
+            "https://evil.example.com/assets.yuanshen.site/a.png"
+        ));
+
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_bytes: Some(Arc::new(|url| {
+                assert_eq!(url, "https://assets.yuanshen.site/images/560.jpg");
+                Ok(b"KY_IMG_OK".to_vec())
+            })),
+            ..Default::default()
+        });
+        assert!(!PinGuideFetcher::is_fetchable_id("kongying:560"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(fetcher.request_inline_guide(
+            "kongying:560",
+            "<b>Under the bridge</b>",
+            "https://assets.yuanshen.site/images/560.jpg",
+            move |g| {
+                let _ = tx.send(g);
+            },
+            Some("en"),
+        ));
+        let g = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(g.ok);
+        assert_eq!(g.description, "Under the bridge");
+        assert_eq!(g.image_bytes.as_deref(), Some(b"KY_IMG_OK".as_slice()));
+        assert!(fetcher.get_cached("kongying:560", Some("en")).is_some());
+        fetcher.stop();
+    }
+
+    #[test]
     fn guide_provider_trait_delegates_cleanly() {
         let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
             fetch_json: Some(Arc::new(|url| {
@@ -2576,5 +3216,355 @@ mod tests {
         cache.stop();
         assert!(!cache.has_active_worker());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_pin_guide_label_catalog_and_icon_cache_make_zero_requests() {
+        use std::sync::atomic::AtomicUsize;
+
+        let json_calls = Arc::new(AtomicUsize::new(0));
+        let bytes_calls = Arc::new(AtomicUsize::new(0));
+        let jc1 = Arc::clone(&json_calls);
+        let bc1 = Arc::clone(&bytes_calls);
+
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            offline: true,
+            fetch_json: Some(Arc::new(move |_url| {
+                jc1.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(json!({"retcode": 0, "data": {"info": {"content": "x", "img": ""}}}))
+            })),
+            fetch_bytes: Some(Arc::new(move |_url| {
+                bc1.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(vec![1, 2, 3, 4])
+            })),
+            ..Default::default()
+        });
+        assert!(fetcher.is_offline());
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        assert!(!fetcher.request("12345", 2, move |g| { let _ = tx.send(g); }, Some("en")));
+        assert!(!fetcher.is_loading("12345", Some("en")));
+        assert!(!fetcher.request_inline_guide(
+            "appsample:9",
+            "desc",
+            "https://game-cdn.appsample.com/x.png",
+            |_| {},
+            Some("en"),
+        ));
+        let sync_res = fetcher.fetch_sync("12345", 2, Some("en"));
+        assert!(!sync_res.ok);
+
+        // Text-only inline registration still works offline with zero HTTP calls.
+        fetcher.register_inline_guide("appsample:9", "<b>Local</b> tip", "", Some("en"));
+        let cached = fetcher.get_cached("appsample:9", Some("en")).expect("inline cached");
+        assert_eq!(cached.description, "Local tip");
+
+        let jc2 = Arc::clone(&json_calls);
+        let catalog = Arc::new(HoYoLABLabelCatalog::with_config(LabelCatalogConfig {
+            offline: true,
+            fetch_json: Some(Arc::new(move |_url| {
+                jc2.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(json!({"retcode": 0, "data": {"tree": []}}))
+            })),
+            ..Default::default()
+        }));
+        assert!(catalog.fetch_sync(2, Some("en")).is_err());
+        catalog.prefetch(2, Some("en"));
+        assert!(catalog.get_label(2, Some(44), Some("en")).is_none());
+        assert!(catalog.get_icon_url(2, 44).is_none());
+
+        let dir = std::env::temp_dir().join(format!(
+            "gh_pin_icon_offline_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let icon_cache = PinIconCache::new_offline(dir.clone(), catalog, Duration::from_secs(1));
+        icon_cache.request_icon_async(2, 44);
+        icon_cache.request_ui_asset_async(MarkerUiAsset::BgNormal);
+        assert!(icon_cache.get_or_fetch_icon_bytes_sync(2, 44).is_none());
+        assert!(icon_cache.get_or_fetch_ui_asset_bytes_sync(MarkerUiAsset::BgNormal).is_none());
+        assert!(!icon_cache.has_active_worker());
+
+        assert_eq!(json_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(bytes_calls.load(AtomicOrdering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn namespaced_and_non_numeric_pin_ids_never_hit_hoyolab_network() {
+        let json_calls = Arc::new(AtomicUsize::new(0));
+        let jc = Arc::clone(&json_calls);
+
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(move |_url| {
+                jc.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(json!({
+                    "retcode": 0,
+                    "data": {
+                        "info": {
+                            "content": "HoYoLAB tip",
+                            "img": "https://upload-os-bbs.hoyoverse.com/tip.png"
+                        }
+                    }
+                }))
+            })),
+            fetch_bytes: Some(Arc::new(|_| Ok(b"PNG_OK".to_vec()))),
+            ..Default::default()
+        });
+        let provider: &dyn GuideProvider = &fetcher;
+
+        for invalid_id in [
+            "appsample:7201",
+            "kongying:777",
+            "custom:1",
+            "",
+            "   ",
+            "abc",
+            "123abc",
+            "-42",
+            "12.34",
+            "123:456",
+        ] {
+            assert!(
+                !PinGuideFetcher::is_fetchable_id(invalid_id),
+                "expected is_fetchable_id({invalid_id:?}) == false"
+            );
+            assert!(
+                !provider.is_fetchable(invalid_id),
+                "expected provider.is_fetchable({invalid_id:?}) == false"
+            );
+            assert!(
+                !fetcher.request(invalid_id, 2, |_| {}, Some("en")),
+                "fetcher.request({invalid_id:?}) must return false"
+            );
+            assert!(
+                !provider.request_guide(invalid_id, 2, Box::new(|_| {}), Some("en")),
+                "provider.request_guide({invalid_id:?}) must return false"
+            );
+            let g = fetcher.fetch_sync(invalid_id, 2, Some("en"));
+            assert!(!g.ok, "fetcher.fetch_sync({invalid_id:?}) must not succeed");
+            assert_eq!(g.pin_id, invalid_id);
+            assert!(g.description.is_empty() && g.image_bytes.is_none());
+            let g = provider.fetch_guide(invalid_id, 2, Some("en"));
+            assert!(!g.ok, "provider.fetch_guide({invalid_id:?}) must not succeed");
+        }
+        assert_eq!(
+            json_calls.load(AtomicOrdering::SeqCst),
+            0,
+            "namespaced/non-numeric IDs must trigger 0 HoYoLAB network calls via request_guide, fetch_sync or fetch_guide"
+        );
+
+        // Pure-digit HoYoLAB IDs are fetchable and perform the HoYoLAB call when fetched.
+        for valid_id in ["1", "42", "107596", " 999 "] {
+            assert!(
+                PinGuideFetcher::is_fetchable_id(valid_id),
+                "expected is_fetchable_id({valid_id:?}) == true"
+            );
+            assert!(provider.is_fetchable(valid_id));
+        }
+        let g = provider.fetch_guide("107596", 2, Some("en"));
+        assert!(g.ok);
+        assert_eq!(g.description, "HoYoLAB tip");
+        assert_eq!(json_calls.load(AtomicOrdering::SeqCst), 1);
+
+        fetcher.stop();
+    }
+
+    #[test]
+    fn allowed_provider_image_domains_exhaustive_ssrf_allow_and_deny() {
+        assert_eq!(
+            ALLOWED_PROVIDER_IMAGE_DOMAINS,
+            &[
+                "hoyoverse.com",
+                "hoyolab.com",
+                "mihoyo.com",
+                "assets.yuanshen.site",
+                "tiles.yuanshen.site",
+                "game-cdn.appsample.com",
+                "media.mapgenie.io",
+                "assets.gamedot.org",
+            ]
+        );
+
+        // Every allowlisted domain and valid subdomain over HTTPS must be accepted;
+        // every plain HTTP variant must be rejected.
+        for &domain in ALLOWED_PROVIDER_IMAGE_DOMAINS {
+            let exact = format!("https://{domain}/img/pin.png");
+            let sub = format!("https://cdn.{domain}/img/pin.webp?v=2");
+            let http = format!("http://{domain}/img/pin.png");
+            assert!(is_allowed_provider_image_url(&exact), "must accept {exact}");
+            assert!(is_allowed_provider_image_url(&sub), "must accept {sub}");
+            assert!(!is_allowed_provider_image_url(&http), "must reject {http}");
+        }
+
+        // SSRF, IP literals, suffix spoofs, userinfo tricks, non-HTTPS schemes, ports, control chars.
+        let rejected = [
+            "",
+            "   ",
+            "https://127.0.0.1/a.png",
+            "https://[::1]/a.png",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/internal.png",
+            "https://evil-appsample.com/a.png",
+            "https://evil-game-cdn.appsample.com/a.png",
+            "https://yuanshen.site.evil.com/a.png",
+            "https://assets.yuanshen.site.evil.com/a.png",
+            "https://media.mapgenie.io.evil.com/a.png",
+            "https://assets.gamedot.org.evil.com/a.png",
+            "https://not-hoyolab.com/a.png",
+            "https://appsample.com@evil.com/a.png",
+            "https://game-cdn.appsample.com@evil.com/a.png",
+            "https://assets.yuanshen.site:443@evil.com/a.png",
+            "https://assets.yuanshen.site\\@evil.com/a.png",
+            "https://assets.yuanshen.site:8443/a.png",
+            "https://.assets.yuanshen.site/a.png",
+            "file:///C:/Windows/win.ini",
+            "file://assets.yuanshen.site/a.png",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "javascript:void(0)",
+            "ftp://assets.yuanshen.site/a.png",
+            "https://assets.yuanshen.site/a.png\r\nX-Inject: 1",
+        ];
+        for url in rejected {
+            assert!(
+                !is_allowed_provider_image_url(url),
+                "must reject untrusted/SSRF URL: {url:?}"
+            );
+        }
+    }
+
+    fn png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(w, h))
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    fn community_fetcher(json_calls: Arc<AtomicUsize>) -> PinGuideFetcher {
+        PinGuideFetcher::with_config(PinGuideConfig {
+            lang_getter: Arc::new(|| "en".to_owned()),
+            fetch_json: Some(Arc::new(move |url| {
+                json_calls.fetch_add(1, Ordering::SeqCst);
+                assert!(url.starts_with("https://cache-v2.lemonapi.com/comments/v2?"), "{url}");
+                assert!(url.contains("collection=o17&docId=900"), "{url}");
+                Ok(json!({"data": {
+                    "summary": {"content": "Behind the crates."},
+                    "comments": [
+                        {"content": "my favourite character", "lang": "en", "vote": 90, "image": "/gim/comments/o17/900/portrait.jpg"},
+                        {"content": "behind the crates", "lang": "en", "vote": 80, "image": "/gim/comments/o17/900/good1.jpg"},
+                        {"content": "lol", "lang": "en", "vote": 70, "image": "/gim/comments/o17/900/tiny.jpg"},
+                        {"content": "here", "lang": "en", "vote": 60, "image": "/gim/comments/o17/900/broken.jpg"},
+                        {"content": "next to the stairs", "lang": "en", "vote": 50, "image": "/gim/comments/o17/900/good2.jpg"}
+                    ]
+                }}))
+            })),
+            fetch_bytes: Some(Arc::new(|url| {
+                if url.ends_with("/portrait.jpg") {
+                    Ok(png_bytes(885, 1080))
+                } else if url.ends_with("/tiny.jpg") {
+                    Ok(png_bytes(250, 154))
+                } else if url.ends_with("/broken.jpg") {
+                    Err("HTTP 503".to_owned())
+                } else {
+                    Ok(png_bytes(1280, 720))
+                }
+            })),
+            ..Default::default()
+        })
+    }
+
+    fn wait_guide(f: impl FnOnce(Box<dyn FnOnce(PinGuide) + Send>) -> bool) -> PinGuide {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(f(Box::new(move |g| {
+            let _ = tx.send(g);
+        })));
+        rx.recv_timeout(Duration::from_secs(5)).expect("guide")
+    }
+
+    #[test]
+    fn community_guide_steps_through_vote_ordered_screenshots() {
+        let json_calls = Arc::new(AtomicUsize::new(0));
+        let fetcher = community_fetcher(Arc::clone(&json_calls));
+        let pid = "appsample:900";
+
+        // Unregistered pins and HoYoLAB ids have no community guide.
+        assert!(!fetcher.request_community_guide(pid, "", "", |_| {}, None));
+        assert_eq!(fetcher.next_community_suggestion(pid, |_| {}, None), NextSuggestion::Unavailable);
+        fetcher.register_community_source("107156", CommunitySource::appsample("o17", "107156").unwrap());
+        assert!(!fetcher.has_community_source("107156"));
+
+        fetcher.register_community_source(pid, CommunitySource::appsample("o17", "900").unwrap());
+        assert!(fetcher.has_community_source(pid));
+
+        // The top-voted portrait image is dropped; the first screenshot is shown.
+        let g1 = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert!(g1.ok);
+        assert!(g1.image_url.ends_with("/good1.jpg"), "{}", g1.image_url);
+        assert!(g1.image_bytes.is_some());
+        assert_eq!(g1.description, "Behind the crates.\n\u{201C}behind the crates\u{201D}");
+        assert_eq!(g1.suggestion, Some((1, 4)));
+        assert_eq!(fetcher.get_cached(pid, None).unwrap().suggestion, Some((1, 4)));
+        assert!(!fetcher.request_community_guide(pid, "", "", |_| {}, None), "cached");
+
+        // Next: the tiny image is dropped, the broken one skipped, the next screenshot shown.
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert_eq!(
+            fetcher.next_community_suggestion(pid, move |g| { let _ = tx.send(g); }, None),
+            NextSuggestion::Queued
+        );
+        let g2 = rx.recv_timeout(Duration::from_secs(5)).expect("next guide");
+        assert!(g2.image_url.ends_with("/good2.jpg"), "{}", g2.image_url);
+        assert_eq!(g2.suggestion, Some((3, 3)));
+        assert_eq!(fetcher.community_position(pid, None), Some((3, 3)));
+        assert!(fetcher.get_cached(pid, None).unwrap().image_url.ends_with("/good2.jpg"));
+
+        // Past the end it wraps to the first suggestion.
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert_eq!(
+            fetcher.next_community_suggestion(pid, move |g| { let _ = tx.send(g); }, None),
+            NextSuggestion::Queued
+        );
+        let g3 = rx.recv_timeout(Duration::from_secs(5)).expect("wrapped guide");
+        assert!(g3.image_url.ends_with("/good1.jpg"), "{}", g3.image_url);
+        assert_eq!(g3.suggestion, Some((1, 3)));
+
+        // The thread was fetched once and reused.
+        assert_eq!(json_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn community_guide_with_one_suggestion_reports_single() {
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            lang_getter: Arc::new(|| "vi".to_owned()),
+            fetch_json: Some(Arc::new(|_| {
+                Ok(json!({"data": {"summary": {"content": "On the roof."}, "comments": []}}))
+            })),
+            fetch_bytes: Some(Arc::new(|_| Err("no images expected".to_owned()))),
+            ..Default::default()
+        });
+        let pid = "appsample:5";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
+        let g = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        // English summary is the fallback for a Vietnamese HUD, like HoYoLAB's en-us tier.
+        assert_eq!(g.description, "On the roof.");
+        assert!(g.image_url.is_empty());
+        assert_eq!(g.suggestion, Some((1, 1)));
+        assert_eq!(fetcher.next_community_suggestion(pid, |_| {}, None), NextSuggestion::Single);
+    }
+
+    #[test]
+    fn inline_provider_text_follows_hoyolab_language_rule() {
+        let fetcher = PinGuideFetcher::new_offline(Arc::new(|| "vi".to_owned()));
+        fetcher.register_inline_guide("kongying:1", "宝箱在箱子后面", "", None);
+        assert!(fetcher.get_cached("kongying:1", None).is_none(), "CJK-only text kept out of a VI HUD");
+        fetcher.register_inline_guide("kongying:2", "Rương sau thùng gỗ", "", None);
+        assert_eq!(fetcher.get_cached("kongying:2", None).unwrap().description, "Rương sau thùng gỗ");
+
+        // A pin with a community source is left to the community job.
+        fetcher.register_community_source("appsample:7", CommunitySource::appsample("o3", "7").unwrap());
+        fetcher.register_inline_guide("appsample:7", "text", "", None);
+        assert!(fetcher.get_cached("appsample:7", None).is_none());
     }
 }

@@ -1,7 +1,17 @@
 (function () {
   'use strict';
 
-  if (!window.location.pathname.includes('/interactive-map/')) {
+  function isSupportedMapPage(loc) {
+    if (!loc) return false;
+    const host = String(loc.hostname || '').toLowerCase();
+    const path = String(loc.pathname || '');
+    if (host.includes('hoyolab.com')) return path.includes('/interactive-map/');
+    if (host === 'v3.yuanshen.site' || host === 'yuanshen.site') return true;
+    if (host === 'genshin-impact-map.appsample.com') return true;
+    return false;
+  }
+
+  if (!isSupportedMapPage(window.location)) {
     return;
   }
 
@@ -9,6 +19,9 @@
     ? chrome.runtime.id
     : null;
   if (window.__gh_bridge_loaded && window.__gh_bridge_runtime_id === currentRuntimeId && window.__gh_bridge_alive) {
+    if (typeof window.__gh_bridge_reconnect_now === 'function') {
+      window.__gh_bridge_reconnect_now();
+    }
     return;
   }
   window.__gh_bridge_loaded = true;
@@ -104,6 +117,23 @@
       scheduleReconnect();
     }
   }
+
+  function reconnectNow() {
+    if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) {
+      window.__gh_bridge_alive = false;
+      return false;
+    }
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    reconnectAttempt = 0;
+    if (!port) {
+      connectPort();
+    }
+    return true;
+  }
+  window.__gh_bridge_reconnect_now = reconnectNow;
 
   window.addEventListener('message', (e) => {
     if (e.source !== window || !e.data || e.data.__gh_ext !== true || e.data.dir !== 'to-bg') {

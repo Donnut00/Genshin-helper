@@ -6,6 +6,7 @@
 pub mod assets;
 pub mod atomic_io;
 pub mod config;
+pub mod cross_map_import;
 pub mod frame;
 pub mod i18n;
 pub mod map_bridge;
@@ -14,16 +15,18 @@ pub mod nav_controller;
 pub mod npz;
 pub mod paths;
 pub mod protocol;
+pub mod provenance;
 pub mod route_doc;
+pub mod sha256;
 pub mod traits;
 pub mod tsp_route;
 pub mod ui_layout;
 
 use thiserror::Error;
 
-pub const APP_VERSION: &str = "5.7.0";
-pub const SCRIPT_VERSION: &str = "v5.7.0";
-pub const HOST_VERSION: &str = "5.7.0";
+pub const APP_VERSION: &str = "5.8.0";
+pub const SCRIPT_VERSION: &str = "v5.8.0";
+pub const HOST_VERSION: &str = "5.8.0";
 
 pub const PINNED_EXTENSION_ID: &str = "nfkijdoblmphmdljfogooajhbldkeojh";
 pub const NATIVE_HOST_NAME: &str = "com.genshinhelper.host";

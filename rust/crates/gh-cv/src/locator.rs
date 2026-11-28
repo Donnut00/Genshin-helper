@@ -38,6 +38,23 @@ pub const WORLD_ANCHOR_MAP_IDS: [i32; 4] = [2, 9, 34, 36];
 pub const ARROW_PIVOT_OFFSET_PX_1440: f64 = 2.78;
 pub const DEFAULT_ICON_ANCHOR_OFFSET_PX_1440: (f64, f64) = (0.0, 5.0);
 
+const PASS1_CYAN_FLOOD_FRAC: f64 = 0.15;
+const PASS1_STRICT_MIN_S: u8 = 185;
+const PASS1_STRICT_MIN_V: u8 = 180;
+const PASS2B_CYAN_FLOOD_FRAC: f64 = 0.25;
+
+const PREV_BONUS_MIN_TERRAIN_SCORE: f64 = 0.22;
+const PREV_BONUS_MAX_TERRAIN_DEFICIT: f64 = 0.08;
+
+pub(crate) const WEAK_MATCH_TERRAIN_CHECK_THRESH: f64 = 0.28;
+const WEAK_MATCH_TERRAIN_REJECT_THRESH: f64 = 0.12;
+const VOTE_UNHINTED_MIN_TERRAIN_SCORE: f64 = 0.15;
+const TERRAIN_GUARD_MIN_ALT_SCORE: f64 = 0.30;
+const TERRAIN_GUARD_MIN_MARGIN: f64 = 0.12;
+// Must bridge the 8 w refine_transform_with_terrain cap (and match the 15 w QA threshold)
+// so 15..40 w weak 2-point false locks are not left uncorrected in an 8..40 w dead zone.
+const TERRAIN_GUARD_MIN_SHIFT_W: f64 = 15.0;
+
 pub const DEFAULT_AREA_NAMES: &[(i32, &str)] = &[
     (1, "Mondstadt"),
     (2, "Liyue"),
@@ -68,8 +85,26 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
         40,
         &[
             "suong nguyet",
+            "frost moon",
             "cao nguyen trang",
             "nguyen trang",
+            "moon plateau",
+            "bien trang dat dao",
+            "bien trang",
+            "ien trang",
+            "trang dat",
+            "trang det",
+            "dat dao",
+            "det dao",
+            "vung toi cua mat trang",
+            "vung toi",
+            "toi cua",
+            "cua mat trang",
+            "cua mot trang",
+            "mat trang",
+            "mot trang",
+            "dark side of the moon",
+            "far side of the moon",
             "ungien",
             "nuur",
             "ibni",
@@ -94,6 +129,7 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "court",
             "merusea",
             "morte",
+            "khu more",
             "erinnyes",
             "nostoi",
             "romaritime",
@@ -115,6 +151,10 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "sa mac",
             "vissudha",
             "desert",
+            "bien cat",
+            "tru cot",
+            "xoi mon",
+            "gio lang",
         ],
     ),
     (
@@ -126,6 +166,10 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "dao quang",
             "quy ly",
             "tram ngoc",
+            "thuong coc",
+            "man lam",
+            "ngoai o li sa",
+            "li sa",
             "chenyu",
             "quynh co",
             "song quynh",
@@ -168,6 +212,8 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "tepeacac",
             "ven hoa",
             "long chao",
+            "chao van hoa",
+            "quahuacan",
             "tequemecan",
             "quenepa",
             "malipo",
@@ -179,7 +225,19 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "tieng vang",
         ],
     ),
-    (13, &["nod-krai", "nod krai", "lempe", "lempo", "hiisi", "nodkrai"]),
+    (
+        13,
+        &[
+            "nod-krai",
+            "nod krai",
+            "lempe",
+            "lempo",
+            "hiisi",
+            "paha",
+            "tro phu",
+            "nodkrai",
+        ],
+    ),
     (
         16,
         &[
@@ -200,6 +258,9 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "dinh bang",
             "vuon vo uu",
             "novokitezhgrad",
+            "novokjtezhgrad",
+            "novokitezh",
+            "belovod",
             "kitezh",
             "sai canh",
             "dinh sai canh",
@@ -225,7 +286,7 @@ pub fn icon_anchor_offset_px(label_id: i32, scale_ui: f64) -> (f64, f64) {
 const fn map_base_scale_cfg(map_id: i32) -> f64 {
     match map_id {
         2 => 1.12,
-        7 => 0.49,
+        7 => 0.80,
         9 => 0.75,
         34 => 0.60,
         36 => 0.80,
@@ -495,6 +556,18 @@ impl CaveBitMask {
     }
 }
 
+struct TerrainQuery<'a> {
+    frame_gray: ArrayView2<'a, u8>,
+    crop: ArrayView2<'a, u8>,
+    raster: &'a TerrainRaster,
+    map_id: i32,
+    scale: f64,
+    rx0: usize,
+    ry0: usize,
+    cw: usize,
+    ch: usize,
+}
+
 #[derive(Debug, Clone)]
 struct FloorResolveResult {
     is_hoyolab_underground: bool,
@@ -526,20 +599,26 @@ struct TrackingState {
     last_map_id: Option<i32>,
 }
 
-pub struct MapLocator {
-    db: Arc<MultimapDb>,
+struct LocatorSharedAssets {
     map_order: Vec<i32>,
     area_names_map: BTreeMap<i32, String>,
     area_bboxes: HashMap<(i32, Option<i32>), [f64; 4]>,
     edge_indices: HashMap<i32, MapSpatialIndex>,
     underground_groups: Vec<PointGroupEntry>,
     cave_masks: HashMap<String, CaveBitMask>,
-    terrain_data: BTreeMap<i32, Arc<TerrainRaster>>,
     terrain_npz_path: Option<PathBuf>,
     lazy_terrain_map_ids: HashSet<i32>,
+    ui_anchors: HashMap<String, Array3<u8>>,
+    initial_floor_label_index: HashMap<(i32, String), String>,
+    submap_terrain_cache: Mutex<HashMap<i32, Arc<TerrainRaster>>>,
+}
+
+pub struct MapLocator {
+    db: Arc<MultimapDb>,
+    shared: Arc<LocatorSharedAssets>,
+    terrain_data: BTreeMap<i32, Arc<TerrainRaster>>,
     lazy_terrain_slot: Mutex<Option<(i32, Arc<TerrainRaster>)>>,
     lazy_terrain_disabled: bool,
-    ui_anchors: HashMap<String, Array3<u8>>,
     elev_tpl_cache: Mutex<HashMap<usize, [Array3<u8>; 4]>>,
     floor_label_index: Mutex<HashMap<(i32, String), String>>,
     ocr: Option<Arc<dyn OcrProvider>>,
@@ -1084,20 +1163,40 @@ impl MapLocator {
 
         Self {
             db: Arc::new(db),
-            map_order,
-            area_names_map,
-            area_bboxes,
-            edge_indices,
-            underground_groups,
-            cave_masks,
+            shared: Arc::new(LocatorSharedAssets {
+                map_order,
+                area_names_map,
+                area_bboxes,
+                edge_indices,
+                underground_groups,
+                cave_masks,
+                terrain_npz_path,
+                lazy_terrain_map_ids,
+                ui_anchors,
+                initial_floor_label_index: floor_label_index.clone(),
+                submap_terrain_cache: Mutex::new(HashMap::new()),
+            }),
             terrain_data,
-            terrain_npz_path,
-            lazy_terrain_map_ids,
             lazy_terrain_slot: Mutex::new(None),
             lazy_terrain_disabled: false,
-            ui_anchors,
             elev_tpl_cache: Mutex::new(HashMap::new()),
             floor_label_index: Mutex::new(floor_label_index),
+            ocr,
+            tracking: Mutex::new(TrackingState::default()),
+        }
+    }
+
+    /// Creates an isolated per-session [`MapLocator`] sharing read-only datasets (`Arc`)
+    /// with fresh per-session tracking state, caches, and optional OCR provider.
+    pub fn clone_for_session(&self, ocr: Option<Arc<dyn OcrProvider>>) -> Self {
+        Self {
+            db: Arc::clone(&self.db),
+            shared: Arc::clone(&self.shared),
+            terrain_data: self.terrain_data.clone(),
+            lazy_terrain_slot: Mutex::new(None),
+            lazy_terrain_disabled: self.lazy_terrain_disabled,
+            elev_tpl_cache: Mutex::new(HashMap::new()),
+            floor_label_index: Mutex::new(self.shared.initial_floor_label_index.clone()),
             ocr,
             tracking: Mutex::new(TrackingState::default()),
         }
@@ -1125,7 +1224,7 @@ impl MapLocator {
 
     pub fn has_terrain_for_map(&self, map_id: i32) -> bool {
         self.terrain_data.contains_key(&map_id)
-            || (!self.lazy_terrain_disabled && self.lazy_terrain_map_ids.contains(&map_id))
+            || (!self.lazy_terrain_disabled && self.shared.lazy_terrain_map_ids.contains(&map_id))
     }
 
     pub fn terrain_map_count(&self) -> usize {
@@ -1133,7 +1232,7 @@ impl MapLocator {
             self.terrain_data.len()
         } else {
             let mut count = self.terrain_data.len();
-            for mid in &self.lazy_terrain_map_ids {
+            for mid in &self.shared.lazy_terrain_map_ids {
                 if !self.terrain_data.contains_key(mid) {
                     count += 1;
                 }
@@ -1146,7 +1245,7 @@ impl MapLocator {
         if let Some(raster) = self.terrain_data.get(&map_id) {
             return Some(Arc::clone(raster));
         }
-        if self.lazy_terrain_disabled || !self.lazy_terrain_map_ids.contains(&map_id) {
+        if self.lazy_terrain_disabled || !self.shared.lazy_terrain_map_ids.contains(&map_id) {
             return None;
         }
         if let Ok(guard) = self.lazy_terrain_slot.lock()
@@ -1155,11 +1254,22 @@ impl MapLocator {
         {
             return Some(Arc::clone(raster));
         }
-        let npz_path = self.terrain_npz_path.as_ref()?;
+        if let Ok(guard) = self.shared.submap_terrain_cache.lock()
+            && let Some(raster) = guard.get(&map_id)
+        {
+            if let Ok(mut slot) = self.lazy_terrain_slot.lock() {
+                *slot = Some((map_id, Arc::clone(raster)));
+            }
+            return Some(Arc::clone(raster));
+        }
+        let npz_path = self.shared.terrain_npz_path.as_ref()?;
         if !npz_path.is_file() {
             return None;
         }
         let raster = load_single_terrain_raster_from_file(npz_path, map_id)?;
+        if let Ok(mut shared_guard) = self.shared.submap_terrain_cache.lock() {
+            shared_guard.entry(map_id).or_insert_with(|| Arc::clone(&raster));
+        }
         if let Ok(mut guard) = self.lazy_terrain_slot.lock() {
             *guard = Some((map_id, Arc::clone(&raster)));
         }
@@ -1175,15 +1285,15 @@ impl MapLocator {
     }
 
     pub fn area_names_map(&self) -> &BTreeMap<i32, String> {
-        &self.area_names_map
+        &self.shared.area_names_map
     }
 
     pub fn cave_masks(&self) -> &HashMap<String, CaveBitMask> {
-        &self.cave_masks
+        &self.shared.cave_masks
     }
 
     pub fn ui_anchors(&self) -> &HashMap<String, Array3<u8>> {
-        &self.ui_anchors
+        &self.shared.ui_anchors
     }
 
     pub fn has_ocr(&self) -> bool {
@@ -1222,7 +1332,7 @@ impl MapLocator {
         };
         let y0 = (h as f64 * 0.88) as usize;
         let y1 = (h as f64 * 0.96) as usize;
-        let x0 = (w as f64 * 0.80) as usize;
+        let x0 = (w as f64 * 0.72) as usize;
         let x1 = (w as f64 * 0.96) as usize;
         if y1 <= y0 || x1 <= x0 {
             return (None, None, String::new());
@@ -1266,11 +1376,11 @@ impl MapLocator {
         floor_name: Option<&str>,
         is_underground: bool,
     ) -> f64 {
-        if !is_underground || self.underground_groups.is_empty() {
+        if !is_underground || self.shared.underground_groups.is_empty() {
             return 0.0;
         }
         let clean_floor = floor_name.unwrap_or("").trim().to_ascii_uppercase();
-        for g in &self.underground_groups {
+        for g in &self.shared.underground_groups {
             for fl in &g.floors {
                 let Some(ov) = &fl.overlay else {
                     continue;
@@ -1541,10 +1651,10 @@ impl MapLocator {
     }
 
     fn get_elev_templates(&self, scale_ui: f64) -> Option<[Array3<u8>; 4]> {
-        let ma = self.ui_anchors.get("tpl_ma")?;
-        let mi = self.ui_anchors.get("tpl_mi")?;
-        let la = self.ui_anchors.get("tpl_la")?;
-        let li = self.ui_anchors.get("tpl_li")?;
+        let ma = self.shared.ui_anchors.get("tpl_ma")?;
+        let mi = self.shared.ui_anchors.get("tpl_mi")?;
+        let la = self.shared.ui_anchors.get("tpl_la")?;
+        let li = self.shared.ui_anchors.get("tpl_li")?;
         let sz = ((24.0 * scale_ui).round_ties_even() as isize).max(12) as usize;
         if let Ok(guard) = self.elev_tpl_cache.lock()
             && let Some(hit) = guard.get(&sz)
@@ -2292,6 +2402,28 @@ impl MapLocator {
                 };
             }
             zero_ui_exclusion_rects(mask_buf, h, w);
+            // Blue-cyan moon terrain (e.g. Map 40) floods the permissive S>=115 mask over >15%
+            // of the frame, merging real waypoint rings into background blobs. Tighten to the
+            // high-saturation waypoint halo band when flooded.
+            let p1_active = mask_buf.iter().filter(|&&v| v != 0).count();
+            let p1_flooded = (p1_active as f64) > (n_px as f64 * PASS1_CYAN_FLOOD_FRAC);
+            if p1_flooded {
+                for (i, dst) in mask_buf.iter_mut().enumerate() {
+                    let p = i * 3;
+                    let hv = hsv_s[p];
+                    let sv = hsv_s[p + 1];
+                    let vv = hsv_s[p + 2];
+                    *dst = if (85..=126).contains(&hv)
+                        && sv >= PASS1_STRICT_MIN_S
+                        && vv >= PASS1_STRICT_MIN_V
+                    {
+                        255
+                    } else {
+                        0
+                    };
+                }
+                zero_ui_exclusion_rects(mask_buf, h, w);
+            }
             fast_open_rect_binary(mask_buf, tmp_buf, h, w, k_size);
             let contours = extract_filtered_contours_external_slice(
                 mask_buf,
@@ -2382,7 +2514,7 @@ impl MapLocator {
         }
 
         // Pass 2b: Dimmed / Anemo-teal / inactive-layer waypoints with ring contrast
-        if clean.len() < 6 {
+        if clean.len() < 6 && !p1_flooded {
             for (i, dst) in mask_buf.iter_mut().enumerate() {
                 let p = i * 3;
                 let hv = hsv_s[p];
@@ -2395,95 +2527,98 @@ impl MapLocator {
                 };
             }
             zero_ui_exclusion_rects(mask_buf, h, w);
-            fast_open_rect_binary(mask_buf, tmp_buf, h, w, 2);
-            let cnts2 = extract_filtered_contours_external_slice(
-                mask_buf,
-                h,
-                w,
-                min_area,
-                max_area,
-                1,
-                i32::MAX,
-            );
-            let outer_rad = ((20.0 * scale_ui).round_ties_even() as isize).max(14);
-            let min_silver = ((75.0 * scale_factor) as usize).max(14);
-            let mut cands2: Vec<(f64, f64, i32)> = Vec::new();
-            for cnt in &cnts2 {
-                let area = contour_area(cnt);
-                if !(min_area..=max_area).contains(&area) {
-                    continue;
-                }
-                let mc = contour_moments(cnt);
-                if mc.m00 <= 0.0 {
-                    continue;
-                }
-                let cx = mc.m10 / mc.m00;
-                let cy = mc.m01 / mc.m00;
-                if clean
-                    .iter()
-                    .any(|x| (cx - x.0).hypot(cy - x.1) < merge_dist)
-                {
-                    continue;
-                }
-                let y0 = (cy as isize - outer_rad).max(0) as usize;
-                let y1 = (cy as isize + outer_rad).min(h as isize).max(0) as usize;
-                let x0 = (cx as isize - outer_rad).max(0) as usize;
-                let x1 = (cx as isize + outer_rad).min(w as isize).max(0) as usize;
-                if y1 <= y0 || x1 <= x0 {
-                    continue;
-                }
-                let ph = y1 - y0;
-                let pw = x1 - x0;
+            let p2b_active = mask_buf.iter().filter(|&&v| v != 0).count();
+            if (p2b_active as f64) <= (n_px as f64 * PASS2B_CYAN_FLOOD_FRAC) {
+                fast_open_rect_binary(mask_buf, tmp_buf, h, w, 2);
+                let cnts2 = extract_filtered_contours_external_slice(
+                    mask_buf,
+                    h,
+                    w,
+                    min_area,
+                    max_area,
+                    1,
+                    i32::MAX,
+                );
+                let outer_rad = ((20.0 * scale_ui).round_ties_even() as isize).max(14);
+                let min_silver = ((75.0 * scale_factor) as usize).max(14);
+                let mut cands2: Vec<(f64, f64, i32)> = Vec::new();
+                for cnt in &cnts2 {
+                    let area = contour_area(cnt);
+                    if !(min_area..=max_area).contains(&area) {
+                        continue;
+                    }
+                    let mc = contour_moments(cnt);
+                    if mc.m00 <= 0.0 {
+                        continue;
+                    }
+                    let cx = mc.m10 / mc.m00;
+                    let cy = mc.m01 / mc.m00;
+                    if clean
+                        .iter()
+                        .any(|x| (cx - x.0).hypot(cy - x.1) < merge_dist)
+                    {
+                        continue;
+                    }
+                    let y0 = (cy as isize - outer_rad).max(0) as usize;
+                    let y1 = (cy as isize + outer_rad).min(h as isize).max(0) as usize;
+                    let x0 = (cx as isize - outer_rad).max(0) as usize;
+                    let x1 = (cx as isize + outer_rad).min(w as isize).max(0) as usize;
+                    if y1 <= y0 || x1 <= x0 {
+                        continue;
+                    }
+                    let ph = y1 - y0;
+                    let pw = x1 - x0;
 
-                let mut silver_cnt = 0usize;
-                let mut silver_sum = 0.0f64;
-                let mut ring_bg_cnt = 0usize;
-                let mut ring_bg_sum = 0.0f64;
-                let mut neutral_arrow_cnt = 0usize;
-                for py in 0..ph {
-                    let on_ring_y = py < 3 || py + 3 >= ph;
-                    for px_i in 0..pw {
-                        let g = gray_frame[[y0 + py, x0 + px_i]];
-                        let s_val = hsv[[y0 + py, x0 + px_i, 1]];
-                        let is_silver = g > 158 && s_val < 68;
-                        if is_silver {
-                            silver_cnt += 1;
-                            silver_sum += g as f64;
-                        } else if on_ring_y || px_i < 3 || px_i + 3 >= pw {
-                            ring_bg_cnt += 1;
-                            ring_bg_sum += g as f64;
-                        }
-                        if g > 195 && s_val < 65 {
-                            neutral_arrow_cnt += 1;
+                    let mut silver_cnt = 0usize;
+                    let mut silver_sum = 0.0f64;
+                    let mut ring_bg_cnt = 0usize;
+                    let mut ring_bg_sum = 0.0f64;
+                    let mut neutral_arrow_cnt = 0usize;
+                    for py in 0..ph {
+                        let on_ring_y = py < 3 || py + 3 >= ph;
+                        for px_i in 0..pw {
+                            let g = gray_frame[[y0 + py, x0 + px_i]];
+                            let s_val = hsv[[y0 + py, x0 + px_i, 1]];
+                            let is_silver = g > 158 && s_val < 68;
+                            if is_silver {
+                                silver_cnt += 1;
+                                silver_sum += g as f64;
+                            } else if on_ring_y || px_i < 3 || px_i + 3 >= pw {
+                                ring_bg_cnt += 1;
+                                ring_bg_sum += g as f64;
+                            }
+                            if g > 195 && s_val < 65 {
+                                neutral_arrow_cnt += 1;
+                            }
                         }
                     }
+                    if silver_cnt < min_silver {
+                        continue;
+                    }
+                    if let Some((ax, ay)) = arrow_pos
+                        && (cx - ax).hypot(cy - ay) < arrow_tol
+                        && neutral_arrow_cnt < min_neutral_arrow
+                    {
+                        continue;
+                    }
+                    let ring_bg_mean = if ring_bg_cnt > 0 {
+                        ring_bg_sum / ring_bg_cnt as f64
+                    } else {
+                        255.0
+                    };
+                    let contrast = (silver_sum / silver_cnt as f64) - ring_bg_mean;
+                    if contrast > 28.0 {
+                        cands2.push((cx, cy, silver_cnt as i32));
+                    }
                 }
-                if silver_cnt < min_silver {
-                    continue;
-                }
-                if let Some((ax, ay)) = arrow_pos
-                    && (cx - ax).hypot(cy - ay) < arrow_tol
-                    && neutral_arrow_cnt < min_neutral_arrow
-                {
-                    continue;
-                }
-                let ring_bg_mean = if ring_bg_cnt > 0 {
-                    ring_bg_sum / ring_bg_cnt as f64
-                } else {
-                    255.0
-                };
-                let contrast = (silver_sum / silver_cnt as f64) - ring_bg_mean;
-                if contrast > 28.0 {
-                    cands2.push((cx, cy, silver_cnt as i32));
-                }
-            }
-            cands2.sort_by_key(|a| std::cmp::Reverse(a.2));
-            for c_item in cands2 {
-                if !clean
-                    .iter()
-                    .any(|x| (c_item.0 - x.0).hypot(c_item.1 - x.1) < merge_dist)
-                {
-                    clean.push(c_item);
+                cands2.sort_by_key(|a| std::cmp::Reverse(a.2));
+                for c_item in cands2 {
+                    if !clean
+                        .iter()
+                        .any(|x| (c_item.0 - x.0).hypot(c_item.1 - x.1) < merge_dist)
+                    {
+                        clean.push(c_item);
+                    }
                 }
             }
         }
@@ -2509,7 +2644,7 @@ impl MapLocator {
                     min_w_area,
                     max_w_area,
                     1,
-                    i32::MAX,
+                    max_dim.ceil() as i32,
                 );
                 {
                 let outer_rad = ((20.0 * scale_ui).round_ties_even() as isize).max(14);
@@ -2517,6 +2652,9 @@ impl MapLocator {
                 for cnt in &cnts_w {
                     let wa = contour_area(cnt);
                     if !(min_w_area..=max_w_area).contains(&wa) {
+                        continue;
+                    }
+                    if !is_compact_pin_contour(cnt, wa, max_dim) {
                         continue;
                     }
                     let mc = contour_moments(cnt);
@@ -2685,29 +2823,91 @@ impl MapLocator {
         let q = resize_u8(crop, cw, ch, Interpolation::Area).ok()?;
         let x0_f = ((rx0 as f64 * scale + tx) + orig_x) * pow2z - tx0 * 256.0;
         let y0_f = ((ry0 as f64 * scale + ty) + orig_y) * pow2z - ty0 * 256.0;
+        if !x0_f.is_finite()
+            || !y0_f.is_finite()
+            || x0_f >= ch_w as f64
+            || y0_f >= ch_h as f64
+            || x0_f + cw as f64 <= 0.0
+            || y0_f + ch as f64 <= 0.0
+        {
+            return None;
+        }
         let x0 = x0_f.round_ties_even() as isize;
         let y0 = y0_f.round_ties_even() as isize;
         let pad = search_pad as isize;
 
-        let rx_a = (x0 - pad).max(0) as usize;
-        let ry_a = (y0 - pad).max(0) as usize;
-        let rx_b = (x0 + cw as isize + pad).min(ch_w as isize).max(0) as usize;
-        let ry_b = (y0 + ch as isize + pad).min(ch_h as isize).max(0) as usize;
-        if rx_b.saturating_sub(rx_a) < cw || ry_b.saturating_sub(ry_a) < ch {
+        let qx0 = if x0 < 0 {
+            (pad - x0).clamp(0, cw as isize) as usize
+        } else {
+            0
+        };
+        let qy0 = if y0 < 0 {
+            (pad - y0).clamp(0, ch as isize) as usize
+        } else {
+            0
+        };
+        let qx1 = if x0 + cw as isize > ch_w as isize {
+            (ch_w as isize - pad - x0).clamp(0, cw as isize) as usize
+        } else {
+            cw
+        };
+        let qy1 = if y0 + ch as isize > ch_h as isize {
+            (ch_h as isize - pad - y0).clamp(0, ch as isize) as usize
+        } else {
+            ch
+        };
+        if qx1 <= qx0 || qy1 <= qy0 {
+            return None;
+        }
+        let sub_cw = qx1 - qx0;
+        let sub_ch = qy1 - qy0;
+        if sub_cw < 24
+            || sub_ch < 24
+            || sub_cw * 2 < cw
+            || sub_ch * 2 < ch
+            || (sub_cw as u64) * (sub_ch as u64) * 2 < (cw as u64) * (ch as u64)
+        {
+            return None;
+        }
+        let sub_x0 = x0 + qx0 as isize;
+        let sub_y0 = y0 + qy0 as isize;
+        let sub_x0_f = x0_f + qx0 as f64;
+        let sub_y0_f = y0_f + qy0 as f64;
+        let rx_a = (sub_x0 - pad).max(0) as usize;
+        let ry_a = (sub_y0 - pad).max(0) as usize;
+        let rx_b = (sub_x0 + sub_cw as isize + pad).min(ch_w as isize).max(0) as usize;
+        let ry_b = (sub_y0 + sub_ch as isize + pad).min(ch_h as isize).max(0) as usize;
+        if rx_b.saturating_sub(rx_a) < sub_cw || ry_b.saturating_sub(ry_a) < sub_ch {
             return None;
         }
 
+        let q_sub = q.slice(s![qy0..qy1, qx0..qx1]);
         let roi = raster.gray.slice(s![ry_a..ry_b, rx_a..rx_b]);
         let nz_cnt = roi.iter().filter(|&&v| v > 2).count();
         let nz_mean = nz_cnt as f64 / roi.len() as f64;
-        if nz_mean < 0.40 || array_std_u8(roi) < 6.0 || array_std_u8(q.view()) < 6.0 {
+        if nz_mean < 0.40 || array_std_u8(roi) < 6.0 || array_std_u8(q_sub) < 6.0 {
             return None;
         }
 
-        let qg = sobel_magnitude_u8_f32(q.view()).ok()?;
+        let qg = sobel_magnitude_u8_f32(q_sub).ok()?;
         let rg = sobel_magnitude_u8_f32(roi).ok()?;
         let res = fast_match_template_ccoeff_f32(rg.view(), qg.view())?;
-        Some((res, x0_f, y0_f, rx_a, ry_a, pow2z))
+        Some((res, sub_x0_f, sub_y0_f, rx_a, ry_a, pow2z))
+    }
+
+    fn score_terrain_alignment_checked(
+        &self,
+        frame_gray: Option<ArrayView2<'_, u8>>,
+        map_id: i32,
+        scale: f64,
+        tx: f64,
+        ty: f64,
+        search_pad: usize,
+    ) -> Option<f64> {
+        let fg = frame_gray?;
+        let (res, _, _, _, _, _) =
+            self.match_terrain_patch(fg, map_id, scale, tx, ty, search_pad)?;
+        min_max_loc_f32(res.view()).ok().map(|(_, mx, _, _)| mx as f64)
     }
 
     pub fn score_terrain_alignment(
@@ -2719,15 +2919,8 @@ impl MapLocator {
         ty: f64,
         search_pad: usize,
     ) -> f64 {
-        let Some(fg) = frame_gray else {
-            return 0.0;
-        };
-        let Some((res, _, _, _, _, _)) =
-            self.match_terrain_patch(fg, map_id, scale, tx, ty, search_pad)
-        else {
-            return 0.0;
-        };
-        min_max_loc_f32(res.view()).map_or(0.0, |(_, mx, _, _)| mx as f64)
+        self.score_terrain_alignment_checked(frame_gray, map_id, scale, tx, ty, search_pad)
+            .unwrap_or(0.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2797,6 +2990,7 @@ impl MapLocator {
         (tx + dwx, ty + dwy, true)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn match_single_map<'a>(
         &self,
@@ -2813,11 +3007,45 @@ impl MapLocator {
         strict_scale: Option<f64>,
         frame_gray: Option<ArrayView2<'_, u8>>,
     ) -> Option<MatchResult<'a>> {
+        self.match_single_map_with_ug(
+            candidates,
+            map_id,
+            all_wps,
+            allowed_wp_indices,
+            cand_limit,
+            frame_w,
+            base_scale,
+            target_area_id,
+            arrow_pos,
+            allow_2point,
+            strict_scale,
+            frame_gray,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_single_map_with_ug<'a>(
+        &self,
+        candidates: &[(f64, f64, i32)],
+        map_id: i32,
+        all_wps: &'a [WaypointEntry],
+        allowed_wp_indices: &[usize],
+        cand_limit: usize,
+        frame_w: usize,
+        base_scale: f64,
+        target_area_id: Option<i32>,
+        arrow_pos: Option<(f64, f64)>,
+        allow_2point: bool,
+        strict_scale: Option<f64>,
+        frame_gray: Option<ArrayView2<'_, u8>>,
+        is_underground: bool,
+    ) -> Option<MatchResult<'a>> {
         let n_cands = candidates.len();
         if n_cands < 2 || allowed_wp_indices.len() < 2 {
             return None;
         }
-        let edge_idx = self.edge_indices.get(&map_id)?;
+        let edge_idx = self.shared.edge_indices.get(&map_id)?;
         if edge_idx.angles.is_empty() {
             return None;
         }
@@ -3025,7 +3253,7 @@ impl MapLocator {
                         let rmse = (sum_sq_err / n_inl as f64).sqrt();
 
                         let mut max_rmse = if n_inl >= 4 {
-                            4.5
+                            4.5f64.max(4.5 * scale)
                         } else if strict_scale.is_some() {
                             3.5f64.max(4.2 * scale)
                         } else {
@@ -3105,9 +3333,9 @@ impl MapLocator {
         }
 
         if !hyps_3p.is_empty() && (best_match.is_none() || best_score < 700.0) {
-            let mut top_3p: Vec<Hyp3p<'a>> = hyps_3p.into_values().collect();
-            top_3p.sort_by(|a, b| b.score.total_cmp(&a.score));
-            for h3 in top_3p.into_iter().take(12) {
+            let mut top_3p: Vec<([usize; 3], Hyp3p<'a>)> = hyps_3p.into_iter().collect();
+            top_3p.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
+            for (_, h3) in top_3p.into_iter().take(12) {
                 let t_bonus =
                     self.score_terrain_alignment(frame_gray, map_id, h3.scale, h3.tx, h3.ty, 8)
                         * 450.0;
@@ -3178,24 +3406,41 @@ impl MapLocator {
 
             if !hyps_2p.is_empty() {
                 hyps_2p.sort_by(|a, b| b.0.total_cmp(&a.0));
-                let last_pos = self.last_known_pos();
-                let mut best_2p_final: Option<MatchTuple<'a>> = None;
-                let mut best_2p_score = -999999.0f64;
+                let (last_pos, last_map_id) = self
+                    .tracking
+                    .lock()
+                    .ok()
+                    .map_or((None, None), |g| (g.last_known_pos, g.last_map_id));
+                let terrain_available =
+                    !is_underground && frame_gray.is_some() && self.has_terrain_for_map(map_id);
+                let mut scored_2p = Vec::with_capacity(10);
                 for (g_sc, inl_2p, sc_2p, t_2p) in hyps_2p.into_iter().take(10) {
-                    let t_sc = if frame_gray.is_some() {
+                    let t_sc = if terrain_available {
                         self.score_terrain_alignment(frame_gray, map_id, sc_2p, t_2p[0], t_2p[1], 8)
                     } else {
                         0.0
                     };
-                    let mut prev_bonus = 0.0f64;
-                    if let (Some(lp), Some(ap)) = (last_pos, arrow_pos) {
-                        let pwx = sc_2p * ap.0 + t_2p[0];
-                        let pwy = sc_2p * ap.1 + t_2p[1];
-                        let dp = (pwx - lp.0).hypot(pwy - lp.1);
-                        if dp <= 800.0 {
-                            prev_bonus = (800.0 - dp) * 0.25;
-                        }
-                    }
+                    scored_2p.push((g_sc, inl_2p, sc_2p, t_2p, t_sc));
+                }
+                let best_t_sc = scored_2p
+                    .iter()
+                    .map(|item| item.4)
+                    .fold(0.0f64, f64::max);
+
+                let mut best_2p_final: Option<MatchTuple<'a>> = None;
+                let mut best_2p_score = -999999.0f64;
+                for (g_sc, inl_2p, sc_2p, t_2p, t_sc) in scored_2p {
+                    let prev_bonus = compute_2p_prev_bonus(
+                        last_pos,
+                        last_map_id,
+                        map_id,
+                        arrow_pos,
+                        sc_2p,
+                        t_2p,
+                        terrain_available,
+                        t_sc,
+                        best_t_sc,
+                    );
                     let total_sc = g_sc + t_sc * 650.0 + prev_bonus;
                     if total_sc > best_2p_score {
                         best_2p_score = total_sc;
@@ -3355,7 +3600,7 @@ impl MapLocator {
             return None;
         }
         let raster = self.load_terrain_raster(map_id)?;
-        let [tx0, ty0, z, orig_x, orig_y] = raster.meta;
+        let [_, _, z, _, _] = raster.meta;
         let pow2z = 2.0f64.powf(z);
         let (ch_h, ch_w) = raster.gray.dim();
         let (fh, fw) = frame_gray.dim();
@@ -3381,82 +3626,126 @@ impl MapLocator {
             return None;
         }
 
+        let query = TerrainQuery {
+            frame_gray,
+            crop,
+            raster: &raster,
+            map_id,
+            scale,
+            rx0,
+            ry0,
+            cw,
+            ch,
+        };
         let last_pos = self.last_known_pos();
-        // Whole-Teyvat coarse-to-fine fallback (computed on demand without keeping 117 MB cached)
-        if target_area_id.is_none() && map_id == 2 && last_pos.is_none() {
-            let ds = 0.5;
-            let dw = ((ch_w as f64 * ds).round_ties_even() as usize).max(32);
-            let dh = ((ch_h as f64 * ds).round_ties_even() as usize).max(32);
-            let c_small = resize_u8(raster.gray.view(), dw, dh, Interpolation::Area).ok()?;
-            let cw_s = ((cw as f64 * ds).round_ties_even() as usize).max(16);
-            let ch_s = ((ch as f64 * ds).round_ties_even() as usize).max(16);
-            let (sh, sw) = c_small.dim();
-            if cw_s + 4 >= sw || ch_s + 4 >= sh {
-                return None;
+        if target_area_id.is_none() && map_id == 2 {
+            // Try local window around last_known_pos first for speed, then fall back to whole-Teyvat
+            // so a >1600 w teleport from a stale prior still recovers.
+            if let Some(lp) = last_pos
+                && let Some(hit) = self.match_zero_waypoint_terrain_in_bbox(
+                    &query,
+                    [lp.0 - 1600.0, lp.0 + 1600.0, lp.1 - 1600.0, lp.1 + 1600.0],
+                )
+            {
+                return Some(hit);
             }
-            let res_c = {
-                let rg_small = sobel_magnitude_u8_f32(c_small.view()).ok()?;
-                let q_small = resize_u8(crop, cw_s, ch_s, Interpolation::Area).ok()?;
-                let qg_small = sobel_magnitude_u8_f32(q_small.view()).ok()?;
-                fast_match_template_ccoeff_f32(rg_small.view(), qg_small.view())?
-            };
-            let valid_mask = compute_coarse_valid_mask(c_small.view(), cw_s, ch_s)?;
-            drop(c_small);
-
-            let (rh_c, rw_c) = res_c.dim();
-            let mut res_clean = Array2::<f32>::from_elem((rh_c, rw_c), -1.0f32);
-            for oy in 0..rh_c {
-                for ox in 0..rw_c {
-                    if valid_mask[[oy, ox]] != 0 {
-                        res_clean[[oy, ox]] = res_c[[oy, ox]];
-                    }
-                }
-            }
-
-            let (_, peak_c_f, _, peak_loc_c) = min_max_loc_f32(res_clean.view()).ok()?;
-            let peak_c = peak_c_f as f64;
-            if peak_c < 0.34 {
-                return None;
-            }
-            let mut res_sup = res_clean;
-            let sy0 = peak_loc_c.1.saturating_sub(20);
-            let sy1 = (peak_loc_c.1 + 20).min(rh_c);
-            let sx0 = peak_loc_c.0.saturating_sub(20);
-            let sx1 = (peak_loc_c.0 + 20).min(rw_c);
-            res_sup.slice_mut(s![sy0..sy1, sx0..sx1]).fill(-1.0);
-            let second_c =
-                min_max_loc_f32(res_sup.view()).map_or(-1.0, |(_, m, _, _)| m as f64);
-            if (peak_c - second_c) < 0.10 {
-                return None;
-            }
-
-            let bx = peak_loc_c.0 as f64 / ds;
-            let by = peak_loc_c.1 as f64 / ds;
-            let wx_rx0 = (bx + tx0 * 256.0) / pow2z - orig_x;
-            let wy_ry0 = (by + ty0 * 256.0) / pow2z - orig_y;
-            let mut tx = wx_rx0 - scale * rx0 as f64;
-            let mut ty = wy_ry0 - scale * ry0 as f64;
-            let (tx_ref, ty_ref, ok_ref) =
-                self.refine_transform_with_terrain(Some(frame_gray), map_id, scale, tx, ty, 16, false);
-            if ok_ref {
-                tx = tx_ref;
-                ty = ty_ref;
-            }
-            return Some((Vec::new(), scale, [tx, ty], 0.0));
+            return self.match_zero_waypoint_terrain_whole_teyvat(&query);
         }
 
-        let (wx_min, wx_max, wy_min, wy_max) = if target_area_id.is_none()
-            && map_id == 2
-            && let Some(lp) = last_pos
-        {
-            (lp.0 - 1600.0, lp.0 + 1600.0, lp.1 - 1600.0, lp.1 + 1600.0)
-        } else {
-            let bb = self
-                .area_bboxes
-                .get(&(map_id, target_area_id))
-                .or_else(|| self.area_bboxes.get(&(map_id, None)))?;
-            (bb[0] - 700.0, bb[1] + 700.0, bb[2] - 700.0, bb[3] + 700.0)
+        let bb = self
+            .shared
+            .area_bboxes
+            .get(&(map_id, target_area_id))
+            .or_else(|| self.shared.area_bboxes.get(&(map_id, None)))?;
+        self.match_zero_waypoint_terrain_in_bbox(
+            &query,
+            [bb[0] - 700.0, bb[1] + 700.0, bb[2] - 700.0, bb[3] + 700.0],
+        )
+    }
+
+    fn match_zero_waypoint_terrain_whole_teyvat<'a>(
+        &self,
+        q: &TerrainQuery<'_>,
+    ) -> Option<MatchResult<'a>> {
+        let [tx0, ty0, z, orig_x, orig_y] = q.raster.meta;
+        let pow2z = 2.0f64.powf(z);
+        let (ch_h, ch_w) = q.raster.gray.dim();
+        let ds = 0.5;
+        let dw = ((ch_w as f64 * ds).round_ties_even() as usize).max(32);
+        let dh = ((ch_h as f64 * ds).round_ties_even() as usize).max(32);
+        let c_small = resize_u8(q.raster.gray.view(), dw, dh, Interpolation::Area).ok()?;
+        let cw_s = ((q.cw as f64 * ds).round_ties_even() as usize).max(16);
+        let ch_s = ((q.ch as f64 * ds).round_ties_even() as usize).max(16);
+        let (sh, sw) = c_small.dim();
+        if cw_s + 4 >= sw || ch_s + 4 >= sh {
+            return None;
+        }
+        let res_c = {
+            let rg_small = sobel_magnitude_u8_f32(c_small.view()).ok()?;
+            let q_small = resize_u8(q.crop, cw_s, ch_s, Interpolation::Area).ok()?;
+            let qg_small = sobel_magnitude_u8_f32(q_small.view()).ok()?;
+            fast_match_template_ccoeff_f32(rg_small.view(), qg_small.view())?
         };
+        let valid_mask = compute_coarse_valid_mask(c_small.view(), cw_s, ch_s)?;
+        drop(c_small);
+
+        let (rh_c, rw_c) = res_c.dim();
+        let mut res_clean = Array2::<f32>::from_elem((rh_c, rw_c), -1.0f32);
+        for oy in 0..rh_c {
+            for ox in 0..rw_c {
+                if valid_mask[[oy, ox]] != 0 {
+                    res_clean[[oy, ox]] = res_c[[oy, ox]];
+                }
+            }
+        }
+
+        let (_, peak_c_f, _, peak_loc_c) = min_max_loc_f32(res_clean.view()).ok()?;
+        let peak_c = peak_c_f as f64;
+        if peak_c < 0.34 {
+            return None;
+        }
+        let mut res_sup = res_clean;
+        let sy0 = peak_loc_c.1.saturating_sub(20);
+        let sy1 = (peak_loc_c.1 + 20).min(rh_c);
+        let sx0 = peak_loc_c.0.saturating_sub(20);
+        let sx1 = (peak_loc_c.0 + 20).min(rw_c);
+        res_sup.slice_mut(s![sy0..sy1, sx0..sx1]).fill(-1.0);
+        let second_c = min_max_loc_f32(res_sup.view()).map_or(-1.0, |(_, m, _, _)| m as f64);
+        if (peak_c - second_c) < 0.10 {
+            return None;
+        }
+
+        let bx = peak_loc_c.0 as f64 / ds;
+        let by = peak_loc_c.1 as f64 / ds;
+        let wx_rx0 = (bx + tx0 * 256.0) / pow2z - orig_x;
+        let wy_ry0 = (by + ty0 * 256.0) / pow2z - orig_y;
+        let mut tx = wx_rx0 - q.scale * q.rx0 as f64;
+        let mut ty = wy_ry0 - q.scale * q.ry0 as f64;
+        let (tx_ref, ty_ref, ok_ref) = self.refine_transform_with_terrain(
+            Some(q.frame_gray),
+            q.map_id,
+            q.scale,
+            tx,
+            ty,
+            16,
+            false,
+        );
+        if ok_ref {
+            tx = tx_ref;
+            ty = ty_ref;
+        }
+        Some((Vec::new(), q.scale, [tx, ty], 0.0))
+    }
+
+    fn match_zero_waypoint_terrain_in_bbox<'a>(
+        &self,
+        q: &TerrainQuery<'_>,
+        bounds: [f64; 4],
+    ) -> Option<MatchResult<'a>> {
+        let [tx0, ty0, z, orig_x, orig_y] = q.raster.meta;
+        let pow2z = 2.0f64.powf(z);
+        let (ch_h, ch_w) = q.raster.gray.dim();
+        let [wx_min, wx_max, wy_min, wy_max] = bounds;
 
         let cx0 = (((wx_min + orig_x) * pow2z - tx0 * 256.0).floor() as isize).max(0) as usize;
         let cy0 = (((wy_min + orig_y) * pow2z - ty0 * 256.0).floor() as isize).max(0) as usize;
@@ -3467,12 +3756,12 @@ impl MapLocator {
             .min(ch_h as isize)
             .max(0) as usize;
 
-        if cx1 <= cx0 + cw + 8 || cy1 <= cy0 + ch + 8 {
+        if cx1 <= cx0 + q.cw + 8 || cy1 <= cy0 + q.ch + 8 {
             return None;
         }
-        let roi = raster.gray.slice(s![cy0..cy1, cx0..cx1]);
+        let roi = q.raster.gray.slice(s![cy0..cy1, cx0..cx1]);
         let (roi_h, roi_w) = roi.dim();
-        let mut use_coarse = roi_h.max(roi_w) > 360 && cw >= 48 && ch >= 48;
+        let mut use_coarse = roi_h.max(roi_w) > 360 && q.cw >= 48 && q.ch >= 48;
         let mut ds = if use_coarse { 0.5 } else { 1.0 };
         let mut roi_w_s = 0usize;
         let mut roi_h_s = 0usize;
@@ -3481,8 +3770,8 @@ impl MapLocator {
         if use_coarse {
             roi_w_s = ((roi_w as f64 * ds).round_ties_even() as usize).max(16);
             roi_h_s = ((roi_h as f64 * ds).round_ties_even() as usize).max(16);
-            cw_s = ((cw as f64 * ds).round_ties_even() as usize).max(16);
-            ch_s = ((ch as f64 * ds).round_ties_even() as usize).max(16);
+            cw_s = ((q.cw as f64 * ds).round_ties_even() as usize).max(16);
+            ch_s = ((q.ch as f64 * ds).round_ties_even() as usize).max(16);
             if roi_w_s <= cw_s + 4 || roi_h_s <= ch_s + 4 {
                 use_coarse = false;
                 ds = 1.0;
@@ -3492,16 +3781,16 @@ impl MapLocator {
         let (roi_work, q_work, kw, kh) = if use_coarse {
             (
                 resize_u8(roi, roi_w_s, roi_h_s, Interpolation::Area).ok()?,
-                resize_u8(crop, cw_s, ch_s, Interpolation::Area).ok()?,
+                resize_u8(q.crop, cw_s, ch_s, Interpolation::Area).ok()?,
                 cw_s,
                 ch_s,
             )
         } else {
             (
                 roi.to_owned(),
-                resize_u8(crop, cw, ch, Interpolation::Area).ok()?,
-                cw,
-                ch,
+                resize_u8(q.crop, q.cw, q.ch, Interpolation::Area).ok()?,
+                q.cw,
+                q.ch,
             )
         };
 
@@ -3553,17 +3842,24 @@ impl MapLocator {
         let best_cy = cy0 as f64 + peak_loc.1 as f64 / ds;
         let wx_rx0 = (best_cx + tx0 * 256.0) / pow2z - orig_x;
         let wy_ry0 = (best_cy + ty0 * 256.0) / pow2z - orig_y;
-        let mut tx = wx_rx0 - scale * rx0 as f64;
-        let mut ty = wy_ry0 - scale * ry0 as f64;
+        let mut tx = wx_rx0 - q.scale * q.rx0 as f64;
+        let mut ty = wy_ry0 - q.scale * q.ry0 as f64;
         if use_coarse {
-            let (tx_ref, ty_ref, ok_ref) =
-                self.refine_transform_with_terrain(Some(frame_gray), map_id, scale, tx, ty, 12, false);
+            let (tx_ref, ty_ref, ok_ref) = self.refine_transform_with_terrain(
+                Some(q.frame_gray),
+                q.map_id,
+                q.scale,
+                tx,
+                ty,
+                12,
+                false,
+            );
             if ok_ref {
                 tx = tx_ref;
                 ty = ty_ref;
             }
         }
-        Some((Vec::new(), scale, [tx, ty], 0.0))
+        Some((Vec::new(), q.scale, [tx, ty], 0.0))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3588,7 +3884,8 @@ impl MapLocator {
         {
             m.point_groups.iter().collect()
         } else {
-            self.underground_groups
+            self.shared
+                .underground_groups
                 .iter()
                 .filter(|g| g.map_id == map_id || g.map_id == 0)
                 .collect()
@@ -3658,7 +3955,7 @@ impl MapLocator {
                 };
                 let (min_lng, max_lng, min_lat, max_lat) = ov.bounds();
                 let mask_key = format!("{map_id}_{}_{}", g.id, fl.id);
-                let alpha = self.cave_masks.get(&mask_key);
+                let alpha = self.shared.cave_masks.get(&mask_key);
 
                 let span_x = ov.r_x - ov.l_x;
                 let span_y = ov.r_y - ov.l_y;
@@ -4003,7 +4300,7 @@ impl MapLocator {
             let all_idx: Vec<usize> = (0..mdata.waypoints.len()).collect();
             let lims: &[usize] = if candidates.len() > 12 { &[12, 18] } else { &[12] };
             for &lim in lims {
-                if let Some((inl, sc, t_vec, rmse)) = self.match_single_map(
+                if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
                     &candidates,
                     t_mid,
                     &mdata.waypoints,
@@ -4016,6 +4313,7 @@ impl MapLocator {
                     true,
                     strict_sub,
                     Some(frame_gray.view()),
+                    is_ug_hint,
                 ) {
                     best_candidate_match = Some((mdata, inl, sc, t_vec, rmse));
                     break;
@@ -4032,40 +4330,80 @@ impl MapLocator {
             let strict_m2 = known_scale_m2;
             let base_m2 = strict_m2.unwrap_or(1.12);
             let prim_idx = primary_indices(&m2.waypoints);
-
-            if zoom_t.is_some_and(|t| t <= 0.12) {
-                let major_idx: Vec<usize> = prim_idx
+            let major_idx: Vec<usize> = if zoom_t.is_some_and(|t| t <= 0.12) {
+                prim_idx
                     .iter()
                     .copied()
-                    .filter(|&i| {
-                        let lbl = m2.waypoints[i].label_id;
-                        lbl == 2 || lbl == 154
-                    })
-                    .collect();
-                if major_idx.len() >= 2
-                    && let Some((inl, sc, t_vec, rmse)) = self.match_single_map(
-                        &candidates,
-                        2,
-                        &m2.waypoints,
-                        &major_idx,
-                        26,
-                        w,
-                        base_m2,
-                        target_area_id,
-                        Some((px, py)),
-                        target_area_id.is_some(),
-                        strict_m2,
+                    .filter(|&i| matches!(m2.waypoints[i].label_id, 2 | 154))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let mut votes: Option<MatchResult<'_>> = None;
+            if let Some(s) = strict_m2 {
+                let vote_idx = if major_idx.len() >= 2 {
+                    &major_idx[..]
+                } else {
+                    &prim_idx[..]
+                };
+                votes =
+                    self.match_by_translation_votes(&candidates, &m2.waypoints, vote_idx, s, h);
+                if let Some(ref v) = votes
+                    && target_map_id.is_none()
+                    && !is_ug_hint
+                    && self.has_terrain_for_map(2)
+                    && let Some(vt) = self.score_terrain_alignment_checked(
                         Some(frame_gray.view()),
+                        2,
+                        v.1,
+                        v.2[0],
+                        v.2[1],
+                        8,
                     )
                 {
-                    best_candidate_match = Some((m2, inl, sc, t_vec, rmse));
+                    let min_vt = if v.0.len() < view_registration::VOTE_ACCEPT_INLIERS {
+                        PREV_BONUS_MIN_TERRAIN_SCORE
+                    } else {
+                        VOTE_UNHINTED_MIN_TERRAIN_SCORE
+                    };
+                    if vt < min_vt {
+                        votes = None;
+                    }
                 }
+                if let Some(ref v) = votes
+                    && v.0.len() >= view_registration::VOTE_ACCEPT_INLIERS
+                {
+                    best_candidate_match = Some((m2, v.0.clone(), v.1, v.2, v.3));
+                }
+            }
+
+            if best_candidate_match.is_none()
+                && zoom_t.is_some_and(|t| t <= 0.12)
+                && major_idx.len() >= 2
+                && let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
+                    &candidates,
+                    2,
+                    &m2.waypoints,
+                    &major_idx,
+                    26,
+                    w,
+                    base_m2,
+                    target_area_id,
+                    Some((px, py)),
+                    target_area_id.is_some(),
+                    strict_m2,
+                    Some(frame_gray.view()),
+                    is_ug_hint,
+                )
+            {
+                best_candidate_match = Some((m2, inl, sc, t_vec, rmse));
             }
 
             if best_candidate_match.is_none() {
                 let lims: &[usize] = if candidates.len() > 12 { &[12, 18] } else { &[12] };
                 for &lim in lims {
-                    if let Some((inl, sc, t_vec, rmse)) = self.match_single_map(
+                    if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
                         &candidates,
                         2,
                         &m2.waypoints,
@@ -4078,6 +4416,7 @@ impl MapLocator {
                         target_area_id.is_some(),
                         strict_m2,
                         Some(frame_gray.view()),
+                        is_ug_hint,
                     ) {
                         best_candidate_match = Some((m2, inl, sc, t_vec, rmse));
                         break;
@@ -4087,7 +4426,7 @@ impl MapLocator {
 
             if best_candidate_match.is_none() && m2.waypoints.len() > prim_idx.len() {
                 let all_idx: Vec<usize> = (0..m2.waypoints.len()).collect();
-                if let Some((inl, sc, t_vec, rmse)) = self.match_single_map(
+                if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
                     &candidates,
                     2,
                     &m2.waypoints,
@@ -4100,9 +4439,18 @@ impl MapLocator {
                     target_area_id.is_some(),
                     strict_m2,
                     Some(frame_gray.view()),
+                    is_ug_hint,
                 ) {
                     best_candidate_match = Some((m2, inl, sc, t_vec, rmse));
                 }
+            }
+
+            if let Some(v) = votes
+                && best_candidate_match
+                    .as_ref()
+                    .is_none_or(|b| b.1.len() + view_registration::VOTE_MIN_MARGIN <= v.0.len())
+            {
+                best_candidate_match = Some((m2, v.0, v.1, v.2, v.3));
             }
         }
 
@@ -4112,7 +4460,7 @@ impl MapLocator {
             && target_map_id.is_none()
             && target_area_id.is_none()
         {
-            for &mid in &self.map_order {
+            for &mid in &self.shared.map_order {
                 if mid == 2 {
                     continue;
                 }
@@ -4122,7 +4470,7 @@ impl MapLocator {
                 let strict_sub = ZoomSliderDetector::get_map_scale(slider_res, mid, w);
                 let base_s = strict_sub.unwrap_or_else(|| map_base_scale_cfg(mid));
                 let all_idx: Vec<usize> = (0..mdata.waypoints.len()).collect();
-                if let Some((inl, sc, t_vec, rmse)) = self.match_single_map(
+                if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
                     &candidates,
                     mid,
                     &mdata.waypoints,
@@ -4135,6 +4483,7 @@ impl MapLocator {
                     false,
                     strict_sub,
                     Some(frame_gray.view()),
+                    is_ug_hint,
                 ) {
                     let score = inl.len() as f64 * 150.0 - (rmse * 5.0);
                     if score > best_score {
@@ -4146,32 +4495,42 @@ impl MapLocator {
         }
 
         // Surface Terrain Head-to-Head Guard
+        let mut tried_zero_wp_fallback_mid: Option<i32> = None;
         if let Some((_mdata, ref _inl, _sc, _t_vec, _)) = best_candidate_match
             && !is_ug_hint
             && slider_res.is_some()
             && _inl.len() <= 4
-            && self.has_terrain_for_map(_mdata.id)
         {
-            let t_sc = self.score_terrain_alignment(
-                Some(frame_gray.view()),
-                _mdata.id,
-                _sc,
-                _t_vec[0],
-                _t_vec[1],
-                8,
-            );
-            if t_sc < 0.24 {
-                let fb_mid = target_map_id
-                    .filter(|mid| self.db.maps.contains_key(mid))
-                    .unwrap_or(_mdata.id);
-                if let Some(fb_scale) = ZoomSliderDetector::get_map_scale(slider_res, fb_mid, w)
-                    && let Some(alt_0p) = self.match_zero_waypoint_terrain(
-                        frame_gray.view(),
-                        fb_mid,
-                        fb_scale,
-                        target_area_id,
-                    )
-                {
+            let inl_len = _inl.len();
+            let wp_mid = _mdata.id;
+            let fb_mid = target_map_id
+                .filter(|mid| self.db.maps.contains_key(mid))
+                .unwrap_or(wp_mid);
+            let t_sc_opt = if self.has_terrain_for_map(wp_mid) {
+                self.score_terrain_alignment_checked(
+                    Some(frame_gray.view()),
+                    wp_mid,
+                    _sc,
+                    _t_vec[0],
+                    _t_vec[1],
+                    8,
+                )
+            } else {
+                None
+            };
+            let t_sc = t_sc_opt.unwrap_or(0.0);
+            let mut guard_overrode = false;
+            if self.has_terrain_for_map(fb_mid)
+                && t_sc < WEAK_MATCH_TERRAIN_CHECK_THRESH
+                && let Some(fb_scale) = ZoomSliderDetector::get_map_scale(slider_res, fb_mid, w)
+            {
+                tried_zero_wp_fallback_mid = Some(fb_mid);
+                if let Some(alt_0p) = self.match_zero_waypoint_terrain(
+                    frame_gray.view(),
+                    fb_mid,
+                    fb_scale,
+                    target_area_id,
+                ) {
                     let alt_t = self.score_terrain_alignment(
                         Some(frame_gray.view()),
                         fb_mid,
@@ -4180,14 +4539,31 @@ impl MapLocator {
                         alt_0p.2[1],
                         8,
                     );
-                    if alt_t >= 0.40
-                        && alt_t >= t_sc + 0.20
-                        && let Some(fb_mdata) = self.db.map(fb_mid)
+                    if should_terrain_guard_override(
+                        inl_len,
+                        wp_mid,
+                        _sc,
+                        _t_vec,
+                        t_sc,
+                        fb_mid,
+                        alt_0p.1,
+                        alt_0p.2,
+                        alt_t,
+                        w,
+                        h,
+                    ) && let Some(fb_mdata) = self.db.map(fb_mid)
                     {
                         best_candidate_match =
                             Some((fb_mdata, alt_0p.0, alt_0p.1, alt_0p.2, alt_0p.3));
+                        guard_overrode = true;
                     }
                 }
+            }
+            if !guard_overrode
+                && inl_len <= 3
+                && t_sc_opt.is_some_and(|v| v < WEAK_MATCH_TERRAIN_REJECT_THRESH)
+            {
+                best_candidate_match = None;
             }
         }
 
@@ -4197,6 +4573,7 @@ impl MapLocator {
                 .filter(|mid| self.db.maps.contains_key(mid))
                 .or_else(|| self.db.maps.contains_key(&2).then_some(2));
             if let Some(fb_mid) = fallback_mid
+                && tried_zero_wp_fallback_mid != Some(fb_mid)
                 && let Some(fb_scale) = ZoomSliderDetector::get_map_scale(slider_res, fb_mid, w)
                 && let Some(res_0p) = self.match_zero_waypoint_terrain(
                     frame_gray.view(),
@@ -4278,7 +4655,10 @@ impl MapLocator {
                     }
                 }
                 if !counts.is_empty() {
-                    area_id = counts.into_iter().max_by_key(|&(_, c)| c).map(|(a, _)| a);
+                    area_id = counts
+                        .into_iter()
+                        .max_by_key(|&(aid, c)| (c, std::cmp::Reverse(aid)))
+                        .map(|(a, _)| a);
                 } else if target_area_id.is_some() {
                     area_id = target_area_id;
                 } else if !mdata.waypoints.is_empty() {
@@ -4295,7 +4675,8 @@ impl MapLocator {
                 }
                 if let Some(aid) = area_id {
                     area_name = Some(
-                        self.area_names_map
+                        self.shared
+                            .area_names_map
                             .get(&aid)
                             .cloned()
                             .unwrap_or_else(|| format!("Area {aid}")),
@@ -4529,6 +4910,110 @@ impl MapLocator {
             .infer_unique_underground_floor(map_id, lat, lng, margin)
             .map(|(fid, lbl)| (fid.to_string(), lbl))
     }
+}
+
+/// Rejects open-stroke text glyphs and wide label chevrons in Pass 2c by contour compactness,
+/// aspect ratio, solidity, and circularity so only solid pin teardrops remain.
+fn is_compact_pin_contour(cnt: &[Point2i], area: f64, max_dim: f64) -> bool {
+    if area <= 0.0 || cnt.len() < 3 {
+        return false;
+    }
+    let r = bounding_rect(cnt);
+    let bw = r.width as f64;
+    let bh = r.height as f64;
+    if bw <= 0.0 || bh <= 0.0 || bw > max_dim || bh > max_dim {
+        return false;
+    }
+    if (bw / bh) > 1.50 || (bh / bw) > 2.20 {
+        return false;
+    }
+    let extent = area / (bw * bh);
+    if extent < 0.38 {
+        return false;
+    }
+    let hull = convex_hull(cnt);
+    let hull_area = contour_area(&hull);
+    if hull_area <= 0.0 || (area / hull_area) < 0.72 {
+        return false;
+    }
+    let peri = arc_length(cnt, true);
+    if peri <= 0.0 {
+        return false;
+    }
+    let circularity = 4.0 * std::f64::consts::PI * area / (peri * peri);
+    circularity >= 0.42
+}
+
+/// Gates the 2-point `prev_bonus` on terrain agreement so a pre-teleport `last_known_pos`
+/// cannot pull sparse 2-waypoint matches toward a location whose terrain disagrees.
+#[allow(clippy::too_many_arguments)]
+fn compute_2p_prev_bonus(
+    last_pos: Option<(f64, f64)>,
+    last_map_id: Option<i32>,
+    map_id: i32,
+    arrow_pos: Option<(f64, f64)>,
+    sc_2p: f64,
+    t_2p: [f64; 2],
+    terrain_available: bool,
+    t_sc: f64,
+    best_t_sc: f64,
+) -> f64 {
+    let (Some(lp), Some(ap)) = (last_pos, arrow_pos) else {
+        return 0.0;
+    };
+    if last_map_id.is_some_and(|lm| lm != map_id) {
+        return 0.0;
+    }
+    if terrain_available
+        && (t_sc < PREV_BONUS_MIN_TERRAIN_SCORE
+            || (best_t_sc - t_sc) > PREV_BONUS_MAX_TERRAIN_DEFICIT)
+    {
+        return 0.0;
+    }
+    let pwx = sc_2p * ap.0 + t_2p[0];
+    let pwy = sc_2p * ap.1 + t_2p[1];
+    let dp = (pwx - lp.0).hypot(pwy - lp.1);
+    if dp <= 800.0 {
+        (800.0 - dp) * 0.25
+    } else {
+        0.0
+    }
+}
+
+/// Decides when the surface terrain head-to-head guard replaces a weak (`<= 4` inlier)
+/// waypoint match with the zero-waypoint terrain alignment.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_terrain_guard_override(
+    inliers_count: usize,
+    wp_map_id: i32,
+    wp_scale: f64,
+    wp_t: [f64; 2],
+    wp_terrain_score: f64,
+    alt_map_id: i32,
+    alt_scale: f64,
+    alt_t: [f64; 2],
+    alt_terrain_score: f64,
+    frame_w: usize,
+    frame_h: usize,
+) -> bool {
+    if inliers_count > 4 {
+        return false;
+    }
+    if alt_terrain_score < TERRAIN_GUARD_MIN_ALT_SCORE
+        || alt_terrain_score < wp_terrain_score + TERRAIN_GUARD_MIN_MARGIN
+    {
+        return false;
+    }
+    if alt_map_id != wp_map_id {
+        return true;
+    }
+    let cx = frame_w as f64 * 0.5;
+    let cy = frame_h as f64 * 0.5;
+    let wp_wx = wp_scale * cx + wp_t[0];
+    let wp_wy = wp_scale * cy + wp_t[1];
+    let alt_wx = alt_scale * cx + alt_t[0];
+    let alt_wy = alt_scale * cy + alt_t[1];
+    (wp_wx - alt_wx).hypot(wp_wy - alt_wy) >= TERRAIN_GUARD_MIN_SHIFT_W
 }
 
 fn compress_chain_simple_local(pts: &[Point2i]) -> Vec<Point2i> {
@@ -5566,11 +6051,26 @@ mod tests {
         );
 
         let loc_ok =
-            MapLocator::with_paths(paths, Some(Arc::new(FixedOcrProvider("Nüi Thånh Vién cb"))));
+            MapLocator::with_paths(paths.clone(), Some(Arc::new(FixedOcrProvider("Nüi Thånh Vién cb"))));
         let (mid, aid, raw) = loc_ok.detect_region_name(frame.view());
         assert_eq!(mid, Some(36));
         assert_eq!(aid, None);
         assert_eq!(raw, "Nüi Thånh Vién cb");
+
+        // Map 40 (Frost Moon) sub-regions including real Windows OCR diacritic confusions
+        for sample in [
+            "Biển Trăng Dạt Dào",
+            "3ién Träng Det Däo",
+            "Vùng Tối Của Mặt Trăng",
+            "Tbi Cüa Möt Träng",
+            "Frost Moon",
+        ] {
+            let loc_m40 =
+                MapLocator::with_paths(paths.clone(), Some(Arc::new(FixedOcrProvider(sample))));
+            let (m40_id, m40_aid, _) = loc_m40.detect_region_name(frame.view());
+            assert_eq!(m40_id, Some(40), "expected Map 40 for OCR sample {sample:?}");
+            assert_eq!(m40_aid, None);
+        }
 
         let _ = std::fs::remove_dir_all(&missing_dir);
     }
@@ -5853,5 +6353,1073 @@ mod tests {
         assert_eq!(r_ug.surface_idx, 0);
         assert!(r_ug.is_underground);
         assert_eq!(r_ug.floor_name, "B1");
+    }
+
+    fn build_synthetic_terrain_raster(h: usize, w: usize) -> TerrainRaster {
+        let mut gray = Array2::<u8>::zeros((h, w));
+        for y in 0..h {
+            for x in 0..w {
+                let xf = x as f64;
+                let yf = y as f64;
+                // Non-periodic multi-frequency + quadrant-chirp pattern so regions T and F have
+                // zero cross-correlation and strong Sobel edges everywhere.
+                let freq_x = 0.09 + 0.00018 * xf;
+                let freq_y = 0.11 + 0.00015 * yf;
+                let v = 128.0
+                    + 55.0 * (xf * freq_x + 0.4 * yf * 0.07).sin()
+                    + 45.0 * (yf * freq_y - 0.3 * xf * 0.05).cos()
+                    + 22.0 * ((xf * 0.23).sin() * (yf * 0.29).cos());
+                gray[[y, x]] = v.clamp(12.0, 245.0) as u8;
+            }
+        }
+        TerrainRaster {
+            gray,
+            meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+        }
+    }
+
+    fn render_frame_gray_from_terrain(
+        terrain: &TerrainRaster,
+        fw: usize,
+        fh: usize,
+        scale: f64,
+        tx: f64,
+        ty: f64,
+        noise_amp: f64,
+    ) -> Array2<u8> {
+        let pow2z = 2.0f64.powf(terrain.meta[2]);
+        let (th, tw) = terrain.gray.dim();
+        let mut out = Array2::<u8>::zeros((fh, fw));
+        for y in 0..fh {
+            let wy = y as f64 * scale + ty;
+            let ry = ((wy * pow2z).round() as isize).clamp(0, th as isize - 1) as usize;
+            for x in 0..fw {
+                let wx = x as f64 * scale + tx;
+                let rx = ((wx * pow2z).round() as isize).clamp(0, tw as isize - 1) as usize;
+                let mut v = terrain.gray[[ry, rx]] as f64;
+                if noise_amp > 0.0 {
+                    // Deterministic high-frequency pseudo-random noise uncorrelated with terrain
+                    let hash = ((x as u64).wrapping_mul(73_856_093)
+                        ^ (y as u64).wrapping_mul(19_349_663))
+                        & 0xFF;
+                    let n = ((hash as f64 / 255.0) * 2.0 - 1.0) * noise_amp;
+                    v += n;
+                }
+                out[[y, x]] = v.clamp(0.0, 255.0) as u8;
+            }
+        }
+        out
+    }
+
+    fn paint_disc_bgr(img: &mut Array3<u8>, cx: f64, cy: f64, r: f64, bgr: [u8; 3]) {
+        let (h, w, _) = img.dim();
+        let y0 = (cy - r - 1.0).max(0.0) as usize;
+        let y1 = (cy + r + 1.0).min((h - 1) as f64) as usize;
+        let x0 = (cx - r - 1.0).max(0.0) as usize;
+        let x1 = (cx + r + 1.0).min((w - 1) as f64) as usize;
+        let r2 = r * r;
+        for y in y0..=y1 {
+            let dy = y as f64 - cy;
+            for x in x0..=x1 {
+                let dx = x as f64 - cx;
+                if dx * dx + dy * dy <= r2 {
+                    img[[y, x, 0]] = bgr[0];
+                    img[[y, x, 1]] = bgr[1];
+                    img[[y, x, 2]] = bgr[2];
+                }
+            }
+        }
+    }
+
+    fn paint_cyan_white_waypoint(img: &mut Array3<u8>, cx: f64, cy: f64) {
+        // Outer vivid cyan glow halo (H~99, S~228, V~235) + crisp white core
+        paint_disc_bgr(img, cx, cy, 13.0, [235, 165, 25]);
+        paint_disc_bgr(img, cx, cy, 8.0, [245, 245, 245]);
+    }
+
+    fn paint_player_arrow_bgr(img: &mut Array3<u8>, cx: f64, cy: f64, r: f64) {
+        // Up-pointing cyan triangle (H=94, S=240, V=245 -> BGR approx [245, 185, 15])
+        // Area ~ 0.5 * (1.732 * r) * (1.5 * r) ~ 1.3 * r^2; at r=27 => ~950 px^2 in [550, 1650].
+        let p0 = (cx, cy - r);
+        let p1 = (cx - 0.866 * r, cy + 0.55 * r);
+        let p2 = (cx + 0.866 * r, cy + 0.55 * r);
+        let (h, w, _) = img.dim();
+        let x0 = (cx - r - 2.0).max(0.0) as usize;
+        let x1 = (cx + r + 2.0).min((w - 1) as f64) as usize;
+        let y0 = (cy - r - 2.0).max(0.0) as usize;
+        let y1 = (cy + r + 2.0).min((h - 1) as f64) as usize;
+        let sign = |ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64| -> f64 {
+            (px - bx) * (ay - by) - (ax - bx) * (py - by)
+        };
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let xf = x as f64;
+                let yf = y as f64;
+                let d1 = sign(p0.0, p0.1, p1.0, p1.1, xf, yf);
+                let d2 = sign(p1.0, p1.1, p2.0, p2.1, xf, yf);
+                let d3 = sign(p2.0, p2.1, p0.0, p0.1, xf, yf);
+                let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+                let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+                if !(has_neg && has_pos) {
+                    img[[y, x, 0]] = 245;
+                    img[[y, x, 1]] = 185;
+                    img[[y, x, 2]] = 15;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_point_prev_bonus_does_not_override_terrain_disagreement() {
+        let base = make_temp_dir("2p_prev_bonus");
+        let mm_path = base.join("multimap.json");
+        std::fs::write(
+            &mm_path,
+            r#"{
+                "version": "4.0.0",
+                "maps": {
+                    "40": {
+                        "id": 40,
+                        "name": "Frost Moon",
+                        "waypoints": [
+                            {"id": 1, "label_id": 3, "is_primary": true, "x_pos": 500.0, "y_pos": 360.0, "area_id": 15},
+                            {"id": 2, "label_id": 3, "is_primary": true, "x_pos": 700.0, "y_pos": 360.0, "area_id": 15},
+                            {"id": 3, "label_id": 3, "is_primary": true, "x_pos": 2500.0, "y_pos": 360.0, "area_id": 15},
+                            {"id": 4, "label_id": 3, "is_primary": true, "x_pos": 2700.0, "y_pos": 360.0, "area_id": 15}
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(mm_path),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(base.join("absent_c.npz")),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: None,
+            },
+            None,
+        );
+        let raster = Arc::new(build_synthetic_terrain_raster(800, 1800));
+        let mut tmap = BTreeMap::new();
+        tmap.insert(40, Arc::clone(&raster));
+        loc.set_terrain_data(tmap);
+
+        // True scene centered at arrow world (600.0, 360.0) -> tx=-40.0, ty=0.0 at scale=1.0 on 1280x720.
+        // Heavy uncorrelated noise degrades Sobel alignment at true Pair A to ~0.24-0.30 so
+        // t_sc * 650 (< 200) would lose to stale Pair B's prev_bonus (+200) if ungated!
+        let mut chosen_noise = 0.0;
+        let mut frame_gray = render_frame_gray_from_terrain(&raster, 1280, 720, 1.0, -40.0, 0.0, 0.0);
+        for noise in [115.0, 130.0, 145.0, 160.0, 175.0, 190.0] {
+            let cand = render_frame_gray_from_terrain(&raster, 1280, 720, 1.0, -40.0, 0.0, noise);
+            let sc_a = loc.score_terrain_alignment(Some(cand.view()), 40, 1.0, -40.0, 0.0, 8);
+            if (0.225..=0.295).contains(&sc_a) {
+                frame_gray = cand;
+                chosen_noise = noise;
+                break;
+            }
+        }
+        let sc_true = loc.score_terrain_alignment(Some(frame_gray.view()), 40, 1.0, -40.0, 0.0, 8);
+        let sc_stale = loc.score_terrain_alignment(Some(frame_gray.view()), 40, 1.0, 1960.0, 0.0, 8);
+        assert!(
+            (0.225..=0.295).contains(&sc_true),
+            "unexpected true terrain score {sc_true:.4} (noise={chosen_noise})"
+        );
+        assert!(
+            sc_stale < 0.12,
+            "unexpected stale terrain score {sc_stale:.4}"
+        );
+
+        // Prime stale last_known_pos at Pair B (world 2600, 360)
+        {
+            let mut g = loc.tracking.lock().unwrap();
+            g.last_known_pos = Some((2600.0, 360.0));
+            g.last_map_id = Some(40);
+        }
+
+        let m40 = loc.map_meta(40).unwrap();
+        let all_idx: Vec<usize> = (0..m40.waypoints.len()).collect();
+        let cands = [(540.0, 360.0, 400), (740.0, 360.0, 400)];
+        let (_, sc, t_vec, _) = loc
+            .match_single_map(
+                &cands,
+                40,
+                &m40.waypoints,
+                &all_idx,
+                12,
+                1280,
+                1.0,
+                None,
+                Some((640.0, 360.0)),
+                true,
+                Some(1.0),
+                Some(frame_gray.view()),
+            )
+            .expect("2-point fallback match");
+
+        let arrow_wx = sc * 640.0 + t_vec[0];
+        assert!(
+            (arrow_wx - 600.0).abs() < 40.0,
+            "prev_bonus pulled match toward stale pos: arrow_wx={arrow_wx:.1} (expected ~600.0)"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn surface_terrain_guard_overrides_weak_false_lock() {
+        let base = make_temp_dir("terrain_guard_weak");
+        let mm_path = base.join("multimap.json");
+        // False-lock triangle F near (2300..2540, 300..480), plus two off-screen corner bounds
+        // (100, 20) and (100, 1450) so Map 40's area_bbox spans the full synthetic terrain.
+        // Zero waypoints sit inside true region T's viewport around (950, 700).
+        std::fs::write(
+            &mm_path,
+            r#"{
+                "version": "4.0.0",
+                "maps": {
+                    "40": {
+                        "id": 40,
+                        "name": "Frost Moon",
+                        "waypoints": [
+                            {"id": 1, "label_id": 3, "is_primary": true, "x_pos": 100.0, "y_pos": 20.0, "area_id": 15},
+                            {"id": 2, "label_id": 3, "is_primary": true, "x_pos": 100.0, "y_pos": 1450.0, "area_id": 15},
+                            {"id": 10, "label_id": 3, "is_primary": true, "x_pos": 2300.0, "y_pos": 300.0, "area_id": 15},
+                            {"id": 11, "label_id": 3, "is_primary": true, "x_pos": 2540.0, "y_pos": 300.0, "area_id": 15},
+                            {"id": 12, "label_id": 3, "is_primary": true, "x_pos": 2420.0, "y_pos": 480.0, "area_id": 15}
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(mm_path),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(base.join("absent_c.npz")),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: None,
+            },
+            Some(Arc::new(FixedOcrProvider("Frost Moon"))),
+        );
+        let raster = Arc::new(build_synthetic_terrain_raster(1050, 1800));
+        let mut tmap = BTreeMap::new();
+        tmap.insert(40, Arc::clone(&raster));
+        loc.set_terrain_data(tmap);
+
+        // True view on 2560x1440 at slider t=0.5 (calibrated scale s = 0.919) centered around world (950, 700)
+        let true_scale = 0.919;
+        let true_wx = 950.0;
+        let true_wy = 700.0;
+        let true_tx = true_wx - true_scale * 1280.0;
+        let true_ty = true_wy - true_scale * 720.0;
+
+        // Tune smooth uncorrelated interference (180-deg rotated twin with identical gradient
+        // spectrum) so full-res terrain correlation alt_t at T lands in [0.31, 0.385] (above the
+        // fixed 0.30 guard threshold, below the broken 0.40 threshold).
+        let base_gray =
+            render_frame_gray_from_terrain(&raster, 2560, 1440, true_scale, true_tx, true_ty, 0.0);
+        let mut frame_gray = base_gray.clone();
+        for w_pct in (10u32..=85).step_by(5) {
+            let a = w_pct as f64 / 100.0;
+            let mut cand = Array2::<u8>::zeros((1440, 2560));
+            for y in 0..1440 {
+                for x in 0..2560 {
+                    let d = base_gray[[1439 - y, 2559 - x]] as f64;
+                    let v = a * base_gray[[y, x]] as f64 + (1.0 - a) * d;
+                    cand[[y, x]] = v.clamp(0.0, 255.0) as u8;
+                }
+            }
+            let sc_t = loc.score_terrain_alignment(
+                Some(cand.view()),
+                40,
+                true_scale,
+                true_tx,
+                true_ty,
+                8,
+            );
+            if (0.31..=0.385).contains(&sc_t) {
+                frame_gray = cand;
+                break;
+            }
+        }
+        let alt_t = loc.score_terrain_alignment(
+            Some(frame_gray.view()),
+            40,
+            true_scale,
+            true_tx,
+            true_ty,
+            8,
+        );
+        assert!(
+            (0.31..=0.385).contains(&alt_t),
+            "expected alt_t in [0.31, 0.385], got {alt_t:.4}"
+        );
+
+        let mut frame = Array3::<u8>::zeros((1440, 2560, 3));
+        for y in 0..1440 {
+            for x in 0..2560 {
+                let g = frame_gray[[y, x]];
+                frame[[y, x, 0]] = g;
+                frame[[y, x, 1]] = g;
+                frame[[y, x, 2]] = g;
+            }
+        }
+        // Paint player arrow at center (1280, 720)
+        paint_player_arrow_bgr(&mut frame, 1280.0, 720.0, 27.0);
+
+        // Paint 3 decoy waypoint icons mimicking triangle F at scale 0.919, shifted onto screen
+        let f_tx = 2420.0 - true_scale * 1100.0;
+        let f_ty = 360.0 - true_scale * 600.0;
+        for (wx, wy) in [(2300.0, 300.0), (2540.0, 300.0), (2420.0, 480.0)] {
+            let sx = (wx - f_tx) / true_scale;
+            let sy = (wy - f_ty) / true_scale - 5.0; // compensate default anchor +5y
+            paint_cyan_white_waypoint(&mut frame, sx, sy);
+        }
+
+        let slider_t05 = ZoomSliderResult {
+            success: true,
+            found: true,
+            ratio_t: 0.5,
+            rho: 0.5,
+            scale: 0.0,
+            match_score: 0.99,
+            score: 0.99,
+            ccoeff: 0.99,
+            box_coords: [0; 4],
+            x_track: 0.0,
+            y_thumb_global: 0.0,
+            total_span: 256.0,
+        };
+        let res = loc
+            .locate_player(frame.view(), true, Some(&slider_t05))
+            .expect("locate_player result");
+        assert!(res.has_world_coords && res.map_id == Some(40), "{res:?}");
+        let got_x = res.world_x.unwrap();
+        let got_y = res.world_y.unwrap();
+        let err_true = (got_x - true_wx).hypot(got_y - true_wy);
+        assert!(
+            err_true <= 45.0,
+            "terrain guard did not override 3-inlier false lock: got=({got_x:.1},{got_y:.1}), expected=({true_wx:.1},{true_wy:.1}), err={err_true:.1}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pass2c_rejects_text_glyphs_and_keeps_compact_pin() {
+        let base = make_temp_dir("pass2c_shape");
+        let loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(base.join("absent.json")),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(base.join("absent_c.npz")),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: None,
+            },
+            None,
+        );
+        let mut frame = Array3::<u8>::from_elem((1440, 2560, 3), 40u8);
+        let paint_rect = |img: &mut Array3<u8>, x0: usize, y0: usize, x1: usize, y1: usize| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    img[[y, x, 0]] = 240;
+                    img[[y, x, 1]] = 240;
+                    img[[y, x, 2]] = 240;
+                }
+            }
+        };
+        // Text glyph 'E' at (700, 600), 14x16
+        paint_rect(&mut frame, 700, 600, 703, 616);
+        paint_rect(&mut frame, 700, 600, 714, 603);
+        paint_rect(&mut frame, 700, 607, 712, 609);
+        paint_rect(&mut frame, 700, 613, 714, 616);
+        // Text glyph 'H' at (820, 600), 14x16
+        paint_rect(&mut frame, 820, 600, 823, 616);
+        paint_rect(&mut frame, 831, 600, 834, 616);
+        paint_rect(&mut frame, 820, 607, 834, 609);
+        // Text glyph 'L' at (940, 600), 14x16
+        paint_rect(&mut frame, 940, 600, 943, 616);
+        paint_rect(&mut frame, 940, 613, 954, 616);
+        // Text glyph 'C' at (1060, 600), 14x16
+        paint_rect(&mut frame, 1060, 600, 1063, 616);
+        paint_rect(&mut frame, 1060, 600, 1074, 603);
+        paint_rect(&mut frame, 1060, 613, 1074, 616);
+        // Wide chevron / horizontal label stroke (16x8, area ~64) at (1400, 600)
+        paint_rect(&mut frame, 1400, 600, 1416, 604);
+        paint_rect(&mut frame, 1404, 604, 1412, 608);
+
+        // One real compact solid white pin at (1200, 600) (~18x22 oval)
+        for y in 589..=611 {
+            for x in 1191..=1209 {
+                let dx = (x as f64 - 1200.0) / 9.0;
+                let dy = (y as f64 - 600.0) / 11.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    frame[[y, x, 0]] = 242;
+                    frame[[y, x, 1]] = 242;
+                    frame[[y, x, 2]] = 242;
+                }
+            }
+        }
+
+        let cands = loc.detect_waypoint_candidates(frame.view(), None, None);
+        assert_eq!(
+            cands.len(),
+            1,
+            "expected only the 1 compact pin, got {cands:?}"
+        );
+        assert!(
+            (cands[0].0 - 1200.0).hypot(cands[0].1 - 600.0) < 4.0,
+            "unexpected pin center: {:?}",
+            cands[0]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pass1_recovers_waypoints_on_cyan_flooded_background() {
+        let base = make_temp_dir("pass1_flood");
+        let loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(base.join("absent.json")),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(base.join("absent_c.npz")),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: None,
+            },
+            None,
+        );
+        // Flooded Map-40-like bright blue-cyan moon backdrop:
+        // BGR [205, 165, 95] -> HSV H~101, S~137, V~205 (triggers old Pass 1 S>=115, V>=130),
+        // and gray ~149 >= 145 so Pass 2c border check rejects it too.
+        let mut frame = Array3::<u8>::zeros((1440, 2560, 3));
+        for y in 0..1440 {
+            for x in 0..2560 {
+                frame[[y, x, 0]] = 205;
+                frame[[y, x, 1]] = 165;
+                frame[[y, x, 2]] = 95;
+            }
+        }
+        let targets = [
+            (900.0, 600.0),
+            (1100.0, 620.0),
+            (1400.0, 650.0),
+            (1600.0, 700.0),
+        ];
+        for &(tx, ty) in &targets {
+            paint_cyan_white_waypoint(&mut frame, tx, ty);
+        }
+
+        let cands = loc.detect_waypoint_candidates(frame.view(), None, None);
+        assert!(
+            cands.len() <= 6,
+            "expected <= 6 candidates on flooded background, got {}",
+            cands.len()
+        );
+        for &(tx, ty) in &targets {
+            let best_d = cands
+                .iter()
+                .map(|c| (c.0 - tx).hypot(c.1 - ty))
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                best_d < 6.0,
+                "missed waypoint ({tx},{ty}) on cyan-flooded frame (best_d={best_d:.1}, cands={cands:?})"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn map7_zoomed_in_locate_uses_calibrated_slider_scale_for_multi_inlier_lock() {
+        let base = make_temp_dir("map7_scale_lock");
+        let mm_path = base.join("multimap.json");
+        // 5 true Map 7 waypoints visible at scale 0.625 centered on (-500.0, 100.0),
+        // plus 2 decoy waypoints spaced at old wrong scale 0.5138 around (300.0, -400.0).
+        std::fs::write(
+            &mm_path,
+            r#"{
+                "version": "4.0.0",
+                "maps": {
+                    "7": {
+                        "id": 7,
+                        "name": "Enkanomiya",
+                        "waypoints": [
+                            {"id": 1, "label_id": 3, "is_primary": true, "x_pos": -800.0, "y_pos": -100.0, "area_id": 5},
+                            {"id": 2, "label_id": 3, "is_primary": true, "x_pos": -275.0, "y_pos": -125.0, "area_id": 5},
+                            {"id": 3, "label_id": 3, "is_primary": true, "x_pos": -175.0, "y_pos": 225.0, "area_id": 5},
+                            {"id": 4, "label_id": 3, "is_primary": true, "x_pos": -725.0, "y_pos": 300.0, "area_id": 5},
+                            {"id": 5, "label_id": 3, "is_primary": true, "x_pos": -900.0, "y_pos": 112.5, "area_id": 5},
+                            {"id": 101, "label_id": 3, "is_primary": true, "x_pos": 80.0, "y_pos": -400.0, "area_id": 5},
+                            {"id": 102, "label_id": 3, "is_primary": true, "x_pos": 511.592, "y_pos": -420.552, "area_id": 5}
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(mm_path),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(base.join("absent_c.npz")),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: None,
+            },
+            Some(Arc::new(FixedOcrProvider("Enkanomiya"))),
+        );
+
+        let true_scale = 0.625;
+        let true_wx = -500.0;
+        let true_wy = 100.0;
+        let true_tx = true_wx - true_scale * 1280.0;
+        let true_ty = true_wy - true_scale * 720.0;
+
+        // Mid-tone ocean backdrop BGR [95, 85, 70] avoids both cyan terrain flood and dark-disc rejection.
+        let mut frame = Array3::<u8>::zeros((1440, 2560, 3));
+        for y in 0..1440 {
+            for x in 0..2560 {
+                frame[[y, x, 0]] = 95;
+                frame[[y, x, 1]] = 85;
+                frame[[y, x, 2]] = 70;
+            }
+        }
+        paint_player_arrow_bgr(&mut frame, 1280.0, 720.0, 27.0);
+
+        for (wx, wy) in [
+            (-800.0, -100.0),
+            (-275.0, -125.0),
+            (-175.0, 225.0),
+            (-725.0, 300.0),
+            (-900.0, 112.5),
+        ] {
+            let sx = (wx - true_tx) / true_scale;
+            let sy = (wy - true_ty) / true_scale - 5.0; // compensate label 3 anchor +5y
+            paint_cyan_white_waypoint(&mut frame, sx, sy);
+        }
+
+        let slider = ZoomSliderResult {
+            success: true,
+            found: true,
+            ratio_t: 0.682_292,
+            rho: crate::zoom_slider::RHO_MIN + 0.682_292 * crate::zoom_slider::RHO_SPAN,
+            scale: 0.0,
+            match_score: 0.99,
+            score: 0.99,
+            ccoeff: 0.99,
+            box_coords: [0; 4],
+            x_track: 0.0,
+            y_thumb_global: 0.0,
+            total_span: 256.0,
+        };
+        let res = loc
+            .locate_player(frame.view(), true, Some(&slider))
+            .expect("locate_player result");
+        assert!(res.has_world_coords && res.map_id == Some(7), "{res:?}");
+        assert!(
+            res.inliers_count.unwrap_or(0) >= 4,
+            "expected >= 4 inliers on Map 7, got {:?} at ({:?}, {:?}) scale={:?}",
+            res.inliers_count,
+            res.world_x,
+            res.world_y,
+            res.scale
+        );
+        let got_scale = res.scale.expect("scale");
+        assert!(
+            (got_scale - true_scale).abs() / true_scale <= 0.02,
+            "unexpected scale {got_scale:.5} (expected {true_scale:.5})"
+        );
+        let err = (res.world_x.unwrap() - true_wx).hypot(res.world_y.unwrap() - true_wy);
+        assert!(
+            err < 15.0,
+            "Map 7 locate error {err:.2}w >= 15.0w (got ({:?}, {:?}), expected ({true_wx}, {true_wy}))",
+            res.world_x,
+            res.world_y
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn match_terrain_patch_clips_border_overhang_for_edge_views() {
+        let base = make_temp_dir("terrain_border_clip");
+        let mm_path = base.join("multimap.json");
+        std::fs::write(
+            &mm_path,
+            r#"{
+                "version": "4.0.0",
+                "maps": {
+                    "7": {
+                        "id": 7,
+                        "name": "Enkanomiya",
+                        "waypoints": [
+                            {"id": 1, "label_id": 3, "is_primary": true, "x_pos": 200.0, "y_pos": 300.0, "area_id": 5},
+                            {"id": 2, "label_id": 3, "is_primary": true, "x_pos": 502.0, "y_pos": 300.0, "area_id": 5},
+                            {"id": 3, "label_id": 3, "is_primary": true, "x_pos": 2200.0, "y_pos": 300.0, "area_id": 5},
+                            {"id": 4, "label_id": 3, "is_primary": true, "x_pos": 2500.0, "y_pos": 300.0, "area_id": 5}
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(mm_path),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(base.join("absent_c.npz")),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: None,
+            },
+            None,
+        );
+        let raster = Arc::new(build_synthetic_terrain_raster(800, 1800));
+        let mut tmap = BTreeMap::new();
+        tmap.insert(7, Arc::clone(&raster));
+        loc.set_terrain_data(tmap);
+
+        // True edge view: scale=1.0, tx=-290.0, ty=0.0 on 1280x720.
+        // At rx0=204..1075, cw=436 and x0_f=(204-290)*0.5=-43.0 (~90% overlap, left overhang).
+        let mut frame_gray = render_frame_gray_from_terrain(&raster, 1280, 720, 1.0, -290.0, 0.0, 0.0);
+        for y in 0..720 {
+            for x in 0..290 {
+                frame_gray[[y, x]] = 15;
+            }
+        }
+
+        let sc_edge = loc.score_terrain_alignment(Some(frame_gray.view()), 7, 1.0, -290.0, 0.0, 8);
+        assert!(
+            sc_edge > 0.65,
+            "expected strong Sobel score on 90%-overlapping edge view, got {sc_edge:.4}"
+        );
+
+        let (tx_ref, ty_ref, ok) = loc.refine_transform_with_terrain(
+            Some(frame_gray.view()),
+            7,
+            1.0,
+            -294.0,
+            3.0,
+            12,
+            false,
+        );
+        assert!(ok, "expected terrain refinement to succeed near map border");
+        assert!(
+            (tx_ref - (-290.0)).hypot(ty_ref - 0.0) < 1.5,
+            "refined transform ({tx_ref:.2}, {ty_ref:.2}) drifted from (-290.0, 0.0)"
+        );
+
+        // Far off-map hypothesis (< 50% overlap) must still be rejected.
+        let sc_far = loc.score_terrain_alignment(Some(frame_gray.view()), 7, 1.0, -1000.0, 0.0, 8);
+        assert_eq!(
+            sc_far, 0.0,
+            "expected far off-map hypothesis to return 0.0, got {sc_far:.4}"
+        );
+
+        // End-to-end 2-point selection must prefer the true overhanging edge pair over the decoy.
+        let m7 = loc.map_meta(7).unwrap();
+        let all_idx: Vec<usize> = (0..m7.waypoints.len()).collect();
+        let cands = [(490.0, 300.0, 400), (790.0, 300.0, 400)];
+        let (_, _, t_vec, _) = loc
+            .match_single_map(
+                &cands,
+                7,
+                &m7.waypoints,
+                &all_idx,
+                12,
+                1280,
+                0.80,
+                None,
+                Some((640.0, 360.0)),
+                true,
+                Some(1.0),
+                Some(frame_gray.view()),
+            )
+            .expect("2-point fallback match");
+        assert!(
+            (t_vec[0] - (-290.0)).abs() < 20.0 && t_vec[1].abs() < 20.0,
+            "expected overhanging edge pair near (-290, 0), got ({:.1}, {:.1})",
+            t_vec[0],
+            t_vec[1]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clone_for_session_shares_readonly_datasets_and_isolates_tracking() {
+        let base = make_temp_dir("clone_sess");
+        let mm_path = base.join("multimap.json");
+        std::fs::write(
+            &mm_path,
+            r#"{"version":"4.0.0","maps":{"2":{"id":2,"name":"Teyvat","waypoints":[]}}}"#,
+        )
+        .unwrap();
+        let template = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(mm_path),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(base.join("absent_c.npz")),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: Some(base.join("absent_ug.json")),
+            },
+            None,
+        );
+        let sess_a = template.clone_for_session(Some(Arc::new(FixedOcrProvider("Fontaine"))));
+        let sess_b = template.clone_for_session(None);
+
+        assert!(Arc::ptr_eq(&sess_a.multimap_db_arc(), &template.multimap_db_arc()));
+        assert!(Arc::ptr_eq(&sess_b.multimap_db_arc(), &template.multimap_db_arc()));
+        assert!(Arc::ptr_eq(&sess_a.shared, &sess_b.shared));
+        assert!(sess_a.has_ocr());
+        assert!(!sess_b.has_ocr());
+
+        {
+            let mut g = sess_a.tracking.lock().unwrap();
+            g.last_known_pos = Some((123.0, 456.0));
+            g.last_map_id = Some(2);
+        }
+        assert_eq!(sess_a.last_known_pos(), Some((123.0, 456.0)));
+        assert_eq!(sess_a.last_map_id(), Some(2));
+        assert_eq!(sess_b.last_known_pos(), None);
+        assert_eq!(sess_b.last_map_id(), None);
+        assert_eq!(template.last_known_pos(), None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn map2_locate_translation_votes_beats_3p_decoy_under_waypoint_jitter() {
+        let base = make_temp_dir("m2_votes_3p_decoy");
+        let mm_path = base.join("multimap.json");
+
+        let scale = 1.33f64;
+        // Center true translation inside a translation-vote cell (cell = scale * 12 = 15.96 w)
+        let cell = scale * 12.0;
+        let raw_tx = 1100.0 - scale * 1280.0;
+        let raw_ty = 900.0 - scale * 720.0;
+        let snap_center = |v: f64| ((v / cell).floor() + 0.5) * cell;
+        let true_tx = snap_center(raw_tx);
+        let true_ty = snap_center(raw_ty);
+        let true_wx = scale * 1280.0 + true_tx;
+        let true_wy = scale * 720.0 + true_ty;
+
+        let pts = [
+            (650.0, 450.0),
+            (950.0, 380.0),
+            (1600.0, 390.0),
+            (1950.0, 470.0),
+            (700.0, 960.0),
+            (1020.0, 1020.0),
+            (1550.0, 980.0),
+            (1900.0, 920.0),
+        ];
+        // Jitter stays inside VOTE_TOL (9*scale = 11.97 w) and inside one vote cell (+/-7 w),
+        // while keeping 4+ point combinatorial RMSE (> 6.5 w) above max_rmse (4.5*scale = 5.985 w).
+        let jitters = [
+            (7.0, 0.0),
+            (-7.0, 0.0),
+            (0.0, 7.0),
+            (0.0, -7.0),
+            (5.0, 5.0),
+            (-5.0, 5.0),
+            (5.0, -5.0),
+            (-5.0, -5.0),
+        ];
+
+        let mut wps_json = Vec::new();
+        for (idx, (&(sx, sy), &(jx, jy))) in pts.iter().zip(jitters.iter()).enumerate() {
+            let wx = scale * sx + true_tx + jx;
+            let wy = scale * (sy + 5.0) + true_ty + jy;
+            wps_json.push(format!(
+                r#"{{"id":{},"label_id":3,"is_primary":true,"x_pos":{wx:.3},"y_pos":{wy:.3},"area_id":1}}"#,
+                idx + 1
+            ));
+        }
+
+        // Add 13 tight zero-jitter decoy triangles far away inside textured raster (x in [2700..4100])
+        // so any pre-fix 3-point search fills top_3p.take(12) with tight decoys and false-locks.
+        for d_i in 0..13usize {
+            let base_x = 3200.0 + (d_i % 5) as f64 * 160.0;
+            let base_y = 650.0 + (d_i / 5) as f64 * 250.0;
+            let d_tx = base_x - scale * 1280.0;
+            let d_ty = base_y - scale * 720.0;
+            for (k, &(sx, sy)) in pts.iter().enumerate().take(3) {
+                let wx = scale * sx + d_tx;
+                let wy = scale * (sy + 5.0) + d_ty;
+                wps_json.push(format!(
+                    r#"{{"id":{},"label_id":3,"is_primary":true,"x_pos":{wx:.3},"y_pos":{wy:.3},"area_id":11}}"#,
+                    1000 + d_i * 10 + k
+                ));
+            }
+        }
+
+        std::fs::write(
+            &mm_path,
+            format!(
+                r#"{{"version":"4.0.0","maps":{{"2":{{"id":2,"name":"Teyvat","waypoints":[{}]}}}}}}"#,
+                wps_json.join(",")
+            ),
+        )
+        .unwrap();
+
+        let mut loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(mm_path),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(base.join("absent_c.npz")),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: None,
+            },
+            None,
+        );
+        let raster = Arc::new(build_synthetic_terrain_raster(900, 2200));
+        let mut tmap = BTreeMap::new();
+        tmap.insert(2, Arc::clone(&raster));
+        loc.set_terrain_data(tmap);
+
+        // Prime stale last_known_pos > 1600 w away in the decoy region
+        {
+            let mut g = loc.tracking.lock().unwrap();
+            g.last_known_pos = Some((3350.0, 900.0));
+            g.last_map_id = Some(2);
+        }
+
+        let frame_gray = render_frame_gray_from_terrain(&raster, 2560, 1440, scale, true_tx, true_ty, 0.0);
+        let mut frame = Array3::<u8>::zeros((1440, 2560, 3));
+        for y in 0..1440 {
+            for x in 0..2560 {
+                let g = frame_gray[[y, x]];
+                frame[[y, x, 0]] = g;
+                frame[[y, x, 1]] = g;
+                frame[[y, x, 2]] = g;
+            }
+        }
+        paint_player_arrow_bgr(&mut frame, 1280.0, 720.0, 27.0);
+        for &(sx, sy) in &pts {
+            paint_cyan_white_waypoint(&mut frame, sx, sy);
+        }
+
+        // Slider t=0.37008 -> Map 2 scale = 1.9242 - 1.6056 * 0.37008 = 1.33000
+        let t_val = (1.9242 - scale) / 1.6056;
+        let slider = ZoomSliderResult {
+            success: true,
+            found: true,
+            ratio_t: t_val,
+            rho: crate::zoom_slider::RHO_MIN + t_val * crate::zoom_slider::RHO_SPAN,
+            scale: 0.0,
+            match_score: 0.99,
+            score: 0.99,
+            ccoeff: 0.99,
+            box_coords: [0; 4],
+            x_track: 0.0,
+            y_thumb_global: 0.0,
+            total_span: 256.0,
+        };
+        let res = loc
+            .locate_player(frame.view(), true, Some(&slider))
+            .expect("locate_player result");
+        assert!(res.has_world_coords && res.map_id == Some(2), "{res:?}");
+        assert!(
+            res.inliers_count.unwrap_or(0) >= 6,
+            "expected >= 6 translation-vote inliers, got {:?}",
+            res.inliers_count
+        );
+        let err = (res.world_x.unwrap() - true_wx).hypot(res.world_y.unwrap() - true_wy);
+        assert!(
+            err < 25.0,
+            "expected locate near ({true_wx:.1}, {true_wy:.1}), got ({:?}, {:?}), err={err:.1}w",
+            res.world_x,
+            res.world_y
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zero_waypoint_terrain_falls_back_to_whole_teyvat_when_last_pos_stale() {
+        let base = make_temp_dir("zero_wp_stale_fallback");
+        let mm_path = base.join("multimap.json");
+        std::fs::write(
+            &mm_path,
+            r#"{"version":"4.0.0","maps":{"2":{"id":2,"name":"Teyvat","waypoints":[]}}}"#,
+        )
+        .unwrap();
+
+        let mut loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(mm_path),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(base.join("absent_c.npz")),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: None,
+            },
+            None,
+        );
+        let raster = Arc::new(build_synthetic_terrain_raster(900, 2200));
+        let mut tmap = BTreeMap::new();
+        tmap.insert(2, Arc::clone(&raster));
+        loc.set_terrain_data(tmap);
+
+        // True center (900, 700), stale prior > 1600 w away at (3500, 900)
+        let true_wx = 900.0;
+        let true_wy = 700.0;
+        let true_tx = true_wx - 640.0;
+        let true_ty = true_wy - 360.0;
+        {
+            let mut g = loc.tracking.lock().unwrap();
+            g.last_known_pos = Some((3500.0, 900.0));
+            g.last_map_id = Some(2);
+        }
+
+        let frame_gray = render_frame_gray_from_terrain(&raster, 1280, 720, 1.0, true_tx, true_ty, 0.0);
+        let (_, sc, t_vec, _) = loc
+            .match_zero_waypoint_terrain(frame_gray.view(), 2, 1.0, None)
+            .expect("whole-Teyvat terrain fallback should recover despite stale last_known_pos");
+        let got_x = sc * 640.0 + t_vec[0];
+        let got_y = sc * 360.0 + t_vec[1];
+        let err = (got_x - true_wx).hypot(got_y - true_wy);
+        assert!(
+            err < 15.0,
+            "stale fallback recovery landed too far: ({got_x:.1}, {got_y:.1}) vs ({true_wx:.1}, {true_wy:.1}), err={err:.1}w"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn terrain_guard_overrides_32w_weak_mismatch_and_rejects_uncorrelated_3p_surface_lock() {
+        assert!(
+            should_terrain_guard_override(
+                2,
+                40,
+                1.0,
+                [0.0, 0.0],
+                0.196,
+                40,
+                1.0,
+                [32.8, 0.0],
+                0.496,
+                2560,
+                1440
+            ),
+            "32.8w shift with strong terrain margin must trigger override"
+        );
+        assert!(
+            !should_terrain_guard_override(
+                2,
+                40,
+                1.0,
+                [0.0, 0.0],
+                0.196,
+                40,
+                1.0,
+                [10.0, 0.0],
+                0.496,
+                2560,
+                1440
+            ),
+            "small (<15w) shift must not trigger terrain guard override"
+        );
+
+        let base = make_temp_dir("reject_3p_surface");
+        let mm_path = base.join("multimap.json");
+        std::fs::write(
+            &mm_path,
+            r#"{
+                "version": "4.0.0",
+                "maps": {
+                    "2": {
+                        "id": 2,
+                        "name": "Teyvat",
+                        "waypoints": [
+                            {"id": 1, "label_id": 3, "is_primary": true, "x_pos": 2200.0, "y_pos": 600.0, "area_id": 1},
+                            {"id": 2, "label_id": 3, "is_primary": true, "x_pos": 2500.0, "y_pos": 620.0, "area_id": 1},
+                            {"id": 3, "label_id": 3, "is_primary": true, "x_pos": 2350.0, "y_pos": 820.0, "area_id": 1}
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(mm_path),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(base.join("absent_c.npz")),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: None,
+            },
+            Some(Arc::new(FixedOcrProvider("Mondstadt"))),
+        );
+        let raster = Arc::new(build_synthetic_terrain_raster(900, 2200));
+        let mut tmap = BTreeMap::new();
+        tmap.insert(2, Arc::clone(&raster));
+        loc.set_terrain_data(tmap);
+
+        // Render a 180-deg rotated chirp crop from the raster so terrain is textured (std >= 6)
+        // yet completely uncorrelated with area 1 [1500..3200]x[-100..1520] (score < 0.12).
+        let base_gray = render_frame_gray_from_terrain(&raster, 2560, 1440, 1.0, 1070.0, -20.0, 0.0);
+        let mut frame = Array3::<u8>::zeros((1440, 2560, 3));
+        for y in 0..1440 {
+            for x in 0..2560 {
+                let g = base_gray[[1439 - y, 2559 - x]];
+                frame[[y, x, 0]] = g;
+                frame[[y, x, 1]] = g;
+                frame[[y, x, 2]] = g;
+            }
+        }
+        let d_tx = 2350.0 - 1280.0;
+        let d_ty = 720.0 - 720.0;
+        let sc_decoy = loc
+            .score_terrain_alignment_checked(
+                Some(bgr_to_gray(frame.view()).unwrap().view()),
+                2,
+                1.0,
+                d_tx,
+                d_ty,
+                8,
+            )
+            .expect("decoy region must yield a valid checked terrain correlation");
+        assert!(
+            sc_decoy < WEAK_MATCH_TERRAIN_REJECT_THRESH,
+            "expected uncorrelated decoy terrain < {WEAK_MATCH_TERRAIN_REJECT_THRESH}, got {sc_decoy:.4}"
+        );
+
+        paint_player_arrow_bgr(&mut frame, 1280.0, 720.0, 27.0);
+        for (wx, wy) in [(2200.0, 600.0), (2500.0, 620.0), (2350.0, 820.0)] {
+            paint_cyan_white_waypoint(&mut frame, wx - d_tx, wy - d_ty - 5.0);
+        }
+
+        let t_val = (1.9242 - 1.0) / 1.6056;
+        let slider = ZoomSliderResult {
+            success: true,
+            found: true,
+            ratio_t: t_val,
+            rho: crate::zoom_slider::RHO_MIN + t_val * crate::zoom_slider::RHO_SPAN,
+            scale: 0.0,
+            match_score: 0.99,
+            score: 0.99,
+            ccoeff: 0.99,
+            box_coords: [0; 4],
+            x_track: 0.0,
+            y_thumb_global: 0.0,
+            total_span: 256.0,
+        };
+        let res = loc
+            .locate_player(frame.view(), true, Some(&slider))
+            .expect("locate_player result");
+        assert!(
+            !res.has_world_coords,
+            "expected uncorrelated 3-inlier surface false lock to be rejected, got {res:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

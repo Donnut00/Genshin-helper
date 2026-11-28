@@ -27,6 +27,40 @@ use std::time::{Duration, Instant};
 /// Registers one M-Map frame (the expensive "anchor" step).
 pub trait ViewRegistrar: Send + Sync + 'static {
     fn register(&self, frame: &FrameBuf, slider: Option<&ZoomSliderResult>) -> Option<ViewRegistration>;
+
+    fn register_at(
+        &self,
+        frame: &FrameBuf,
+        slider: Option<&ZoomSliderResult>,
+        _now_s: Option<f64>,
+    ) -> Option<ViewRegistration> {
+        self.register(frame, slider)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RegionStamp {
+    Wall(Instant),
+    Sim(f64),
+}
+
+impl RegionStamp {
+    fn now(now_s: Option<f64>) -> Self {
+        match now_s {
+            Some(t) => Self::Sim(t),
+            None => Self::Wall(Instant::now()),
+        }
+    }
+
+    fn is_fresh(self, now_s: Option<f64>) -> bool {
+        match (self, now_s) {
+            (Self::Sim(t0), Some(t1)) => {
+                t1 >= t0 && (t1 - t0) < REGION_OCR_EVERY.as_secs_f64()
+            }
+            (Self::Wall(t0), None) => t0.elapsed() < REGION_OCR_EVERY,
+            _ => false,
+        }
+    }
 }
 
 /// The region label is re-read at most this often while registrations keep succeeding.
@@ -74,7 +108,7 @@ fn frame_view_as_bgr_or_bgra(view: FrameView<'_>) -> Option<ArrayView3<'_, u8>> 
 /// registration drops it, so a map switch is picked up on the next one.
 pub struct LocatorRegistrar {
     locator: Arc<MapLocator>,
-    region: Mutex<Option<(Instant, Option<i32>)>>,
+    region: Mutex<Option<(RegionStamp, Option<i32>)>>,
 }
 
 impl LocatorRegistrar {
@@ -85,14 +119,20 @@ impl LocatorRegistrar {
         }
     }
 
-    fn register_bgr(&self, bgr: ArrayView3<'_, u8>, slider: Option<&ZoomSliderResult>) -> Option<ViewRegistration> {
+    fn register_bgr(
+        &self,
+        bgr: ArrayView3<'_, u8>,
+        slider: Option<&ZoomSliderResult>,
+        now_s: Option<f64>,
+    ) -> Option<ViewRegistration> {
         let cached = {
             let g = self.region.lock().unwrap_or_else(|e| e.into_inner());
-            g.filter(|(t, _)| t.elapsed() < REGION_OCR_EVERY).map(|(_, m)| m)
+            g.filter(|(t, _)| t.is_fresh(now_s)).map(|(_, m)| m)
         };
         let map = cached.unwrap_or_else(|| {
             let m = self.locator.detect_region_name(bgr).0;
-            *self.region.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), m));
+            *self.region.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((RegionStamp::now(now_s), m));
             m
         });
         let opts = ViewOptions {
@@ -111,12 +151,21 @@ impl LocatorRegistrar {
 
 impl ViewRegistrar for LocatorRegistrar {
     fn register(&self, frame: &FrameBuf, slider: Option<&ZoomSliderResult>) -> Option<ViewRegistration> {
+        self.register_at(frame, slider, None)
+    }
+
+    fn register_at(
+        &self,
+        frame: &FrameBuf,
+        slider: Option<&ZoomSliderResult>,
+        now_s: Option<f64>,
+    ) -> Option<ViewRegistration> {
         let fv = frame.as_view();
         if let Some(bgr) = frame_view_as_bgr(fv) {
-            return self.register_bgr(bgr, slider);
+            return self.register_bgr(bgr, slider, now_s);
         }
         let bgr = frame_view_to_bgr(fv).ok()?;
-        self.register_bgr(bgr.view(), slider)
+        self.register_bgr(bgr.view(), slider, now_s)
     }
 }
 
@@ -136,6 +185,7 @@ struct Job {
     seq: u64,
     frame: Arc<FrameBuf>,
     slider: Option<ZoomSliderResult>,
+    now_s: Option<f64>,
 }
 
 enum WorkerCmd {
@@ -201,6 +251,9 @@ pub struct MMapViewEngine {
     shared: Arc<Shared>,
     jobs: Mutex<Option<SyncSender<WorkerCmd>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    /// When `Some`, registrations execute synchronously inline inside `step()` (zero background
+    /// thread) for deterministic offline replay in `gh-sim`. Live production leaves this `None`.
+    inline_registrar: Option<Arc<dyn ViewRegistrar>>,
 }
 
 impl MMapViewEngine {
@@ -227,6 +280,31 @@ impl MMapViewEngine {
             shared,
             jobs: Mutex::new(worker.as_ref().map(|_| tx)),
             worker: Mutex::new(worker),
+            inline_registrar: None,
+        }
+    }
+
+    /// Synchronous, zero-thread constructor for deterministic offline replay (`gh-sim`).
+    /// Runs `ViewRegistrar::register` inline inside [`Self::step`] using the exact same
+    /// registration & verdict logic as the live worker thread.
+    pub fn new_sync<R: ViewRegistrar>(registrar: Arc<R>) -> Self {
+        Self::with_config_sync(registrar, TrackerConfig::default())
+    }
+
+    pub fn with_config_sync<R: ViewRegistrar>(registrar: Arc<R>, cfg: TrackerConfig) -> Self {
+        let shared = Arc::new(Shared {
+            tracker: Mutex::new(ViewTracker::new(cfg)),
+            busy: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+            trim_pending: AtomicBool::new(false),
+            stats: Mutex::new(Stats::with_capacity()),
+        });
+        Self {
+            shared,
+            jobs: Mutex::new(None),
+            worker: Mutex::new(None),
+            inline_registrar: Some(registrar as Arc<dyn ViewRegistrar>),
         }
     }
 
@@ -238,6 +316,17 @@ impl MMapViewEngine {
         slider: Option<&ZoomSliderResult>,
         cursor: Option<(f64, f64)>,
         map_fallback: i32,
+    ) -> ViewFrame {
+        self.step_at(frame, slider, cursor, map_fallback, None)
+    }
+
+    pub fn step_at(
+        &self,
+        frame: Arc<FrameBuf>,
+        slider: Option<&ZoomSliderResult>,
+        cursor: Option<(f64, f64)>,
+        map_fallback: i32,
+        now_s: Option<f64>,
     ) -> ViewFrame {
         let t0 = Instant::now();
         self.shared.active.store(true, Ordering::Release);
@@ -255,7 +344,7 @@ impl MMapViewEngine {
         };
         let drawer_open = is_map_drawer_open(bgr);
         let slider = slider.filter(|s| s.found && s.ratio_t.is_finite());
-        let (seq, stable, out) = {
+        let (seq, stable, mut out) = {
             let mut tr = self.shared.tracker.lock().unwrap_or_else(|e| e.into_inner());
             let map_id = tr.output().transform.map_or(map_fallback, |t| t.map_id);
             let reading = ZoomSliderDetector::get_map_scale(slider, map_id, bgr.dim().1)
@@ -272,18 +361,29 @@ impl MMapViewEngine {
                 seq,
                 frame,
                 slider: slider.cloned(),
+                now_s,
             };
-            let sent = self
-                .jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .is_some_and(|tx| match tx.try_send(WorkerCmd::Register(job)) {
-                    Ok(()) => true,
-                    Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
-                });
-            if !sent {
-                self.shared.busy.store(false, Ordering::Release);
+            if let Some(ref inline_reg) = self.inline_registrar {
+                run_one_registration(&self.shared, inline_reg.as_ref(), job);
+                out = self
+                    .shared
+                    .tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .output();
+            } else {
+                let sent = self
+                    .jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|tx| match tx.try_send(WorkerCmd::Register(job)) {
+                        Ok(()) => true,
+                        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
+                    });
+                if !sent {
+                    self.shared.busy.store(false, Ordering::Release);
+                }
             }
         }
         let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -379,6 +479,42 @@ impl Drop for MMapViewEngine {
     }
 }
 
+fn run_one_registration(shared: &Shared, registrar: &dyn ViewRegistrar, job: Job) {
+    let t0 = Instant::now();
+    let reg = registrar.register_at(&job.frame, job.slider.as_ref(), job.now_s);
+    let reg_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    drop(job.frame);
+    let verdict = reg.as_ref().and_then(|r| {
+        if shared.epoch.load(Ordering::Acquire) != job.epoch {
+            return None;
+        }
+        let mut tr = shared.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        // `reset` may have raced the check above; it bumps the epoch before resetting.
+        (shared.epoch.load(Ordering::Acquire) == job.epoch).then(|| tr.on_registration(job.seq, r))
+    });
+    {
+        let mut st = shared.stats.lock().unwrap_or_else(|e| e.into_inner());
+        st.registrations = st.registrations.saturating_add(1);
+        let count = st.registrations;
+        Stats::push_sample(&mut st.reg_ms, count, reg_ms);
+        st.anchors = st.anchors.saturating_add(u32::from(matches!(
+            verdict,
+            Some(
+                RegistrationVerdict::Agrees
+                    | RegistrationVerdict::Restored
+                    | RegistrationVerdict::Acquired
+                    | RegistrationVerdict::Switched
+            )
+        )));
+    }
+    if shared.trim_pending.swap(false, Ordering::AcqRel)
+        || shared.epoch.load(Ordering::Acquire) != job.epoch
+    {
+        gh_cv::locator::release_thread_scratch();
+    }
+    shared.busy.store(false, Ordering::Release);
+}
+
 fn registration_worker(shared: &Shared, registrar: &dyn ViewRegistrar, rx: &Receiver<WorkerCmd>) {
     while let Ok(cmd) = rx.recv() {
         let job = match cmd {
@@ -389,39 +525,7 @@ fn registration_worker(shared: &Shared, registrar: &dyn ViewRegistrar, rx: &Rece
             }
             WorkerCmd::Register(job) => job,
         };
-        let t0 = Instant::now();
-        let reg = registrar.register(&job.frame, job.slider.as_ref());
-        let reg_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        drop(job.frame);
-        let verdict = reg.as_ref().and_then(|r| {
-            if shared.epoch.load(Ordering::Acquire) != job.epoch {
-                return None;
-            }
-            let mut tr = shared.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            // `reset` may have raced the check above; it bumps the epoch before resetting.
-            (shared.epoch.load(Ordering::Acquire) == job.epoch).then(|| tr.on_registration(job.seq, r))
-        });
-        {
-            let mut st = shared.stats.lock().unwrap_or_else(|e| e.into_inner());
-            st.registrations = st.registrations.saturating_add(1);
-            let count = st.registrations;
-            Stats::push_sample(&mut st.reg_ms, count, reg_ms);
-            st.anchors = st.anchors.saturating_add(u32::from(matches!(
-                verdict,
-                Some(
-                    RegistrationVerdict::Agrees
-                        | RegistrationVerdict::Restored
-                        | RegistrationVerdict::Acquired
-                        | RegistrationVerdict::Switched
-                )
-            )));
-        }
-        if shared.trim_pending.swap(false, Ordering::AcqRel)
-            || shared.epoch.load(Ordering::Acquire) != job.epoch
-        {
-            gh_cv::locator::release_thread_scratch();
-        }
-        shared.busy.store(false, Ordering::Release);
+        run_one_registration(shared, registrar, job);
     }
     gh_cv::locator::release_thread_scratch();
 }
@@ -450,17 +554,55 @@ mod tests {
         Arc::new(f)
     }
 
+    struct FakeGate {
+        entered: (Mutex<bool>, std::sync::Condvar),
+        release: (Mutex<bool>, std::sync::Condvar),
+    }
+
+    impl FakeGate {
+        fn new() -> Self {
+            Self {
+                entered: (Mutex::new(false), std::sync::Condvar::new()),
+                release: (Mutex::new(false), std::sync::Condvar::new()),
+            }
+        }
+
+        fn wait_entered(&self) {
+            let (lock, cv) = &self.entered;
+            let guard = lock.lock().unwrap();
+            let (guard, res) = cv
+                .wait_timeout_while(guard, Duration::from_secs(15), |v| !*v)
+                .unwrap();
+            assert!(!res.timed_out() && *guard, "worker did not enter registrar");
+        }
+
+        fn release(&self) {
+            let (lock, cv) = &self.release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+
     /// Registers every frame at a fixed transform (world = 2·screen + (1000, 500)) — i.e. it
     /// "sees" the view as it was at the first frame; the tracker carries it forward.
     struct FakeRegistrar {
         calls: AtomicUsize,
-        delay_ms: u64,
+        gate: Option<Arc<FakeGate>>,
     }
 
     impl ViewRegistrar for FakeRegistrar {
         fn register(&self, _frame: &FrameBuf, _slider: Option<&ZoomSliderResult>) -> Option<ViewRegistration> {
             self.calls.fetch_add(1, Ordering::AcqRel);
-            std::thread::sleep(Duration::from_millis(self.delay_ms));
+            if let Some(ref gate) = self.gate {
+                {
+                    let (lock, cv) = &gate.entered;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (lock, cv) = &gate.release;
+                let guard = lock.lock().unwrap();
+                drop(cv.wait_while(guard, |open| !*open).unwrap());
+            }
             Some(ViewRegistration {
                 map_id: 2,
                 scale: 2.0,
@@ -479,14 +621,15 @@ mod tests {
 
     fn wait_idle(e: &MMapViewEngine) {
         let t0 = Instant::now();
-        while e.is_busy() && t0.elapsed() < Duration::from_secs(5) {
+        while e.is_busy() && t0.elapsed() < Duration::from_secs(15) {
             std::thread::sleep(Duration::from_millis(2));
         }
+        assert!(!e.is_busy(), "MMapViewEngine worker did not become idle within 15s");
     }
 
     #[test]
     fn worker_registration_acquires_the_view_and_reset_drops_it() {
-        let reg = Arc::new(FakeRegistrar { calls: AtomicUsize::new(0), delay_ms: 5 });
+        let reg = Arc::new(FakeRegistrar { calls: AtomicUsize::new(0), gate: None });
         let e = MMapViewEngine::new(Arc::clone(&reg));
         // First frame: no motion history yet → not stable → no registration started.
         let v = e.step(frame(0.0, 0.0), None, None, 2);
@@ -510,12 +653,18 @@ mod tests {
 
     #[test]
     fn a_registration_finishing_after_reset_is_discarded() {
-        let reg = Arc::new(FakeRegistrar { calls: AtomicUsize::new(0), delay_ms: 150 });
+        let gate = Arc::new(FakeGate::new());
+        let reg = Arc::new(FakeRegistrar {
+            calls: AtomicUsize::new(0),
+            gate: Some(Arc::clone(&gate)),
+        });
         let e = MMapViewEngine::new(Arc::clone(&reg));
         e.step(frame(0.0, 0.0), None, None, 2);
         e.step(frame(0.0, 0.0), None, None, 2);
+        gate.wait_entered();
         assert!(e.is_busy(), "registration started");
         e.reset();
+        gate.release();
         wait_idle(&e);
         let v = e.step(frame(0.0, 0.0), None, None, 2);
         assert!(v.transform.is_none(), "stale-epoch result must not anchor the new session");
@@ -523,7 +672,7 @@ mod tests {
 
     #[test]
     fn stats_line_waits_for_a_window_and_drawer_frames_are_flagged() {
-        let reg = Arc::new(FakeRegistrar { calls: AtomicUsize::new(0), delay_ms: 0 });
+        let reg = Arc::new(FakeRegistrar { calls: AtomicUsize::new(0), gate: None });
         let e = MMapViewEngine::new(reg);
         let mut f = (*frame(0.0, 0.0)).clone();
         let (w, h) = (f.width as usize, f.height as usize);
@@ -570,7 +719,7 @@ mod tests {
         assert_eq!(view.dim(), (f0.height as usize, f0.width as usize, 4));
         assert_eq!(view.as_ptr(), f0.data.as_ptr());
 
-        let reg = Arc::new(FakeRegistrar { calls: AtomicUsize::new(0), delay_ms: 0 });
+        let reg = Arc::new(FakeRegistrar { calls: AtomicUsize::new(0), gate: None });
         let e = MMapViewEngine::new(reg);
         for _ in 0..3 {
             e.step(Arc::clone(&f0), None, None, 2);
@@ -591,5 +740,88 @@ mod tests {
         st.clear_reusing_buffers();
         assert!(st.step_ms.is_empty());
         assert!(st.step_ms.capacity() >= cap_before);
+    }
+
+    #[test]
+    fn sync_registration_acquires_view_inline_without_worker_thread() {
+        let reg = Arc::new(FakeRegistrar { calls: AtomicUsize::new(0), gate: None });
+        let e = MMapViewEngine::new_sync(Arc::clone(&reg));
+        assert!(
+            e.worker.lock().unwrap().is_none(),
+            "sync mode must not spawn a background worker thread"
+        );
+        let f = frame(0.0, 0.0);
+        let mut acquired = None;
+        for _ in 0..4 {
+            let v = e.step(Arc::clone(&f), None, None, 2);
+            if v.transform.is_some() {
+                acquired = Some(v);
+                break;
+            }
+        }
+        let v = acquired.expect("sync mode must acquire view deterministically without sleeping");
+        assert!(v.anchored);
+        assert!(reg.calls.load(Ordering::Relaxed) >= 1);
+        assert!(!e.is_busy());
+        e.reset();
+        let after = e.step(frame(40.0, 0.0), None, None, 2);
+        assert!(after.transform.is_none());
+    }
+
+    #[test]
+    fn region_stamp_simulated_clock_and_step_at_forward_timestamp() {
+        let s0 = RegionStamp::now(Some(10.0));
+        assert!(s0.is_fresh(Some(10.0)));
+        assert!(s0.is_fresh(Some(11.49)));
+        assert!(!s0.is_fresh(Some(11.5)));
+        assert!(!s0.is_fresh(Some(9.99)));
+        assert!(!s0.is_fresh(None));
+
+        struct RecordingRegistrar {
+            seen_now_s: Mutex<Vec<Option<f64>>>,
+        }
+
+        impl ViewRegistrar for RecordingRegistrar {
+            fn register(
+                &self,
+                frame: &FrameBuf,
+                slider: Option<&ZoomSliderResult>,
+            ) -> Option<ViewRegistration> {
+                self.register_at(frame, slider, None)
+            }
+
+            fn register_at(
+                &self,
+                _frame: &FrameBuf,
+                _slider: Option<&ZoomSliderResult>,
+                now_s: Option<f64>,
+            ) -> Option<ViewRegistration> {
+                self.seen_now_s.lock().unwrap().push(now_s);
+                Some(ViewRegistration {
+                    map_id: 2,
+                    scale: 2.0,
+                    tx: 1000.0,
+                    ty: 500.0,
+                    inliers_count: 12,
+                    rmse: 1.0,
+                    terrain_score: 0.5,
+                    terrain_only: false,
+                    zoom_ratio_t: Some(0.5),
+                    is_underground: false,
+                    candidates_count: 12,
+                })
+            }
+        }
+
+        let reg = Arc::new(RecordingRegistrar {
+            seen_now_s: Mutex::new(Vec::new()),
+        });
+        let e = MMapViewEngine::new_sync(Arc::clone(&reg));
+        let f = frame(0.0, 0.0);
+        e.step_at(Arc::clone(&f), None, None, 2, Some(42.5));
+        let v = e.step_at(Arc::clone(&f), None, None, 2, Some(42.5));
+        assert!(v.transform.is_some());
+        let seen = reg.seen_now_s.lock().unwrap().clone();
+        assert_eq!(seen, vec![Some(42.5)]);
     }
 }

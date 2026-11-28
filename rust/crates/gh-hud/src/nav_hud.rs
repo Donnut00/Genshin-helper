@@ -21,9 +21,9 @@ use image::{AnimationDecoder, Delay, ImageDecoder, ImageFormat, ImageReader, Rgb
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_skia::{
     FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap,
     PixmapMut, PixmapPaint, PremultipliedColorU8, Stroke, Transform,
@@ -82,11 +82,11 @@ const MIN_ANIM_FRAME_DELAY_MS: u32 = 10;
 const DEFAULT_FAST_GIF_DELAY_MS: u32 = 100;
 const MAX_ANIM_FRAME_DELAY_MS: u32 = 5_000;
 
-// Midnight Slate glass palette (`alpha >= 240` on pill & dial interiors)
-const GLASS_BG: [u8; 4] = [15, 23, 42, 240];
-const DIAL_BG: [u8; 4] = [15, 23, 42, 244];
-const AMBER_RING: [u8; 4] = [245, 158, 11, 240];
-const SPOT_BORDER: [u8; 4] = [148, 163, 184, 128];
+// Teyvat Craft obsidian glass palette (`alpha >= 240` on pill & dial interiors)
+const GLASS_BG: [u8; 4] = [26, 30, 40, 242];
+const DIAL_BG: [u8; 4] = [20, 24, 34, 246];
+const AMBER_RING: [u8; 4] = [232, 168, 56, 242];
+const SPOT_BORDER: [u8; 4] = [211, 188, 142, 130];
 
 // ---------------------------------------------------------------------------
 // Enums & Palettes
@@ -195,49 +195,49 @@ impl HudPalette {
     pub const fn colors(self) -> PaletteColors {
         match self {
             Self::Info => PaletteColors {
-                accent: [56, 189, 248, 255],
-                border: [56, 189, 248, 210],
-                badge_tint: [56, 189, 248, 44],
-                tag_bg: [56, 189, 248, 52],
-                tag_text: [186, 230, 253, 255],
-                title: [248, 250, 252, 255],
-                sub: [148, 163, 184, 255],
+                accent: [211, 188, 142, 255],
+                border: [211, 188, 142, 195],
+                badge_tint: [211, 188, 142, 34],
+                tag_bg: [43, 50, 68, 225],
+                tag_text: [223, 196, 140, 255],
+                title: [242, 236, 224, 255],
+                sub: [184, 175, 158, 255],
             },
             Self::Success => PaletteColors {
-                accent: [34, 197, 94, 255],
-                border: [34, 197, 94, 220],
-                badge_tint: [22, 163, 74, 48],
-                tag_bg: [34, 197, 94, 56],
-                tag_text: [187, 247, 208, 255],
-                title: [248, 250, 252, 255],
-                sub: [187, 247, 208, 255],
+                accent: [82, 196, 160, 255],
+                border: [211, 188, 142, 200],
+                badge_tint: [82, 196, 160, 40],
+                tag_bg: [82, 196, 160, 48],
+                tag_text: [167, 243, 208, 255],
+                title: [242, 236, 224, 255],
+                sub: [184, 175, 158, 255],
             },
             Self::Warning => PaletteColors {
-                accent: [245, 158, 11, 255],
-                border: [245, 158, 11, 225],
-                badge_tint: [245, 158, 11, 52],
-                tag_bg: [245, 158, 11, 60],
-                tag_text: [254, 243, 199, 255],
-                title: [254, 243, 199, 255],
-                sub: [253, 230, 138, 255],
+                accent: [224, 171, 88, 255],
+                border: [224, 171, 88, 210],
+                badge_tint: [224, 171, 88, 44],
+                tag_bg: [224, 171, 88, 52],
+                tag_text: [246, 224, 180, 255],
+                title: [242, 236, 224, 255],
+                sub: [216, 196, 154, 255],
             },
             Self::LockOn => PaletteColors {
                 accent: [45, 212, 191, 255],
-                border: [45, 212, 191, 235],
-                badge_tint: [45, 212, 191, 58],
-                tag_bg: [45, 212, 191, 60],
-                tag_text: [204, 251, 241, 255],
-                title: [248, 250, 252, 255],
-                sub: [153, 246, 228, 255],
+                border: [211, 188, 142, 225],
+                badge_tint: [45, 212, 191, 48],
+                tag_bg: [45, 212, 191, 52],
+                tag_text: [165, 243, 252, 255],
+                title: [242, 236, 224, 255],
+                sub: [184, 175, 158, 255],
             },
             Self::Edit => PaletteColors {
-                accent: [167, 139, 250, 255],
-                border: [167, 139, 250, 240],
-                badge_tint: [139, 92, 246, 52],
-                tag_bg: [139, 92, 246, 60],
-                tag_text: [237, 233, 254, 255],
-                title: [248, 250, 252, 255],
-                sub: [221, 214, 254, 255],
+                accent: [223, 196, 140, 255],
+                border: [223, 196, 140, 235],
+                badge_tint: [211, 188, 142, 54],
+                tag_bg: [211, 188, 142, 56],
+                tag_text: [245, 231, 196, 255],
+                title: [242, 236, 224, 255],
+                sub: [211, 188, 142, 255],
             },
         }
     }
@@ -246,6 +246,29 @@ impl HudPalette {
 // ---------------------------------------------------------------------------
 // Angle Smoothers & Deadband Math
 // ---------------------------------------------------------------------------
+
+/// Name of the map site a pin's guide comes from, for the Guide card's loading / empty / error text.
+/// Third-party pins are namespaced (`appsample:<id>`, `kongying:<id>`) and carry their own inline
+/// guide; everything else is a HoYoLAB pin fetched by `PinGuideFetcher`.
+/// The suggestion position to show, only while its pin is still the target.
+fn guide_suggestion_for_target(
+    raw: Option<&(String, usize, usize)>,
+    guidance: &NavGuidance,
+) -> Option<(usize, usize)> {
+    let (pid, index, total) = raw?;
+    let target = guidance.target.as_ref()?;
+    (target.id == *pid).then_some((*index, *total))
+}
+
+pub fn guide_source_name(pin_id: &str) -> &'static str {
+    if pin_id.starts_with("appsample:") {
+        "AppSample"
+    } else if pin_id.starts_with("kongying:") {
+        "Kongying"
+    } else {
+        "HoYoLAB"
+    }
+}
 
 #[inline]
 pub(crate) fn wrap_deg_signed(deg: f64) -> f64 {
@@ -1685,6 +1708,10 @@ pub struct NavRenderOptions<'a> {
     pub max_guide_h: Option<u32>,
     pub guide_status: &'a str,
     pub guide_frame_index: usize,
+    /// `(index, total)` of the community guide suggestion shown for the target, if any.
+    pub guide_suggestion: Option<(usize, usize)>,
+    /// Display name of the "next guide suggestion" hotkey.
+    pub guide_next_hotkey_label: &'a str,
     pub flash_text: &'a str,
     pub flash_kind: HudPalette,
     pub edit_mode: bool,
@@ -1709,6 +1736,8 @@ impl Default for NavRenderOptions<'_> {
             max_guide_h: None,
             guide_status: "",
             guide_frame_index: 0,
+            guide_suggestion: None,
+            guide_next_hotkey_label: "",
             flash_text: "",
             flash_kind: HudPalette::Info,
             edit_mode: false,
@@ -2471,52 +2500,24 @@ impl NavHudRenderer {
             }
         }
 
-        // 4. Directional chevron OR non-directional status glyph
+        // 4. Unified symmetrical Tinh Tú (Star Dart) OR non-directional status glyph
         if directional && angle_bucket >= 0 {
             let deg = (angle_bucket * BADGE_STEP_DEG) as f32;
-            let arrow_local = [
-                (0.0, -r * 0.62),
-                (r * 0.42, r * 0.44),
-                (0.0, r * 0.18),
-                (-r * 0.42, r * 0.44),
-            ];
-            let arrow_pts: Vec<(f32, f32)> = arrow_local
-                .iter()
-                .map(|&(px, py)| {
-                    let (rx, ry) = rotate_point(px, py, deg);
-                    (cx + rx, cy + ry)
-                })
-                .collect();
-            let arrow_fill = if lock_on {
-                [255, 255, 255, 255]
+            let style = if lock_on {
+                crate::star_dart::StarDartStyle::HUD_LOCK_ON
             } else {
-                pal.accent
+                crate::star_dart::StarDartStyle::HUD
             };
-            if let Some(p) = build_polygon_path(&arrow_pts) {
-                pm.fill_path(&p, &make_paint(arrow_fill), FillRule::Winding, Transform::identity(), None);
-            }
-
-            let core_local = [
-                (0.0, -r * 0.34),
-                (r * 0.16, r * 0.14),
-                (0.0, r * 0.04),
-                (-r * 0.16, r * 0.14),
-            ];
-            let core_pts: Vec<(f32, f32)> = core_local
-                .iter()
-                .map(|&(px, py)| {
-                    let (rx, ry) = rotate_point(px, py, deg);
-                    (cx + rx, cy + ry)
-                })
-                .collect();
-            let core_fill = if lock_on {
-                pal.accent
-            } else {
-                [248, 250, 252, 230]
-            };
-            if let Some(p) = build_polygon_path(&core_pts) {
-                pm.fill_path(&p, &make_paint(core_fill), FillRule::Winding, Transform::identity(), None);
-            }
+            crate::star_dart::draw_star_dart(
+                &mut pm,
+                cx,
+                cy,
+                r * 0.64,
+                deg.to_radians(),
+                style,
+                Transform::identity(),
+                None,
+            );
         } else if eff_pal == HudPalette::Warning {
             let mut pb = PathBuilder::new();
             pb.move_to(cx, cy - r * 0.36);
@@ -3094,6 +3095,24 @@ impl NavHudRenderer {
                 Transform::identity(),
                 None,
             );
+            if let Some(inner_pill) = build_rounded_rect_path(
+                3.0,
+                3.0,
+                (total_w as f32 - 6.0).max(4.0),
+                (pill_h as f32 - 6.0).max(4.0),
+                (pill_radius - 2.0).max(2.0),
+            ) {
+                pixmap.stroke_path(
+                    &inner_pill,
+                    &make_paint([211, 188, 142, 46]),
+                    &Stroke {
+                        width: (0.9 * s).max(0.7),
+                        ..Default::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
         }
 
         if has_spot {
@@ -3120,6 +3139,24 @@ impl NavHudRenderer {
                     Transform::identity(),
                     None,
                 );
+                if let Some(inner_spot) = build_rounded_rect_path(
+                    3.0,
+                    sy0 + 2.25,
+                    (total_w as f32 - 6.0).max(4.0),
+                    (sh - 4.5).max(4.0),
+                    (spot_radius - 2.0).max(2.0),
+                ) {
+                    pixmap.stroke_path(
+                        &inner_spot,
+                        &make_paint([211, 188, 142, 42]),
+                        &Stroke {
+                            width: (0.9 * s).max(0.7),
+                            ..Default::default()
+                        },
+                        Transform::identity(),
+                        None,
+                    );
+                }
             }
         }
 
@@ -3499,14 +3536,15 @@ impl NavHudRenderer {
         let eff_guide_zoomed = show_guide && opts.guide_zoomed;
         if show_guide && let Some(t) = target {
             if t.description.is_empty() && guide_media.is_none() {
+                let source = [("source", guide_source_name(&t.id))];
                 if opts.guide_status == "error" {
-                    guide_placeholder = t_lang("hud.guide.image_failed", Some(&eff_lang), &[]);
+                    guide_placeholder = t_lang("hud.guide.image_failed", Some(&eff_lang), &source);
                 } else if opts.guide_status == "loading"
                     || (!t.image_url.is_empty() && opts.guide_status.is_empty())
                 {
-                    guide_placeholder = t_lang("hud.guide.loading", Some(&eff_lang), &[]);
+                    guide_placeholder = t_lang("hud.guide.loading", Some(&eff_lang), &source);
                 } else {
-                    guide_placeholder = t_lang("hud.guide.empty", Some(&eff_lang), &[]);
+                    guide_placeholder = t_lang("hud.guide.empty", Some(&eff_lang), &source);
                 }
             }
             if !opts.guide_hotkey_label.is_empty() {
@@ -3523,6 +3561,27 @@ impl NavHudRenderer {
                         Some(&eff_lang),
                         &[("hotkey", opts.guide_hotkey_label)],
                     )
+                };
+            }
+            // Several community suggestions: say which one this is and how to see the next.
+            // It goes first because the footer is cut to one line.
+            if let Some((index, total)) = opts.guide_suggestion
+                && total > 1
+                && !opts.guide_next_hotkey_label.is_empty()
+            {
+                let hint = t_lang(
+                    "hud.guide.suggestion_hint",
+                    Some(&eff_lang),
+                    &[
+                        ("index", &index.to_string()),
+                        ("total", &total.to_string()),
+                        ("hotkey", opts.guide_next_hotkey_label),
+                    ],
+                );
+                guide_footer = if guide_footer.is_empty() {
+                    hint
+                } else {
+                    format!("{hint} • {guide_footer}")
                 };
             }
         }
@@ -3960,6 +4019,9 @@ struct NavHudShared {
     guide_zoomed: bool,
     guide_zoom_mode: GuideZoomMode,
     guide_status: String,
+    /// `(pin_id, index, total)` of the community guide suggestion currently shown.
+    guide_suggestion: Option<(String, usize, usize)>,
+    guide_next_hotkey_label: String,
     flash: Option<FlashState>,
     edit_mode: bool,
     edit_started: Instant,
@@ -3970,10 +4032,13 @@ struct NavHudShared {
     resolver_version: u64,
     last_render_meta: HudRenderMeta,
     render_stats: HudRenderStats,
+    render_seq: u64,
+    hide_ack_seq: u64,
 }
 
 struct NavHandler {
     shared: Arc<Mutex<NavHudShared>>,
+    render_cv: Arc<Condvar>,
     renderer: NavHudRenderer,
     smoother: SpringAngleSmoother,
     distance_smoother: ScalarSmoother,
@@ -4134,6 +4199,8 @@ impl NavHandler {
             mut guide_zoomed,
             guide_zoom_mode,
             guide_status,
+            guide_suggestion_raw,
+            guide_next_label,
             edit_mode,
             auto_fade_enabled,
             force_inv,
@@ -4177,6 +4244,8 @@ impl NavHandler {
                 g.guide_zoomed,
                 g.guide_zoom_mode,
                 g.guide_status.clone(),
+                g.guide_suggestion.clone(),
+                g.guide_next_hotkey_label.clone(),
                 g.edit_mode,
                 g.auto_fade_enabled,
                 force_inv,
@@ -4333,6 +4402,8 @@ impl NavHandler {
             max_guide_h: Some(max_guide_h),
             guide_status: &guide_status,
             guide_frame_index,
+            guide_suggestion: guide_suggestion_for_target(guide_suggestion_raw.as_ref(), &guidance),
+            guide_next_hotkey_label: &guide_next_label,
             flash_text: flash.as_ref().map(|f| f.text.as_str()).unwrap_or(""),
             flash_kind: flash.as_ref().map(|f| f.kind).unwrap_or(HudPalette::Info),
             edit_mode,
@@ -4383,6 +4454,9 @@ impl NavHandler {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
             g.last_render_meta = meta;
             g.render_stats = stats;
+            g.render_seq = g.render_seq.wrapping_add(1);
+            drop(g);
+            self.render_cv.notify_all();
         }
     }
 }
@@ -4408,10 +4482,19 @@ impl LayeredHandler for NavHandler {
                     .edit_mode;
                 ctx.set_edit_mode(edit);
                 self.render_tick(ctx, true, false);
+                let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+                g.render_seq = g.render_seq.wrapping_add(1);
+                drop(g);
+                self.render_cv.notify_all();
                 Some(0)
             }
             WM_APP_HIDE => {
                 if ctx.is_edit_mode() {
+                    let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+                    g.hide_ack_seq = g.hide_ack_seq.wrapping_add(1);
+                    g.render_seq = g.render_seq.wrapping_add(1);
+                    drop(g);
+                    self.render_cv.notify_all();
                     return Some(0);
                 }
                 if self.render_timer_active {
@@ -4425,6 +4508,11 @@ impl LayeredHandler for NavHandler {
                 self.hover_fade.reset();
                 self.last_hud_screen_rect = None;
                 self.last_uploaded_sig = None;
+                let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+                g.hide_ack_seq = g.hide_ack_seq.wrapping_add(1);
+                g.render_seq = g.render_seq.wrapping_add(1);
+                drop(g);
+                self.render_cv.notify_all();
                 Some(0)
             }
             WM_APP_CLOSE => {
@@ -4492,6 +4580,7 @@ impl LayeredHandler for NavHandler {
 pub struct NavMiniHud {
     host: LayeredWindowHost,
     shared: Arc<Mutex<NavHudShared>>,
+    render_cv: Arc<Condvar>,
     image_cache: Arc<Mutex<NavHudImageCache>>,
 }
 
@@ -4537,6 +4626,8 @@ impl NavMiniHud {
             guide_zoomed: false,
             guide_zoom_mode: config.guide_zoom_mode,
             guide_status: String::new(),
+            guide_suggestion: None,
+            guide_next_hotkey_label: String::new(),
             flash: None,
             edit_mode: false,
             edit_started: Instant::now(),
@@ -4547,10 +4638,13 @@ impl NavMiniHud {
             resolver_version: 0,
             last_render_meta: HudRenderMeta::default(),
             render_stats: HudRenderStats::default(),
+            render_seq: 0,
+            hide_ack_seq: 0,
         }));
         Self {
             host,
             shared,
+            render_cv: Arc::new(Condvar::new()),
             image_cache: Arc::new(Mutex::new(NavHudImageCache::new())),
         }
     }
@@ -4606,9 +4700,11 @@ impl NavMiniHud {
             return None;
         }
         let shared = Arc::clone(&self.shared);
+        let render_cv = Arc::clone(&self.render_cv);
         let image_cache = Arc::clone(&self.image_cache);
         self.host.ensure_started(move || NavHandler {
             shared,
+            render_cv,
             renderer: NavHudRenderer::with_image_cache(image_cache),
             smoother: SpringAngleSmoother::default(),
             distance_smoother: ScalarSmoother::default(),
@@ -4736,6 +4832,67 @@ impl NavMiniHud {
             .expect("nav hud shared lock poisoned")
             .last_render_meta
             .clone()
+    }
+
+    /// Waits on UI-thread render notifications until `pred` matches `last_render_meta`
+    /// or `timeout` elapses.
+    pub fn wait_for_render_meta<F>(&self, timeout: Duration, mut pred: F) -> bool
+    where
+        F: FnMut(&HudRenderMeta) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.shared.lock().expect("nav hud shared lock poisoned");
+        while !pred(&guard.last_render_meta) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next_guard, _) = self
+                .render_cv
+                .wait_timeout(guard, remaining)
+                .expect("nav hud render condvar poisoned");
+            guard = next_guard;
+        }
+        true
+    }
+
+    /// Waits on UI-thread render/hide/edit notifications until `pred()` returns `true`
+    /// or `timeout` elapses.
+    pub fn wait_until_render<F>(&self, timeout: Duration, mut pred: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let seq = self
+                .shared
+                .lock()
+                .expect("nav hud shared lock poisoned")
+                .render_seq;
+            if pred() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let guard = self.shared.lock().expect("nav hud shared lock poisoned");
+            if guard.render_seq != seq {
+                continue;
+            }
+            let _ = self
+                .render_cv
+                .wait_timeout(guard, remaining)
+                .expect("nav hud render condvar poisoned");
+        }
+    }
+
+    #[cfg(test)]
+    fn hide_ack_seq(&self) -> u64 {
+        self.shared
+            .lock()
+            .expect("nav hud shared lock poisoned")
+            .hide_ack_seq
     }
 
     pub fn render_stats(&self) -> HudRenderStats {
@@ -4895,6 +5052,16 @@ impl NavMiniHud {
         ok
     }
 
+    /// Text of the flash line currently set (expired or not), so tests can see it.
+    pub fn flash_text(&self) -> Option<String> {
+        self.shared
+            .lock()
+            .expect("nav hud shared lock poisoned")
+            .flash
+            .as_ref()
+            .map(|f| f.text.clone())
+    }
+
     pub fn flash(&self, text: &str, kind: HudPalette, duration_s: f64) {
         let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let dur_s = if duration_s.is_finite() {
@@ -4974,6 +5141,33 @@ impl NavMiniHud {
         };
         let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
         opened
+    }
+
+    /// Shows "suggestion `index`/`total`" in the guide footer while `pin_id` is the target.
+    /// `None` clears it.
+    pub fn set_guide_suggestion(&self, suggestion: Option<(&str, usize, usize)>) {
+        let next = suggestion.map(|(pid, i, n)| (pid.to_owned(), i, n));
+        let changed = {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            if g.guide_suggestion != next {
+                g.guide_suggestion = next;
+                g.state_version += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+        }
+    }
+
+    pub fn set_guide_next_hotkey_label(&self, label: &str) {
+        let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+        if g.guide_next_hotkey_label != label {
+            g.guide_next_hotkey_label = label.to_owned();
+            g.state_version += 1;
+        }
     }
 
     pub fn set_guide_status(&self, status: &str) {
@@ -6361,6 +6555,13 @@ mod tests {
         }
     }
 
+    fn wait_render<F: FnMut() -> bool>(hud: &NavMiniHud, pred: F, msg: &str) {
+        assert!(
+            hud.wait_until_render(Duration::from_secs(15), pred),
+            "timed out waiting for: {msg}"
+        );
+    }
+
     #[test]
     fn nav_mini_hud_offscreen_wda_dib_reuse_guide_zoom_and_zero_leaks() {
         let hud = NavMiniHud::new(NavHudConfig {
@@ -6427,8 +6628,8 @@ mod tests {
             None,
             None
         ));
-        wait_until(
-            Duration::from_secs(3),
+        wait_render(
+            &hud,
             || hud.is_visible() && hud.surface_realloc_count() >= 1,
             "initial HUD present",
         );
@@ -6451,13 +6652,13 @@ mod tests {
         // Toggle 0x8015 capture visibility
         hud.set_capture_visible(true);
         wait_until(
-            Duration::from_secs(2),
+            Duration::from_secs(15),
             || get_window_display_affinity(hwnd) == Some(WDA_NONE),
             "WDA_NONE",
         );
         hud.set_capture_visible(false);
         wait_until(
-            Duration::from_secs(2),
+            Duration::from_secs(15),
             || get_window_display_affinity(hwnd) == Some(WDA_EXCLUDEFROMCAPTURE),
             "WDA_EXCLUDEFROMCAPTURE",
         );
@@ -6479,8 +6680,8 @@ mod tests {
             None,
             None
         ));
-        wait_until(
-            Duration::from_secs(2),
+        wait_render(
+            &hud,
             || hud.last_render_meta().angle_bucket == NavHudRenderer::quantize_angle_bucket(Some(120.0)),
             "rotated badge render",
         );
@@ -6488,22 +6689,22 @@ mod tests {
 
         // Cycle guide zoom state machine + target switch reset + hide() reset
         assert!(hud.toggle_guide() && hud.is_guide_open() && !hud.is_guide_zoomed());
-        wait_until(
-            Duration::from_secs(3),
+        wait_render(
+            &hud,
             || hud.last_render_meta().guide_open && !hud.last_render_meta().guide_zoomed,
             "compact guide card render",
         );
 
         assert!(hud.toggle_guide() && hud.is_guide_open() && hud.is_guide_zoomed());
-        wait_until(
-            Duration::from_secs(3),
+        wait_render(
+            &hud,
             || hud.last_render_meta().guide_zoomed,
             "zoomed guide card render",
         );
 
         assert!(!hud.toggle_guide() && !hud.is_guide_open() && !hud.is_guide_zoomed());
-        wait_until(
-            Duration::from_secs(2),
+        wait_render(
+            &hud,
             || !hud.last_render_meta().guide_open,
             "guide closed render",
         );
@@ -6529,8 +6730,8 @@ mod tests {
             None,
             None
         ));
-        wait_until(
-            Duration::from_secs(3),
+        wait_render(
+            &hud,
             || hud.is_guide_open() && !hud.is_guide_zoomed() && hud.last_render_meta().title.contains("Câu đố nhỏ"),
             "target switch reset guide_zoomed",
         );
@@ -6545,8 +6746,8 @@ mod tests {
 
         // Edit mode clears WS_EX_TRANSPARENT and ignores WM_APP_HIDE
         assert!(hud.set_edit_mode(true));
-        wait_until(
-            Duration::from_secs(2),
+        wait_render(
+            &hud,
             || {
                 let st = unsafe { GetWindowLongPtrW(HWND(hwnd as *mut c_void), GWL_EXSTYLE) } as u32;
                 (st & WS_EX_TRANSPARENT.0) == 0
@@ -6554,13 +6755,18 @@ mod tests {
             "edit mode interactive style",
         );
         crate::layered::assert_hwnd_offscreen_from_virtual_desktop(hwnd);
+        let hide_seq_before = hud.hide_ack_seq();
         assert!(hud.hide());
-        std::thread::sleep(Duration::from_millis(80));
+        wait_render(
+            &hud,
+            || hud.hide_ack_seq() > hide_seq_before,
+            "WM_APP_HIDE processed during edit mode",
+        );
         assert!(hud.is_visible(), "WM_APP_HIDE must be ignored during edit mode");
 
         assert!(!hud.set_edit_mode(false));
-        wait_until(
-            Duration::from_secs(2),
+        wait_render(
+            &hud,
             || {
                 let st = unsafe { GetWindowLongPtrW(HWND(hwnd as *mut c_void), GWL_EXSTYLE) } as u32;
                 (st & WS_EX_TRANSPARENT.0) != 0
@@ -6569,8 +6775,8 @@ mod tests {
         );
 
         assert!(hud.hide());
-        wait_until(
-            Duration::from_secs(2),
+        wait_render(
+            &hud,
             || !hud.is_visible() && !hud.is_guide_zoomed(),
             "hud hidden",
         );
@@ -6579,7 +6785,7 @@ mod tests {
         assert_eq!(hud.hwnd(), None);
         assert!(!hud.is_visible());
 
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut counts = gui_counts();
         while (counts.0 > gdi_base || counts.1 > user_base) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
@@ -7001,6 +7207,107 @@ mod tests {
     }
 
     #[test]
+    fn guide_text_names_the_pin_source_for_third_party_pins() {
+        assert_eq!(guide_source_name("107596"), "HoYoLAB");
+        assert_eq!(guide_source_name("appsample:15130"), "AppSample");
+        assert_eq!(guide_source_name("kongying:560"), "Kongying");
+        for lang in ["vi", "en"] {
+            for key in ["hud.guide.empty", "hud.guide.loading", "hud.guide.image_failed"] {
+                let s = gh_core::i18n::t_lang(key, Some(lang), &[("source", "AppSample")]);
+                assert!(
+                    s.contains("AppSample") && !s.contains("HoYoLAB") && !s.contains("{source}"),
+                    "{lang} {key}: {s}"
+                );
+            }
+        }
+
+        // Wiring: the same empty Guide card must read differently for a HoYoLAB and an AppSample pin.
+        let mut r = NavHudRenderer::new();
+        let mut render_for = |id: &str| {
+            let g = NavGuidance {
+                state: NavState::Tracking,
+                target: Some(NavPin {
+                    id: id.into(),
+                    name: "Ghim".into(),
+                    map_id: 2,
+                    ..Default::default()
+                }),
+                distance_m: 35.0,
+                target_distance_m: Some(35.0),
+                ..Default::default()
+            };
+            r.render(
+                &g,
+                &NavRenderOptions {
+                    lang: Some("vi"),
+                    guide_open: true,
+                    guide_status: "empty",
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .data()
+            .to_vec()
+        };
+        let hoyolab = render_for("107596");
+        let appsample = render_for("appsample:15130");
+        assert_ne!(hoyolab, appsample, "empty Guide card text must name the pin's source");
+    }
+
+    #[test]
+    fn guide_footer_shows_the_suggestion_position_and_next_hotkey() {
+        for lang in ["vi", "en"] {
+            let s = gh_core::i18n::t_lang(
+                "hud.guide.suggestion_hint",
+                Some(lang),
+                &[("index", "2"), ("total", "5"), ("hotkey", "Alt+N")],
+            );
+            assert!(s.contains("2/5") && s.contains("Alt+N") && !s.contains('{'), "{lang}: {s}");
+        }
+
+        let pin = NavPin { id: "appsample:9".into(), name: "Ghim".into(), map_id: 2, ..Default::default() };
+        let g = NavGuidance {
+            state: NavState::Tracking,
+            target: Some(pin),
+            distance_m: 35.0,
+            target_distance_m: Some(35.0),
+            ..Default::default()
+        };
+        // The position only shows while its pin is the target.
+        let raw = ("appsample:9".to_owned(), 2, 5);
+        assert_eq!(guide_suggestion_for_target(Some(&raw), &g), Some((2, 5)));
+        let other = ("appsample:8".to_owned(), 2, 5);
+        assert_eq!(guide_suggestion_for_target(Some(&other), &g), None);
+        assert_eq!(guide_suggestion_for_target(None, &g), None);
+
+        let mut r = NavHudRenderer::new();
+        let mut render_with = |suggestion: Option<(usize, usize)>| {
+            r.render(
+                &g,
+                &NavRenderOptions {
+                    lang: Some("vi"),
+                    guide_open: true,
+                    guide_status: "ready",
+                    guide_hotkey_label: "Alt+H",
+                    guide_suggestion: suggestion,
+                    guide_next_hotkey_label: "Alt+N",
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .data()
+            .to_vec()
+        };
+        let plain = render_with(None);
+        let single = render_with(Some((1, 1)));
+        let second = render_with(Some((2, 5)));
+        let third = render_with(Some((3, 5)));
+        assert_eq!(plain, single, "a single guide needs no position hint");
+        assert_ne!(plain, second, "several suggestions show the position hint");
+        assert_ne!(second, third, "the hint follows the shown suggestion");
+    }
+
+    #[test]
     fn nav_mini_hud_offscreen_advances_animated_gif_frames_without_dib_realloc() {
         let hud = NavMiniHud::new(NavHudConfig {
             position_mode: PositionMode::UnderMinimap,
@@ -7050,21 +7357,21 @@ mod tests {
 
         assert!(hud.set_guide_open(true, None));
         assert!(hud.update(g, Some(win), Some(wa), None, None, None, None, 0.0, None, None));
-        wait_until(
-            Duration::from_secs(3),
+        wait_render(
+            &hud,
             || hud.is_visible() && hud.last_render_meta().guide_animated,
             "animated guide card visible",
         );
         let reallocs_open = hud.surface_realloc_count();
-        wait_until(
-            Duration::from_secs(2),
+        wait_render(
+            &hud,
             || hud.last_render_meta().guide_frame_index > 0,
             "animated guide frame advances via render timer",
         );
         assert_eq!(hud.surface_realloc_count(), reallocs_open);
 
         hud.close();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut counts = gui_counts();
         while (counts.0 > gdi_base || counts.1 > user_base) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));

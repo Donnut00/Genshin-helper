@@ -6,7 +6,7 @@ use crate::route_doc::{RouteDocument, RouteStopKind};
 use crate::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
 use std::time::Instant;
@@ -63,12 +63,16 @@ pub const TIER6_KEYWORDS: &[&str] = &[
     "神瞳",
     "mã não",
     "crimson agate",
+    "绯红玉髓",
     "lưu minh",
     "lumenspar",
+    "流明晶石",
     "thương linh",
     "cá chép",
     "spirit carp",
+    "苍灵鲤",
     "tịnh quang vũ",
+    "净光翎",
     "giọt cánh",
     "khối ký ức",
     "phiếu quà",
@@ -78,6 +82,7 @@ pub const TIER5_KEYWORDS: &[&str] = &[
     "đền địa linh",
     "hòm địa linh",
     "shrine of depths",
+    "地灵龛",
     "đền kuuhenki",
     "rương hiếm",
     "rương hoa lệ",
@@ -89,22 +94,29 @@ pub const TIER4_KEYWORDS: &[&str] = &[
     "rương siêu cấp",
     "rương quý",
     "precious chest",
+    "珍贵宝箱",
     "rương cao cấp",
     "rương tinh xảo",
     "exquisite chest",
+    "精致宝箱",
     "rương kỳ dị",
     "remarkable chest",
+    "奇馈宝箱",
     "rương snezhnaya",
     "rương báu",
 ];
 
-pub const TIER3_KEYWORDS: &[&str] = &["rương thường", "common chest"];
+pub const TIER3_KEYWORDS: &[&str] = &["rương thường", "common chest", "普通宝箱"];
 
 pub const TIER2_KEYWORDS: &[&str] = &[
     "tiên linh",
     "seelie",
+    "仙灵",
+    "雷灵",
+    "幻写灵",
     "khiêu chiến",
     "time trial",
+    "限时挑战",
     "câu đố",
     "puzzle",
     "cơ quan",
@@ -116,10 +128,12 @@ pub const TIER2_KEYWORDS: &[&str] = &[
 pub const TIER1_KEYWORDS: &[&str] = &[
     "ngọc thạch",
     "spincrystal",
+    "旋曜玉帛",
     "ấn khóa",
     "ốc biển",
     "điểm ngắm cảnh",
     "viewpoint",
+    "观景点",
     "đặc sản",
 ];
 
@@ -194,7 +208,7 @@ fn opt_f64(val: Option<&Value>) -> Option<f64> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SpaceKey {
     pub map_id: i32,
     pub floor_tag: String,
@@ -1138,7 +1152,30 @@ pub struct NavigationController {
     last_guidance: Option<NavGuidance>,
 
     history_pins: HashMap<String, NavPin>,
-    protected_until: HashMap<String, f64>,
+    protected_until: BTreeMap<String, f64>,
+}
+
+/// Serializable snapshot of `NavigationController` state captured at session recording start
+/// so offline replay can restore carried-over pins, locks, route state, and exclusions before frame 1.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InitialNavControllerState {
+    pub pins: Vec<NavPin>,
+    pub active_space: Option<SpaceKey>,
+    pub selected_by_space: Vec<(SpaceKey, String)>,
+    pub target_id: Option<String>,
+    pub locked_target_pin: Option<NavPin>,
+    pub user_locked_id: Option<String>,
+    pub pinned_override_id: Option<String>,
+    pub collected_ids: Vec<String>,
+    pub skipped_ids: Vec<String>,
+    pub blacklisted_ids: Vec<String>,
+    pub passed_waypoint_ids: Vec<String>,
+    pub active_route_doc: Option<RouteDocument>,
+    pub active_section_idx: usize,
+    pub route_queue: Option<Vec<String>>,
+    pub route_index: usize,
+    pub last_guidance: Option<NavGuidance>,
 }
 
 impl Default for NavigationController {
@@ -1184,8 +1221,14 @@ impl NavigationController {
             selection_ready: true,
             last_guidance: None,
             history_pins: HashMap::new(),
-            protected_until: HashMap::new(),
+            protected_until: BTreeMap::new(),
         }
+    }
+
+    pub fn with_clock(clock: impl Fn() -> f64 + Send + Sync + 'static) -> Self {
+        let mut ctrl = Self::new();
+        ctrl.set_clock(clock);
+        ctrl
     }
 
     pub fn with_pins(pins: Vec<NavPin>) -> Self {
@@ -1237,6 +1280,135 @@ impl NavigationController {
 
     pub fn set_clock(&mut self, clock: impl Fn() -> f64 + Send + Sync + 'static) {
         self.clock = Arc::new(clock);
+    }
+
+    /// Returns the current controller timestamp in seconds from its configured clock.
+    pub fn now_s(&self) -> f64 {
+        (self.clock)()
+    }
+
+    /// Captures a deterministic, serializable snapshot of carried-over navigation state.
+    pub fn export_initial_state(&self) -> InitialNavControllerState {
+        let mut selected_by_space: Vec<(SpaceKey, String)> = self
+            .selected_by_space
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        selected_by_space.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let sorted_vec = |set: &HashSet<String>| -> Vec<String> {
+            let mut v: Vec<String> = set.iter().cloned().collect();
+            v.sort();
+            v
+        };
+
+        let target_id = self
+            .target_lock_pin
+            .as_ref()
+            .map(|p| p.id.clone())
+            .or_else(|| {
+                self.last_guidance
+                    .as_ref()
+                    .and_then(|g| g.target.as_ref().map(|t| t.id.clone()))
+            })
+            .or_else(|| {
+                self.active_space
+                    .as_ref()
+                    .and_then(|sp| self.selected_by_space.get(sp).cloned())
+            });
+
+        InitialNavControllerState {
+            pins: self.pins().into_iter().cloned().collect(),
+            active_space: self.active_space.clone(),
+            selected_by_space,
+            target_id,
+            locked_target_pin: self.target_lock_pin.clone(),
+            user_locked_id: self.user_locked_id.clone(),
+            pinned_override_id: self.pinned_override_id.clone(),
+            collected_ids: sorted_vec(&self.collected_ids),
+            skipped_ids: sorted_vec(&self.skipped_ids),
+            blacklisted_ids: sorted_vec(&self.blacklisted_ids),
+            passed_waypoint_ids: sorted_vec(&self.passed_waypoint_ids),
+            active_route_doc: self.active_route.clone(),
+            active_section_idx: self.active_section_idx,
+            route_queue: self.route_queue.clone(),
+            route_index: self.route_index,
+            last_guidance: self.last_guidance.clone(),
+        }
+    }
+
+    /// Restores a snapshot produced by [`Self::export_initial_state`] before replay frame 1.
+    pub fn restore_initial_state(&mut self, st: InitialNavControllerState) {
+        self.pins_by_id.clear();
+        self.pin_order.clear();
+        self.selected_by_space.clear();
+        self.orders.clear();
+        self.last_pos_by_space.clear();
+        self.last_heading_by_space.clear();
+        self.pending_space = None;
+        self.pending_space_frames = 0;
+        self.closer_candidate = None;
+        self.closer_since = 0.0;
+        self.history.clear();
+        self.history_pins.clear();
+        self.protected_until.clear();
+        self.active_route = None;
+        self.active_section_idx = 0;
+        self.route_queue = None;
+        self.route_index = 0;
+        self.target_lock_pin = None;
+        self.user_locked_id = None;
+        self.pinned_override_id = None;
+        self.active_space = None;
+        self.last_guidance = None;
+
+        self.collected_ids = st.collected_ids.into_iter().collect();
+        self.skipped_ids = st.skipped_ids.into_iter().collect();
+        self.blacklisted_ids = st.blacklisted_ids.into_iter().collect();
+        self.passed_waypoint_ids = st.passed_waypoint_ids.into_iter().collect();
+
+        if let Some(doc) = st.active_route_doc {
+            let sec_idx = if doc.sections.is_empty() {
+                None
+            } else {
+                Some(st.active_section_idx.min(doc.sections.len().saturating_sub(1)))
+            };
+            let _ = self.load_route_document(doc, sec_idx, &[]);
+        }
+
+        if !st.pins.is_empty() {
+            self.set_pins(st.pins, false, None);
+        }
+
+        if let Some(rq) = st.route_queue {
+            let clamped = st.route_index.min(rq.len());
+            self.route_queue = Some(rq);
+            self.route_index = clamped;
+        }
+
+        if let Some(mut locked) = st.locked_target_pin {
+            locked.normalize();
+            if !self.pins_by_id.contains_key(&locked.id) {
+                self.pin_order.push(locked.id.clone());
+                self.pins_by_id.insert(locked.id.clone(), locked.clone());
+            }
+            self.target_lock_pin = Some(locked);
+        }
+
+        for (sp, pid) in st.selected_by_space {
+            self.selected_by_space.insert(sp, pid);
+        }
+        self.active_space = st.active_space;
+        if let (Some(sp), Some(tid)) = (&self.active_space, &st.target_id)
+            && !self.selected_by_space.contains_key(sp)
+            && self.pins_by_id.contains_key(tid)
+        {
+            self.selected_by_space.insert(sp.clone(), tid.clone());
+        }
+        self.user_locked_id = st.user_locked_id;
+        self.pinned_override_id = st.pinned_override_id;
+        self.last_guidance = st.last_guidance;
+        self.selection_ready = true;
     }
 
     pub fn pins(&self) -> Vec<&NavPin> {
@@ -1292,7 +1464,7 @@ impl NavigationController {
     }
 
     fn retained_ids(&mut self) -> Vec<String> {
-        let mut keep: HashSet<String> = self.selected_by_space.values().cloned().collect();
+        let mut keep: BTreeSet<String> = self.selected_by_space.values().cloned().collect();
         let prot_keys: Vec<String> = self.protected_until.keys().cloned().collect();
         for pid in prot_keys {
             if self.is_protected(&pid) {
@@ -1514,6 +1686,25 @@ impl NavigationController {
         self.route_index = 0;
     }
 
+    /// Clears transient nearby pins, target lock, and route queue when the active
+    /// browser tab switches between different map providers (e.g. HoYoLAB <-> AppSample
+    /// or Kongying), preventing stale pin IDs from one provider from being marked on another.
+    pub fn clear_for_provider_switch(&mut self) -> bool {
+        let had_lock = self.target_lock_pin.is_some();
+        self.pins_by_id.clear();
+        self.pin_order.clear();
+        self.selected_by_space.clear();
+        self.orders.clear();
+        self.pinned_override_id = None;
+        self.target_lock_pin = None;
+        self.user_locked_id = None;
+        self.closer_candidate = None;
+        self.route_queue = None;
+        self.route_index = 0;
+        self.last_guidance = None;
+        had_lock
+    }
+
     /// Locks navigation onto a single target pin until collected/skipped/blacklisted,
     /// cleared via [`Self::clear_target_lock`], or replaced by a loaded route.
     pub fn lock_target_pin(&mut self, mut pin: NavPin) -> NavPin {
@@ -1570,10 +1761,28 @@ impl NavigationController {
         true
     }
 
+    /// Clears any manual user lock (single-pin target lock, cycle/selection lock,
+    /// or cross-floor override). Returns `true` if any user lock was active.
+    pub fn clear_user_locks(&mut self) -> bool {
+        let cleared_target = self.clear_target_lock();
+        let cleared_user = self.user_locked_id.take().is_some();
+        let cleared_override = self.pinned_override_id.take().is_some();
+        let cleared = cleared_target || cleared_user || cleared_override;
+        if cleared {
+            self.closer_candidate = None;
+        }
+        cleared
+    }
+
     /// Returns the currently locked single target pin, if any.
     pub fn locked_target_pin(&self) -> Option<&NavPin> {
         let locked = self.target_lock_pin.as_ref()?;
         self.pins_by_id.get(&locked.id).or(Some(locked))
+    }
+
+    /// Returns the user-locked (cycle/selection) pin ID, if any.
+    pub fn user_locked_id(&self) -> Option<&str> {
+        self.user_locked_id.as_deref()
     }
 
     /// Resets local progress for the active route document or route queue without touching HoYoLAB.
@@ -2382,7 +2591,7 @@ impl NavigationController {
                 }
             })
             .collect();
-        rows.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+        rows.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m).then_with(|| a.id.cmp(&b.id)));
         rows.truncate(limit);
         rows
     }
@@ -4658,5 +4867,61 @@ mod tests {
             .expect("teleport stop should auto-pass");
         assert_eq!(ev_tp.passed_stop_id.as_deref(), Some("rt_tp"));
         assert_eq!(nav.current_target().map(|p| p.id.as_str()), Some("rt_wp"));
+    }
+
+    #[test]
+    fn clear_user_locks_releases_cycle_and_cross_floor_locks_and_restores_proximity_takeover() {
+        let near = make_pin("near", "Near Chest", 0.0, 0.0);
+        let far = make_pin("far", "Far Chest", -60.0, 0.0);
+        let mut ug = make_pin("ug", "Cave Chest", -15.0, 0.0);
+        ug.floor_id = Some("372".to_owned());
+        ug.is_underground = true;
+
+        let mut nav = NavigationController::with_pins(vec![near.clone(), far.clone(), ug]);
+        let g0 = nav.compute_guidance(-5.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "");
+        assert_eq!(g0.target.as_ref().map(|p| p.id.as_str()), Some("near"));
+        assert!(nav.user_locked_id().is_none());
+
+        // Alt+E (next_target) locks onto the farther pin via user_locked_id (no target_lock_pin).
+        let cycled = nav.next_target().expect("next target");
+        assert_eq!(cycled.id, "far");
+        assert_eq!(nav.user_locked_id(), Some("far"));
+        assert!(nav.locked_target_pin().is_none());
+
+        // Narrow clear_target_lock leaves cycle lock untouched (internal callers depend on this).
+        assert!(!nav.clear_target_lock());
+        assert_eq!(nav.user_locked_id(), Some("far"));
+
+        // While locked, walking next to `near` does NOT trigger proximity_takeover.
+        let g_locked = nav.compute_guidance(-1.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "");
+        assert_eq!(g_locked.target.as_ref().map(|p| p.id.as_str()), Some("far"));
+
+        // Cancel user locks -> clears user_locked_id and reports true once, then false.
+        assert!(nav.clear_user_locks());
+        assert!(!nav.clear_user_locks());
+        assert!(nav.user_locked_id().is_none());
+
+        // Moving next to `near` now triggers proximity_takeover.
+        let g_after = nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "");
+        assert_eq!(g_after.target.as_ref().map(|p| p.id.as_str()), Some("near"));
+
+        // Cross-floor cycle (`prev_target` wraps to `ug`) sets both user_locked_id and pinned_override_id.
+        let cross = nav.prev_target().expect("cross-floor prev target");
+        assert_eq!(cross.id, "ug");
+        assert_eq!(nav.user_locked_id(), Some("ug"));
+        assert_eq!(nav.pinned_override_id.as_deref(), Some("ug"));
+        assert!(nav.clear_user_locks());
+        assert!(nav.user_locked_id().is_none());
+        assert!(nav.pinned_override_id.is_none());
+        let g_surface = nav.compute_guidance(-2.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "");
+        assert_eq!(g_surface.target.as_ref().map(|p| p.id.as_str()), Some("near"));
+
+        // Explicit single-pin lock is also cleared by clear_user_locks.
+        nav.lock_target_pin(far);
+        assert!(nav.locked_target_pin().is_some());
+        assert!(nav.clear_user_locks());
+        assert!(nav.locked_target_pin().is_none());
+        assert!(nav.user_locked_id().is_none());
+        assert!(!nav.clear_user_locks());
     }
 }

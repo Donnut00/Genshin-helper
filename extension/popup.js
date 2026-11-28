@@ -40,7 +40,10 @@ function notifyMapTabs(payload) {
     if (typeof chrome === 'undefined' || !chrome.tabs || typeof chrome.tabs.query !== 'function') {
       return;
     }
-    chrome.tabs.query({ url: 'https://act.hoyolab.com/*' }, (tabs) => {
+    const queryUrls = (window.GHMapProviders && Array.isArray(window.GHMapProviders.ALL_TAB_QUERY_URLS))
+      ? window.GHMapProviders.ALL_TAB_QUERY_URLS
+      : ['https://act.hoyolab.com/*'];
+    chrome.tabs.query({ url: queryUrls }, (tabs) => {
       void (chrome.runtime && chrome.runtime.lastError);
       if (!Array.isArray(tabs)) return;
       for (const tab of tabs) {
@@ -144,6 +147,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const toggleAudioEnabled = document.getElementById('toggle-audio-enabled');
   const audioVolRow = document.getElementById('audio-vol-row');
   const rangeAudioVolume = document.getElementById('range-audio-volume');
+  const audioVolFill = document.getElementById('audio-vol-fill');
+  const audioVolThumb = document.getElementById('audio-vol-thumb');
   const audioVolumeValue = document.getElementById('audio-volume-value');
   const btnAudioTest = document.getElementById('btn-audio-test');
   const toggleRadarEnabled = document.getElementById('toggle-radar-enabled');
@@ -168,6 +173,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let activeTabName = 'control';
   const selectExportFormat = document.getElementById('select-export-format');
   const btnExportPins = document.getElementById('btn-export-pins');
+  const btnOpenImporter = document.getElementById('btn-open-importer');
   const lanStatusBadge = document.getElementById('lan-status-badge');
   const btnToggleLan = document.getElementById('btn-toggle-lan');
   const lanDetails = document.getElementById('lan-details');
@@ -207,6 +213,7 @@ document.addEventListener('DOMContentLoaded', () => {
     nav_mark: ['alt+f', 'Alt + F'],
     nav_undo: ['alt+t', 'Alt + T'],
     nav_guide: ['alt+h', 'Alt + H'],
+    nav_guide_next: ['alt+n', 'Alt + N'],
     nav_next: ['alt+e', 'Alt + E'],
     nav_layout: ['alt+f7', 'Alt + F7'],
     nav_toggle: ['alt+x', 'Alt + X'],
@@ -461,6 +468,7 @@ document.addEventListener('DOMContentLoaded', () => {
       setBtnLabel(btnToggleLan, lanRunning ? t('popup.lan.stop_btn') : t('popup.lan.start_btn'));
       btnToggleLan.classList.toggle('btn-brass', lanRunning);
       btnToggleLan.classList.toggle('btn-primary', !lanRunning);
+      btnToggleLan.classList.toggle('is-lan-on', lanRunning);
       btnToggleLan.disabled = !currentConnected;
     }
     if (lanDetails) {
@@ -597,15 +605,41 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  function applyState({ connected, engineActive, statusData, lastSync, tabCount }) {
+  let cachedActiveProvider = null;
+  let cachedProviderCounts = null;
+  const selectMapProvider = document.getElementById('select-map-provider');
+
+  function applyState({ connected, engineActive, statusData, lastSync, tabCount, activeProvider, providerCounts }) {
     if (typeof connected === 'boolean') currentConnected = connected;
     if (typeof engineActive === 'boolean') currentEngineActive = engineActive;
     if (statusData !== undefined) currentLastStatus = statusData;
     if (typeof tabCount === 'number') cachedTabCount = tabCount;
+    if (providerCounts && typeof providerCounts === 'object') cachedProviderCounts = providerCounts;
+    const backendProv = (currentLastStatus && typeof currentLastStatus.active_map_provider === 'string' && currentLastStatus.active_map_provider)
+      ? currentLastStatus.active_map_provider
+      : null;
+    if (backendProv && currentConnected) {
+      cachedActiveProvider = backendProv;
+    } else if (typeof activeProvider === 'string' && activeProvider) {
+      cachedActiveProvider = activeProvider;
+    } else if (tabCount === 0) {
+      cachedActiveProvider = null;
+    }
 
-    mapTabStatus.textContent = t('popup.footer.map_tabs', { count: cachedTabCount });
+    const baseTabText = t('popup.footer.map_tabs', { count: cachedTabCount });
+    const distinctSources = cachedProviderCounts
+      ? Object.values(cachedProviderCounts).filter((n) => Number(n) > 0).length
+      : 0;
+    if (cachedTabCount > 0 && cachedActiveProvider && window.GHMapProviders) {
+      const pMeta = window.GHMapProviders.getProvider(cachedActiveProvider);
+      mapTabStatus.textContent = distinctSources >= 2
+        ? `★ ${pMeta.shortName} · ${baseTabText}`
+        : `${pMeta.shortName} · ${baseTabText}`;
+    } else {
+      mapTabStatus.textContent = baseTabText;
+    }
 
-    const verRaw = (currentLastStatus && currentLastStatus.version) ? String(currentLastStatus.version) : '5.7.0';
+    const verRaw = (currentLastStatus && currentLastStatus.version) ? String(currentLastStatus.version) : '5.8.0';
     const curVerText = verRaw.startsWith('v') ? verRaw : `v${verRaw}`;
     const updSummary = (currentUpdateState && typeof currentUpdateState === 'object')
       ? currentUpdateState
@@ -776,6 +810,9 @@ document.addEventListener('DOMContentLoaded', () => {
       if (rangeAudioVolume && typeof currentLastStatus.audio_volume === 'number' && document.activeElement !== rangeAudioVolume) {
         const clampedVol = Math.max(0, Math.min(100, Math.round(currentLastStatus.audio_volume)));
         rangeAudioVolume.value = String(clampedVol);
+        rangeAudioVolume.style.setProperty('--vol-pct', `${clampedVol}%`);
+        if (audioVolFill) audioVolFill.style.width = `${clampedVol}%`;
+        if (audioVolThumb) audioVolThumb.style.left = `${clampedVol}%`;
         if (audioVolumeValue) {
           audioVolumeValue.textContent = `${clampedVol}%`;
         }
@@ -830,7 +867,9 @@ document.addEventListener('DOMContentLoaded', () => {
         engineActive: typeof bgState.engineActive === 'boolean' ? bgState.engineActive : true,
         statusData: bgState.lastStatus || null,
         lastSync: bgState.lastSync !== undefined ? bgState.lastSync : currentLastSync,
-        tabCount: typeof bgState.tabCount === 'number' ? bgState.tabCount : cachedTabCount
+        tabCount: typeof bgState.tabCount === 'number' ? bgState.tabCount : cachedTabCount,
+        activeProvider: (bgState.lastStatus && bgState.lastStatus.active_map_provider) || bgState.activeProvider || null,
+        providerCounts: bgState.providerCounts || null
       });
       if (activeTabName === 'tools' && currentConnected) {
         refreshRouteStatus();
@@ -843,9 +882,15 @@ document.addEventListener('DOMContentLoaded', () => {
     if (window.GHI18n && typeof window.GHI18n.init === 'function') {
       await window.GHI18n.init();
     }
-    const storedPrefs = await readLocalStorage(['gh_compact_ui', 'gh_export_format']);
+    const storedPrefs = await readLocalStorage(['gh_compact_ui', 'gh_export_format', 'gh_preferred_provider']);
     if (toggleCompactUi) {
       toggleCompactUi.checked = Boolean(storedPrefs.gh_compact_ui);
+    }
+    if (selectMapProvider && typeof storedPrefs.gh_preferred_provider === 'string') {
+      const allowed = ['hoyolab', 'kongying', 'appsample'];
+      if (allowed.includes(storedPrefs.gh_preferred_provider)) {
+        selectMapProvider.value = storedPrefs.gh_preferred_provider;
+      }
     }
     if (selectExportFormat && typeof storedPrefs.gh_export_format === 'string') {
       const valid = ['kongying', 'appsample', 'genshinmap', 'canonical'];
@@ -1742,13 +1787,22 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   if (rangeAudioVolume) {
+    const syncAudioSliderCss = (val) => {
+      const pct = Math.max(0, Math.min(100, Math.round(Number(val) || 0)));
+      rangeAudioVolume.style.setProperty('--vol-pct', `${pct}%`);
+      if (audioVolFill) audioVolFill.style.width = `${pct}%`;
+      if (audioVolThumb) audioVolThumb.style.left = `${pct}%`;
+    };
+    syncAudioSliderCss(rangeAudioVolume.value);
     rangeAudioVolume.addEventListener('input', () => {
+      syncAudioSliderCss(rangeAudioVolume.value);
       if (audioVolumeValue) {
         audioVolumeValue.textContent = `${rangeAudioVolume.value}%`;
       }
     });
     rangeAudioVolume.addEventListener('change', async () => {
       const wantVol = Math.max(0, Math.min(100, Math.round(Number(rangeAudioVolume.value) || 0)));
+      syncAudioSliderCss(wantVol);
       showFeedback('');
       const res = await apiRequest('/set_audio', 'POST', {
         audio_volume: wantVol,
@@ -1757,6 +1811,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (res && res.ok && res.data && typeof res.data.audio_volume === 'number') {
         const actual = Math.max(0, Math.min(100, Math.round(res.data.audio_volume)));
         rangeAudioVolume.value = String(actual);
+        syncAudioSliderCss(actual);
         if (audioVolumeValue) {
           audioVolumeValue.textContent = `${actual}%`;
         }
@@ -1937,6 +1992,13 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  if (btnOpenImporter) {
+    btnOpenImporter.addEventListener('click', async () => {
+      await sendBg({ kind: 'OPEN_IMPORTER_TAB' });
+      window.close();
+    });
+  }
+
   if (btnExportPins) {
     btnExportPins.addEventListener('click', async () => {
       const fmt = selectExportFormat ? selectExportFormat.value : 'canonical';
@@ -2016,9 +2078,17 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  if (selectMapProvider) {
+    selectMapProvider.addEventListener('change', () => {
+      const val = String(selectMapProvider.value || 'hoyolab');
+      writeLocalStorage({ gh_preferred_provider: val });
+    });
+  }
+
   btnOpenMap.addEventListener('click', async () => {
     btnOpenMap.disabled = true;
-    await sendBg({ kind: 'OPEN_MAP_TAB' });
+    const providerId = selectMapProvider ? String(selectMapProvider.value || 'hoyolab') : 'hoyolab';
+    await sendBg({ kind: 'OPEN_MAP_TAB', providerId });
     window.close();
   });
 
@@ -2133,10 +2203,10 @@ document.addEventListener('DOMContentLoaded', () => {
   function formatDiscordReportTemplate(bundle) {
     const zipName = (bundle && (bundle.zip_name || (bundle.folder_name ? `${bundle.folder_name}.zip` : ''))) || 'diag_bundle.zip';
     const summary = (bundle && bundle.summary && typeof bundle.summary === 'object') ? bundle.summary : {};
-    const appVer = summary.app_version || '5.7.0';
-    let extVer = '5.7.0';
+    const appVer = summary.app_version || '5.8.0';
+    let extVer = '5.8.0';
     try {
-      extVer = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '5.7.0';
+      extVer = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '5.8.0';
     } catch (e) {}
     const catLabel = getSelectedDiagCategoryLabel() || t('popup.diag.cat_other');
     const noteText = (bundle && bundle.user_note) || (diagNoteInput ? diagNoteInput.value.trim() : '') || '-';
@@ -2246,7 +2316,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const curVer = String(
       st.current_version ||
       (currentLastStatus && currentLastStatus.version) ||
-      '5.7.0'
+      '5.8.0'
     ).replace(/^v/i, '');
     const latestVer = String(st.latest_version || summary.latest_version || '').replace(/^v/i, '');
     const phase = String(st.phase || summary.phase || 'idle');

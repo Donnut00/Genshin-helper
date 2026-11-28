@@ -22,7 +22,7 @@ use axum::Router;
 use gh_core::atomic_io::{write_json_atomic, write_str_atomic};
 use gh_core::config::{AppConfig, VALID_MMAP_OVERLAY_MODES};
 use gh_core::i18n::{resolve_language, set_language};
-use gh_core::map_bridge::execute_cross_map_export;
+use gh_core::map_bridge::{execute_cross_map_export, execute_provider_calibration};
 use gh_core::nav_controller::{
     NavAction, NavPin, NavigationController, normalize_raw_nav_pin,
 };
@@ -63,13 +63,14 @@ pub const TAB_VISIBLE_TTL_SECS: f64 = 20.0;
 /// Upper bound on tracked tab ids (oldest entries are pruned first).
 pub const TAB_VISIBILITY_MAXLEN: usize = 16;
 
-pub const HOTKEY_ACTIONS: [&str; 13] = [
+pub const HOTKEY_ACTIONS: [&str; 14] = [
     "sync",
     "debug",
     "switch",
     "nav_mark",
     "nav_undo",
     "nav_guide",
+    "nav_guide_next",
     "nav_next",
     "nav_prev",
     "nav_reset",
@@ -209,27 +210,68 @@ struct SyncInner {
     feedback_seen: Mutex<VecDeque<FeedbackSeenEntry>>,
     tab_visibility: Mutex<HashMap<String, TabVisibility>>,
     pin_owner: Mutex<Option<PinOwnerState>>,
+    active_provider: Mutex<String>,
     nav_state: Mutex<StandaloneNavState>,
     lifecycle: Mutex<ServerLifecycle>,
 }
 
-const PIN_OWNER_TTL_SECS: f64 = 12.0;
+const PIN_OWNER_TTL_SECS: f64 = 22.0;
 
-/// Tracks the single authoritative HoYoLAB map tab across ALL connected browsers/profiles
-/// (e.g. Chrome + Edge open simultaneously) so a background browser with different filters
-/// cannot silently overwrite the active browser's `/nearby_pins` or `/lan_pins`.
+fn normalize_provider_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s.len() <= 32)
+}
+
+fn infer_provider_from_pin_id(pin_id: &str) -> Option<String> {
+    let trimmed = pin_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let p = prefix.trim().to_ascii_lowercase();
+        if !p.is_empty()
+            && p.len() <= 32
+            && !rest.trim().is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        {
+            return Some(p);
+        }
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Some("hoyolab".to_owned());
+    }
+    None
+}
+
+/// Tracks the single authoritative map tab across ALL connected browsers/profiles
+/// (e.g. Chrome + Edge open simultaneously, same or different providers) so a background
+/// tab/browser cannot silently overwrite the active browser's `/nearby_pins`, `/lan_pins`,
+/// or steal `NAV_MARK_PIN` / `SYNC_AND_MARK` execution.
 #[derive(Debug, Clone)]
 struct PinOwnerState {
     tab_id: String,
+    provider: Option<String>,
     last_seen: Instant,
     visible: bool,
     focused: bool,
+}
+
+struct VisibilityOwnerUpdate<'a> {
+    tab_id: &'a str,
+    provider: Option<&'a str>,
+    visible: bool,
+    focused: Option<bool>,
+    interacted: bool,
+    closing: bool,
+    now: Instant,
 }
 
 impl SyncInner {
     fn claim_or_check_pin_owner(
         &self,
         tab_id: Option<&str>,
+        provider: Option<&str>,
         visible: Option<bool>,
         focused: Option<bool>,
         user_initiated: bool,
@@ -239,11 +281,15 @@ impl SyncInner {
             // Backward compatibility for callers/tests that omit `tab_id`.
             return true;
         };
+        let norm_prov = normalize_provider_opt(provider);
         let mut guard = self.pin_owner.lock().expect("pin_owner lock poisoned");
         if let Some(ref mut cur) = *guard
             && cur.tab_id == tid
         {
             cur.last_seen = now;
+            if let Some(p) = norm_prov {
+                cur.provider = Some(p);
+            }
             if let Some(v) = visible {
                 cur.visible = v;
             }
@@ -261,8 +307,9 @@ impl SyncInner {
         if owner_stale || user_initiated || new_focused || owner_hidden_and_new_visible {
             *guard = Some(PinOwnerState {
                 tab_id: tid.to_owned(),
+                provider: norm_prov,
                 last_seen: now,
-                visible: visible.unwrap_or(true),
+                visible: visible.unwrap_or_else(|| focused.unwrap_or(user_initiated)),
                 focused: focused.unwrap_or(user_initiated),
             });
             true
@@ -271,40 +318,112 @@ impl SyncInner {
         }
     }
 
-    fn update_pin_owner_from_visibility(
-        &self,
-        tab_id: &str,
-        visible: bool,
-        focused: Option<bool>,
-        interacted: bool,
-        closing: bool,
-        now: Instant,
-    ) {
+    fn update_pin_owner_from_visibility(&self, upd: VisibilityOwnerUpdate<'_>) -> bool {
+        let norm_prov = normalize_provider_opt(upd.provider);
         let mut guard = self.pin_owner.lock().expect("pin_owner lock poisoned");
-        if closing {
-            if guard.as_ref().is_some_and(|o| o.tab_id == tab_id) {
+        if upd.closing {
+            if guard.as_ref().is_some_and(|o| o.tab_id == upd.tab_id) {
                 *guard = None;
             }
-            return;
+            return false;
         }
-        if interacted || focused == Some(true) {
+        let owner_stale = guard
+            .as_ref()
+            .is_none_or(|o| upd.now.saturating_duration_since(o.last_seen).as_secs_f64() > PIN_OWNER_TTL_SECS);
+        let owner_hidden_and_new_visible =
+            guard.as_ref().is_some_and(|o| !o.visible) && upd.visible;
+        if upd.interacted
+            || upd.focused == Some(true)
+            || (upd.visible && (owner_stale || owner_hidden_and_new_visible))
+        {
+            let prev_prov = guard
+                .as_ref()
+                .filter(|o| o.tab_id == upd.tab_id)
+                .and_then(|o| o.provider.clone());
             *guard = Some(PinOwnerState {
-                tab_id: tab_id.to_owned(),
-                last_seen: now,
-                visible,
-                focused: focused.unwrap_or(true),
+                tab_id: upd.tab_id.to_owned(),
+                provider: norm_prov.or(prev_prov),
+                last_seen: upd.now,
+                visible: upd.visible,
+                focused: upd.focused.unwrap_or(upd.interacted),
             });
-            return;
+            return true;
         }
         if let Some(ref mut cur) = *guard
-            && cur.tab_id == tab_id
+            && cur.tab_id == upd.tab_id
         {
-            cur.visible = visible;
-            cur.last_seen = now;
-            if let Some(f) = focused {
+            cur.visible = upd.visible;
+            cur.last_seen = upd.now;
+            if let Some(p) = norm_prov {
+                cur.provider = Some(p);
+            }
+            if let Some(f) = upd.focused {
                 cur.focused = f;
             }
+            return true;
         }
+        false
+    }
+
+    fn current_owner_snapshot(&self, now: Instant) -> Option<(String, Option<String>)> {
+        let guard = self.pin_owner.lock().expect("pin_owner lock poisoned");
+        guard
+            .as_ref()
+            .filter(|o| now.saturating_duration_since(o.last_seen).as_secs_f64() <= PIN_OWNER_TTL_SECS)
+            .map(|o| (o.tab_id.clone(), o.provider.clone()))
+    }
+
+    /// Updates the active map provider if `raw_provider` differs from the current one.
+    /// Returns `Some((new_provider, had_standalone_lock))` when switched.
+    fn update_active_provider(&self, raw_provider: Option<&str>) -> Option<(String, bool)> {
+        let norm = raw_provider
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s.len() <= 32)?;
+        let mut guard = self
+            .active_provider
+            .lock()
+            .expect("active_provider lock poisoned");
+        if *guard == norm {
+            return None;
+        }
+        *guard = norm.clone();
+        drop(guard);
+        let had_lock = self
+            .nav_state
+            .lock()
+            .expect("nav_state lock poisoned")
+            .controller
+            .clear_for_provider_switch();
+        Some((norm, had_lock))
+    }
+
+    fn current_provider(&self) -> String {
+        self.active_provider
+            .lock()
+            .expect("active_provider lock poisoned")
+            .clone()
+    }
+}
+
+async fn notify_provider_if_switched(inner: &Arc<SyncInner>, raw_provider: Option<&str>) {
+    let Some((new_prov, had_lock)) = inner.update_active_provider(raw_provider) else {
+        return;
+    };
+    if had_lock {
+        let _ = broadcast_inner(
+            inner,
+            json!({"type": "TARGET_LOCK_UPDATED", "locked_target": Value::Null}),
+            false,
+            false,
+        );
+    }
+    let cb_opt = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+    if let Some(cb) = cb_opt {
+        let _ = tokio::task::spawn_blocking(move || cb.on_active_provider_change(&new_prov)).await;
     }
 }
 
@@ -366,6 +485,7 @@ impl SyncServer {
                 feedback_seen: Mutex::new(VecDeque::with_capacity(FEEDBACK_SEEN_MAXLEN)),
                 tab_visibility: Mutex::new(HashMap::new()),
                 pin_owner: Mutex::new(None),
+                active_provider: Mutex::new("hoyolab".to_owned()),
                 nav_state: Mutex::new(StandaloneNavState {
                     controller: NavigationController::new(),
                     route_legs: Vec::new(),
@@ -392,6 +512,16 @@ impl SyncServer {
 
     pub fn is_running(&self) -> bool {
         self.inner.is_running.load(Ordering::Acquire)
+    }
+
+    pub fn active_provider(&self) -> String {
+        self.inner.current_provider()
+    }
+
+    pub fn active_owner_tab_id(&self) -> Option<String> {
+        self.inner
+            .current_owner_snapshot(Instant::now())
+            .map(|(tid, _)| tid)
     }
 
     /// Returns `true` when `/shutdown` was initiated by a native Setup/Uninstaller process that
@@ -483,6 +613,15 @@ impl SyncServer {
             Some(ts) => ts.elapsed().as_secs_f64() <= max_age_s,
             None => false,
         }
+    }
+
+    /// Number of clients currently waiting inside a `/poll` long-poll request.
+    pub fn active_poll_waiters(&self) -> usize {
+        self.inner
+            .poll_state
+            .lock()
+            .expect("poll_state lock poisoned")
+            .active_waiters
     }
 
     /// Whether the user can currently see a HoYoLAB map tab (fresh `visible` report from any
@@ -963,6 +1102,50 @@ fn broadcast_inner(
             .unwrap_or("UNKNOWN")
             .to_owned();
 
+        // Stamp target_provider & owner_tab_id on routed/side-effecting events so multiple
+        // open tabs/browsers (same or different providers) never double-mark, cross-talk
+        // target lock pills/TSP overlays, or steal window focus on Alt+Q.
+        if matches!(
+            msg_type.as_str(),
+            "NAV_MARK_PIN"
+                | "SYNC_AND_MARK"
+                | "TARGET_LOCK_UPDATED"
+                | "TSP_ROUTE_UPDATED"
+                | "FOCUS_MAP_TAB"
+                | "LAN_FOCUS_PIN"
+                | "LAN_SET_FLOOR"
+        ) {
+            let inferred_prov = match msg_type.as_str() {
+                "NAV_MARK_PIN" => stamped
+                    .get("pin_id")
+                    .and_then(Value::as_str)
+                    .and_then(infer_provider_from_pin_id),
+                "TARGET_LOCK_UPDATED" => stamped
+                    .get("locked_target")
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("id"))
+                    .and_then(Value::as_str)
+                    .and_then(infer_provider_from_pin_id),
+                _ => None,
+            };
+            let target_prov = stamped
+                .get("target_provider")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .or(inferred_prov)
+                .unwrap_or_else(|| inner.current_provider());
+            stamped
+                .entry("target_provider".to_owned())
+                .or_insert_with(|| Value::String(target_prov.clone()));
+            if !stamped.contains_key("owner_tab_id")
+                && let Some((owner_tid, owner_prov)) = inner.current_owner_snapshot(Instant::now())
+                && owner_prov.as_deref().is_none_or(|p| p == target_prov)
+            {
+                stamped.insert("owner_tab_id".to_owned(), Value::String(owner_tid));
+            }
+        }
+
         let stamped_val = Value::Object(stamped);
 
         if ephemeral {
@@ -1090,6 +1273,9 @@ fn build_router(inner: Arc<SyncInner>) -> Router {
         .route("/lan_pins", any(handle_lan_pins))
         .route("/launch_borderless", any(handle_launch_borderless))
         .route("/cross_map_export", any(handle_cross_map_export))
+        .route("/calibrate_provider", any(handle_calibrate_provider))
+        .route("/cross_map_import_preview", any(handle_cross_map_import_preview))
+        .route("/cross_map_import_history", any(handle_cross_map_import_history))
         .route("/app_update", any(handle_app_update))
         .route("/poll", any(handle_poll))
         .fallback(handle_not_found)
@@ -1414,8 +1600,23 @@ async fn handle_tab_visibility(
     let focused = req.get("focused").and_then(Value::as_bool);
     let interacted = req.get("interacted").and_then(Value::as_bool).unwrap_or(false);
     let closing = req.get("closing").and_then(Value::as_bool).unwrap_or(false);
+    let provider_id = req
+        .get("provider_id")
+        .or_else(|| req.get("provider"))
+        .and_then(Value::as_str);
     let now = Instant::now();
-    inner.update_pin_owner_from_visibility(&tab_id, visible, focused, interacted, closing, now);
+    let is_owner = inner.update_pin_owner_from_visibility(VisibilityOwnerUpdate {
+        tab_id: &tab_id,
+        provider: provider_id,
+        visible,
+        focused,
+        interacted,
+        closing,
+        now,
+    });
+    if is_owner && (interacted || focused == Some(true) || visible) {
+        notify_provider_if_switched(&inner, provider_id).await;
+    }
     let any_visible = {
         let mut tabs = inner
             .tab_visibility
@@ -1435,9 +1636,18 @@ async fn handle_tab_visibility(
         }
         any_tab_visible_at(&tabs, now, TAB_VISIBLE_TTL_SECS)
     };
+    let active_provider = inner.current_provider();
+    let owner_tab_id = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
     json_response(
         StatusCode::OK,
-        &json!({"ok": true, "visible": visible, "any_visible": any_visible}),
+        &json!({
+            "ok": true,
+            "visible": visible,
+            "any_visible": any_visible,
+            "is_owner": is_owner,
+            "owner_tab_id": owner_tab_id,
+            "active_provider": active_provider,
+        }),
     )
 }
 
@@ -1704,6 +1914,7 @@ fn apply_standalone_hotkey(cfg: &mut AppConfig, action: &str, new_key: &str) -> 
         "nav_mark" => cfg.hotkey_nav_mark = norm.clone(),
         "nav_undo" => cfg.hotkey_nav_undo = norm.clone(),
         "nav_guide" => cfg.hotkey_nav_guide = norm.clone(),
+        "nav_guide_next" => cfg.hotkey_nav_guide_next = norm.clone(),
         "nav_next" => cfg.hotkey_nav_next = norm.clone(),
         "nav_prev" => cfg.hotkey_nav_prev = norm.clone(),
         "nav_reset" => cfg.hotkey_nav_reset = norm.clone(),
@@ -1991,9 +2202,21 @@ async fn handle_report_state(
         .filter(|s| !s.is_empty());
     let visible = req_map.get("tab_visible").and_then(Value::as_bool);
     let focused = req_map.get("tab_focused").and_then(Value::as_bool);
-    if !inner.claim_or_check_pin_owner(tab_id, visible, focused, false, Instant::now()) {
-        return json_response(StatusCode::OK, &json!({"ignored_secondary_client": true}));
+    let provider_id = req_map
+        .get("provider_id")
+        .or_else(|| req_map.get("provider"))
+        .and_then(Value::as_str);
+    if !inner.claim_or_check_pin_owner(tab_id, provider_id, visible, focused, false, Instant::now()) {
+        return json_response(
+            StatusCode::OK,
+            &json!({
+                "ignored_secondary_client": true,
+                "is_owner": false,
+                "active_provider": inner.current_provider(),
+            }),
+        );
     }
+    notify_provider_if_switched(&inner, provider_id).await;
     if !req_map.is_empty() {
         let mut st = inner
             .browser_state
@@ -2917,12 +3140,23 @@ async fn handle_nearby_pins(
         .get("user_initiated")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if !inner.claim_or_check_pin_owner(tab_id, visible, focused, user_initiated, Instant::now()) {
+    let provider_id = req
+        .get("provider_id")
+        .or_else(|| req.get("provider"))
+        .and_then(Value::as_str);
+    if !inner.claim_or_check_pin_owner(tab_id, provider_id, visible, focused, user_initiated, Instant::now()) {
         return json_response(
             StatusCode::OK,
-            &json!({"ok": true, "count": 0, "ignored_secondary_client": true}),
+            &json!({
+                "ok": true,
+                "count": 0,
+                "ignored_secondary_client": true,
+                "is_owner": false,
+                "active_provider": inner.current_provider(),
+            }),
         );
     }
+    notify_provider_if_switched(&inner, provider_id).await;
     let map_id = json_i64(req.get("map_id")).unwrap_or(2) as i32;
     let raw_pins = req
         .get("pins")
@@ -2973,7 +3207,15 @@ async fn handle_nearby_pins(
         n
     };
 
-    json_response(StatusCode::OK, &json!({"ok": true, "count": count}))
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "count": count,
+            "is_owner": true,
+            "active_provider": inner.current_provider(),
+        }),
+    )
 }
 
 async fn handle_nav_command(
@@ -2982,9 +3224,32 @@ async fn handle_nav_command(
 ) -> Response {
     mark_client_poll(&inner);
     let req = parse_lenient_json_map(&body);
+    let inferred_pin_prov = req
+        .get("pin")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("id"))
+        .or_else(|| req.get("pin_id"))
+        .and_then(Value::as_str)
+        .and_then(infer_provider_from_pin_id);
+    let req_prov = req
+        .get("provider_id")
+        .or_else(|| req.get("provider"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or(inferred_pin_prov);
     if let Some(tab_id) = req.get("tab_id").and_then(Value::as_str) {
         // User-initiated Navigate / lock_target from a browser tab promotes that tab as pin owner.
-        let _ = inner.claim_or_check_pin_owner(Some(tab_id), Some(true), Some(true), true, Instant::now());
+        let _ = inner.claim_or_check_pin_owner(
+            Some(tab_id),
+            req_prov.as_deref(),
+            Some(true),
+            Some(true),
+            true,
+            Instant::now(),
+        );
+    }
+    if req_prov.is_some() {
+        notify_provider_if_switched(&inner, req_prov.as_deref()).await;
     }
     let action_str = json_str_trimmed(req.get("action")).to_ascii_lowercase();
     let is_lock_action = matches!(
@@ -3028,7 +3293,7 @@ async fn handle_nav_command(
         let (payload, should_push_lan) = {
             let mut nav = inner.nav_state.lock().expect("nav_state lock poisoned");
             if matches!(action_str.as_str(), "unlock_target" | "clear_target_lock") {
-                let cleared = nav.controller.clear_target_lock();
+                let cleared = nav.controller.clear_user_locks();
                 let cur = nav
                     .controller
                     .current_target()
@@ -3836,12 +4101,23 @@ async fn handle_lan_pins(State(inner): State<Arc<SyncInner>>, body: Bytes) -> Re
             .get("user_initiated")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if !inner.claim_or_check_pin_owner(tab_id, visible, focused, user_initiated, Instant::now()) {
+        let provider_id = obj
+            .get("provider_id")
+            .or_else(|| obj.get("provider"))
+            .and_then(Value::as_str);
+        if !inner.claim_or_check_pin_owner(tab_id, provider_id, visible, focused, user_initiated, Instant::now()) {
             return json_response(
                 StatusCode::OK,
-                &json!({"ok": true, "rev": 0, "ignored_secondary_client": true}),
+                &json!({
+                    "ok": true,
+                    "rev": 0,
+                    "ignored_secondary_client": true,
+                    "is_owner": false,
+                    "active_provider": inner.current_provider(),
+                }),
             );
         }
+        notify_provider_if_switched(&inner, provider_id).await;
     }
     let cb_opt = inner
         .callbacks
@@ -4003,6 +4279,92 @@ async fn handle_cross_map_export(
                 "report": Value::Null,
                 "error": e.to_string(),
             }),
+        ),
+    }
+}
+
+async fn handle_calibrate_provider(
+    State(inner): State<Arc<SyncInner>>,
+    body: Bytes,
+) -> Response {
+    mark_client_poll(&inner);
+    let req = parse_lenient_json_map(&body);
+    let req_val = Value::Object(req);
+    let cb_opt = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+    let res: CoreResult<Value> = if let Some(cb) = cb_opt {
+        tokio::task::spawn_blocking(move || cb.on_calibrate_provider(&req_val))
+            .await
+            .unwrap_or_else(|e| Err(CoreError::Sync(e.to_string())))
+    } else {
+        tokio::task::spawn_blocking(move || execute_provider_calibration(&req_val, &[]))
+            .await
+            .unwrap_or_else(|e| Err(CoreError::Sync(e.to_string())))
+    };
+    match res {
+        Ok(val) => {
+            let status = if val.get("ok").and_then(Value::as_bool) == Some(false) {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::OK
+            };
+            json_response(status, &val)
+        }
+        Err(e) => json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "ok": false,
+                "error": e.to_string(),
+            }),
+        ),
+    }
+}
+
+async fn handle_cross_map_import_preview(
+    State(inner): State<Arc<SyncInner>>,
+    body: Bytes,
+) -> Response {
+    mark_client_poll(&inner);
+    let req = parse_lenient_json_map(&body);
+    let cache_dir = gh_core::paths::AppPaths::resolve().cache_dir;
+    match crate::cross_map_service::execute_cross_map_import_preview(&req, &cache_dir).await {
+        Ok(val) => json_response(StatusCode::OK, &val),
+        Err(CoreError::InvalidArgument(msg)) => json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": msg }),
+        ),
+        Err(err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "error": err.to_string() }),
+        ),
+    }
+}
+
+async fn handle_cross_map_import_history(
+    State(inner): State<Arc<SyncInner>>,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    mark_client_poll(&inner);
+    let cache_dir = gh_core::paths::AppPaths::resolve().cache_dir;
+    let res = if method == Method::GET {
+        crate::cross_map_service::handle_import_history_command(None, &cache_dir)
+    } else {
+        let req = parse_lenient_json_map(&body);
+        crate::cross_map_service::handle_import_history_command(Some(&req), &cache_dir)
+    };
+    match res {
+        Ok(val) => json_response(StatusCode::OK, &val),
+        Err(CoreError::InvalidArgument(msg)) => json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": msg }),
+        ),
+        Err(err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "error": err.to_string() }),
         ),
     }
 }
@@ -4190,6 +4552,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn calibrate_provider_and_multi_provider_switch_clears_stale_lock() {
+        let srv = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            poll_timeout: Duration::from_millis(120),
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+
+        // 1. /calibrate_provider returns verified seed transform for appsample (including Inazuma & Easybreeze zones)
+        let cal_resp = cli
+            .post(format!("{base}/calibrate_provider"))
+            .json(&json!({"provider": "appsample", "map_id": 2, "anchors": []}))
+            .send()
+            .await
+            .expect("calibrate_provider");
+        assert_eq!(cal_resp.status(), StatusCode::OK);
+        let cal_json: Value = cal_resp.json().await.expect("cal json");
+        assert_eq!(cal_json["ok"], true);
+        assert_eq!(cal_json["provider"], "appsample");
+        assert_eq!(cal_json["transform"]["zones"].as_array().map(Vec::len), Some(2));
+
+        // 2. Lock a pin on HoYoLAB, then switch active tab to Kongying -> stale lock is cleared
+        assert_eq!(srv.active_provider(), "hoyolab");
+        let lock_resp = cli
+            .post(format!("{base}/nav_command"))
+            .json(&json!({
+                "action": "lock_target",
+                "pin": {"id": "1001", "name": "HoYo Pin", "lat": 10.0, "lng": 20.0, "map_id": 2}
+            }))
+            .send()
+            .await
+            .expect("lock_target");
+        assert_eq!(lock_resp.status(), StatusCode::OK);
+
+        let ky_resp = cli
+            .post(format!("{base}/nearby_pins"))
+            .json(&json!({
+                "tab_id": "tab_ky",
+                "provider_id": "kongying",
+                "tab_visible": true,
+                "tab_focused": true,
+                "user_initiated": true,
+                "map_id": 2,
+                "pins": [{"id": "kongying:560", "name": "普通宝箱", "lat": 12.0, "lng": 22.0, "map_id": 2}]
+            }))
+            .send()
+            .await
+            .expect("ky nearby_pins");
+        assert_eq!(ky_resp.status(), StatusCode::OK);
+        assert_eq!(srv.active_provider(), "kongying");
+
+        srv.stop().await;
+    }
+
+    #[tokio::test]
     async fn all_28_paths_cors_pna_and_boundaries() {
         let tmp = make_temp_dir("routes");
         let cfg_path = tmp.join("config.json");
@@ -4268,14 +4688,15 @@ mod tests {
             assert_eq!(j, json!({"ok": false, "error": "Forbidden"}));
         }
 
-        // 4. /status returns all 58 keys (including Radar + nav_unlock + nav_prev/nav_reset keys)
+        // 4. /status returns all 60 keys (Radar, nav_unlock, nav_guide_next, nav_prev/nav_reset)
         let r_st = cli.get(format!("{base}/status")).send().await.expect("status");
         assert_eq!(r_st.status(), 200);
         assert_cors_pna(r_st.headers());
         let st_json: Value = r_st.json().await.expect("status json");
-        assert_eq!(st_json.as_object().expect("obj").len(), 58);
-        assert_eq!(st_json["version"], "5.7.0");
-        assert_eq!(st_json["script_version"], "v5.7.0");
+        assert_eq!(st_json.as_object().expect("obj").len(), 60);
+        assert_eq!(st_json["hotkey_nav_guide_next"], "alt+n");
+        assert_eq!(st_json["version"], "5.8.0");
+        assert_eq!(st_json["script_version"], "v5.8.0");
         assert_eq!(st_json["radar_enabled"], false);
         assert_eq!(st_json["hotkey_radar_toggle"], "alt+`");
         assert_eq!(st_json["hotkey_nav_unlock"], "alt+f6");
@@ -4839,7 +5260,7 @@ mod tests {
         let srv = SyncServer::new(SyncServerConfig {
             host: "127.0.0.1".to_owned(),
             port: 0,
-            poll_timeout: Duration::from_millis(150),
+            poll_timeout: Duration::from_millis(500),
             ..Default::default()
         });
         let port = srv.start().await.expect("start");
@@ -4866,7 +5287,11 @@ mod tests {
         let f1 = tokio::spawn(async move { cli1.get(u1).send().await.unwrap().json::<Value>().await.unwrap() });
         let f2 = tokio::spawn(async move { cli2.get(u2).send().await.unwrap().json::<Value>().await.unwrap() });
 
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let wait_dl = Instant::now() + Duration::from_secs(15);
+        while srv.active_poll_waiters() < 2 {
+            assert!(Instant::now() < wait_dl, "timed out waiting for 2 pollers to park");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         // since=-1 still returns immediately
         let hb_fast: Value = cli
@@ -4994,7 +5419,11 @@ mod tests {
         let cli_w = cli.clone();
         let u_w = format!("{base}/poll?since={wait_seq}");
         let fw = tokio::spawn(async move { cli_w.get(u_w).send().await.unwrap().json::<Value>().await.unwrap() });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let shut_dl = Instant::now() + Duration::from_secs(15);
+        while srv.active_poll_waiters() < 1 {
+            assert!(Instant::now() < shut_dl, "timed out waiting for shutdown poller to park");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         let r_shut = cli
             .post(format!("{base}/shutdown"))
@@ -5024,7 +5453,11 @@ mod tests {
         let fw1 = tokio::spawn(async move {
             cli_w1.get(u_w1).send().await.unwrap().json::<Value>().await.unwrap()
         });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let dl1 = Instant::now() + Duration::from_secs(15);
+        while srv1.active_poll_waiters() < 1 {
+            assert!(Instant::now() < dl1, "timed out waiting for srv1 poller to park");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         let resp1: Value = cli
             .post(format!("{base1}/shutdown"))
@@ -5054,7 +5487,11 @@ mod tests {
         let fw2 = tokio::spawn(async move {
             cli_w2.get(u_w2).send().await.unwrap().json::<Value>().await.unwrap()
         });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let dl2 = Instant::now() + Duration::from_secs(15);
+        while srv2.active_poll_waiters() < 1 {
+            assert!(Instant::now() < dl2, "timed out waiting for srv2 poller to park");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         let resp2: Value = cli
             .post(format!("{base2}/shutdown"))
@@ -6106,5 +6543,544 @@ mod tests {
         assert!(r5.get("ignored_secondary_client").is_none());
 
         srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn multi_browser_different_providers_owner_routing_and_isolation() {
+        let srv = SyncServer::new(SyncServerConfig::default());
+        let port = srv.start().await.expect("start sync server");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+
+        // 1. Browser 1 (Chrome) interacts on HoYoLAB -> becomes authoritative owner & provider.
+        let v_hl: Value = cli
+            .post(format!("{base}/tab_visibility"))
+            .json(&json!({
+                "tab_id": "chrome_hl",
+                "provider_id": "hoyolab",
+                "visible": true,
+                "focused": true,
+                "interacted": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v_hl["is_owner"], true);
+        assert_eq!(v_hl["active_provider"], "hoyolab");
+        assert_eq!(srv.active_provider(), "hoyolab");
+        assert_eq!(srv.active_owner_tab_id().as_deref(), Some("chrome_hl"));
+
+        // 2. Browser 2 (Edge) has AppSample open simultaneously (visible on 2nd monitor or
+        //    missing tab_visible in background timer) -> MUST NOT steal ownership or ping-pong.
+        let rs_bg: Value = cli
+            .post(format!("{base}/report_state"))
+            .json(&json!({
+                "tab_id": "edge_as",
+                "provider_id": "appsample",
+                "map_id": 2
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rs_bg["ignored_secondary_client"], true);
+        assert_eq!(rs_bg["is_owner"], false);
+        assert_eq!(srv.active_provider(), "hoyolab");
+
+        let np_bg: Value = cli
+            .post(format!("{base}/nearby_pins"))
+            .json(&json!({
+                "tab_id": "edge_as",
+                "provider_id": "appsample",
+                "tab_visible": true,
+                "tab_focused": false,
+                "user_initiated": false,
+                "map_id": 2,
+                "lat": 0.0,
+                "lng": 0.0,
+                "pins": [{"id": "appsample:301", "name": "Anemoculus", "lat": 1.0, "lng": 2.0}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(np_bg["ignored_secondary_client"], true);
+        assert_eq!(srv.active_provider(), "hoyolab");
+
+        // 3. Broadcast NAV_MARK_PIN for HoYoLAB -> stamped with target_provider=hoyolab & owner_tab_id=chrome_hl.
+        let seq0 = srv.latest_seq();
+        srv.broadcast(
+            json!({"type": "NAV_MARK_PIN", "action": "mark", "pin_id": "12345", "map_id": 2}),
+            false,
+            false,
+        );
+        let ev_hl: Value = cli
+            .get(format!("{base}/poll?since={seq0}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ev_hl["type"], "NAV_MARK_PIN");
+        assert_eq!(ev_hl["target_provider"], "hoyolab");
+        assert_eq!(ev_hl["owner_tab_id"], "chrome_hl");
+
+        // 4. User switches focus to Edge AppSample tab -> ownership & provider switch immediately.
+        let v_as: Value = cli
+            .post(format!("{base}/tab_visibility"))
+            .json(&json!({
+                "tab_id": "edge_as",
+                "provider_id": "appsample",
+                "visible": true,
+                "focused": true,
+                "interacted": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v_as["is_owner"], true);
+        assert_eq!(v_as["active_provider"], "appsample");
+        assert_eq!(srv.active_provider(), "appsample");
+        assert_eq!(srv.active_owner_tab_id().as_deref(), Some("edge_as"));
+
+        // 5. FOCUS_MAP_TAB & AppSample NAV_MARK_PIN now target appsample + edge_as.
+        let seq1 = srv.latest_seq();
+        srv.broadcast(json!({"type": "FOCUS_MAP_TAB"}), false, false);
+        let ev_focus: Value = cli
+            .get(format!("{base}/poll?since={seq1}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ev_focus["type"], "FOCUS_MAP_TAB");
+        assert_eq!(ev_focus["target_provider"], "appsample");
+        assert_eq!(ev_focus["owner_tab_id"], "edge_as");
+
+        // 6. Foreign Kongying NAV_MARK_PIN infers target_provider=kongying and does NOT stamp edge_as as owner.
+        let seq2 = srv.latest_seq();
+        srv.broadcast(
+            json!({"type": "NAV_MARK_PIN", "action": "mark", "pin_id": "kongying:777", "map_id": 2}),
+            false,
+            false,
+        );
+        let ev_ky: Value = cli
+            .get(format!("{base}/poll?since={seq2}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ev_ky["target_provider"], "kongying");
+        assert!(ev_ky.get("owner_tab_id").is_none());
+
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn standalone_nav_command_unlock_clears_cycle_lock() {
+        let srv = SyncServer::new(SyncServerConfig::default());
+        let port = srv.start().await.expect("start sync server");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+
+        let np_res: Value = cli
+            .post(format!("{base}/nearby_pins"))
+            .json(&json!({
+                "map_id": 2,
+                "pins": [
+                    {"id": "p_near", "name": "Near", "lat": 0.0, "lng": 0.0, "map_id": 2},
+                    {"id": "p_far", "name": "Far", "lat": -60.0, "lng": 0.0, "map_id": 2}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(np_res["count"], 2);
+
+        // Cycle via `next` -> sets user_locked_id (without target_lock_pin).
+        let next_res: Value = cli
+            .post(format!("{base}/nav_command"))
+            .json(&json!({"action": "next"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(next_res["ok"], true);
+        assert_eq!(next_res["target"]["id"], "p_far");
+
+        // Standalone `unlock_target` clears the cycle lock and reports cleared=true.
+        let unlock_res: Value = cli
+            .post(format!("{base}/nav_command"))
+            .json(&json!({"action": "unlock_target"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unlock_res["ok"], true);
+        assert_eq!(unlock_res["cleared"], true);
+
+        // Second unlock when no lock is active reports cleared=false.
+        let noop_res: Value = cli
+            .post(format!("{base}/nav_command"))
+            .json(&json!({"action": "clear_target_lock"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(noop_res["ok"], true);
+        assert_eq!(noop_res["cleared"], false);
+
+        srv.stop().await;
+    }
+
+    #[test]
+    fn pin_owner_ttl_22s_boundary_closing_and_hidden_takeover() {
+        let srv = SyncServer::new(SyncServerConfig::default());
+        let inner = &srv.inner;
+        let t0 = Instant::now();
+
+        // Tab A claims ownership at t0.
+        assert!(inner.claim_or_check_pin_owner(
+            Some("tab_a"),
+            Some("hoyolab"),
+            Some(true),
+            Some(true),
+            true,
+            t0,
+        ));
+        assert_eq!(
+            inner.current_owner_snapshot(t0),
+            Some(("tab_a".to_owned(), Some("hoyolab".to_owned())))
+        );
+
+        // At t0 + 21s (fresh) and exact t0 + 22s boundary: Tab A remains owner, passive Tab B blocked.
+        for delta in [Duration::from_secs(21), Duration::from_secs(22)] {
+            let t = t0 + delta;
+            assert_eq!(
+                inner.current_owner_snapshot(t),
+                Some(("tab_a".to_owned(), Some("hoyolab".to_owned())))
+            );
+            assert!(!inner.claim_or_check_pin_owner(
+                Some("tab_b"),
+                Some("appsample"),
+                Some(true),
+                Some(false),
+                false,
+                t,
+            ));
+            assert!(!inner.update_pin_owner_from_visibility(VisibilityOwnerUpdate {
+                tab_id: "tab_b",
+                provider: Some("appsample"),
+                visible: true,
+                focused: Some(false),
+                interacted: false,
+                closing: false,
+                now: t,
+            }));
+        }
+
+        // At t0 + 22.1s (expired > 22s): snapshot is None and passive Tab B takes over cleanly.
+        let t_exp1 = t0 + Duration::from_millis(22_100);
+        assert!(inner.current_owner_snapshot(t_exp1).is_none());
+        assert!(inner.claim_or_check_pin_owner(
+            Some("tab_b"),
+            Some("appsample"),
+            Some(true),
+            Some(false),
+            false,
+            t_exp1,
+        ));
+        assert_eq!(
+            inner.current_owner_snapshot(t_exp1),
+            Some(("tab_b".to_owned(), Some("appsample".to_owned())))
+        );
+
+        // After another 22.1s expiry, passive visible Tab C takes over via update_pin_owner_from_visibility.
+        let t_exp2 = t_exp1 + Duration::from_millis(22_100);
+        assert!(inner.current_owner_snapshot(t_exp2).is_none());
+        assert!(inner.update_pin_owner_from_visibility(VisibilityOwnerUpdate {
+            tab_id: "tab_c",
+            provider: Some("kongying"),
+            visible: true,
+            focused: Some(false),
+            interacted: false,
+            closing: false,
+            now: t_exp2,
+        }));
+        assert_eq!(
+            inner.current_owner_snapshot(t_exp2),
+            Some(("tab_c".to_owned(), Some("kongying".to_owned())))
+        );
+
+        // closing=true from a non-owner must NOT release Tab C's ownership.
+        assert!(!inner.update_pin_owner_from_visibility(VisibilityOwnerUpdate {
+            tab_id: "tab_other",
+            provider: Some("hoyolab"),
+            visible: false,
+            focused: Some(false),
+            interacted: false,
+            closing: true,
+            now: t_exp2 + Duration::from_secs(1),
+        }));
+        assert_eq!(
+            inner.current_owner_snapshot(t_exp2 + Duration::from_secs(1)),
+            Some(("tab_c".to_owned(), Some("kongying".to_owned())))
+        );
+
+        // closing=true from owner Tab C releases ownership immediately.
+        let t_close = t_exp2 + Duration::from_secs(2);
+        assert!(!inner.update_pin_owner_from_visibility(VisibilityOwnerUpdate {
+            tab_id: "tab_c",
+            provider: Some("kongying"),
+            visible: false,
+            focused: Some(false),
+            interacted: false,
+            closing: true,
+            now: t_close,
+        }));
+        assert!(inner.current_owner_snapshot(t_close).is_none());
+
+        // Hidden-owner takeover: owner goes hidden (still owner), then visible peer takes over.
+        let t_vis = t_close + Duration::from_secs(1);
+        assert!(inner.update_pin_owner_from_visibility(VisibilityOwnerUpdate {
+            tab_id: "tab_a",
+            provider: Some("hoyolab"),
+            visible: true,
+            focused: Some(true),
+            interacted: true,
+            closing: false,
+            now: t_vis,
+        }));
+        assert!(inner.update_pin_owner_from_visibility(VisibilityOwnerUpdate {
+            tab_id: "tab_a",
+            provider: Some("hoyolab"),
+            visible: false,
+            focused: Some(false),
+            interacted: false,
+            closing: false,
+            now: t_vis + Duration::from_secs(1),
+        }));
+        assert_eq!(
+            inner.current_owner_snapshot(t_vis + Duration::from_secs(1)),
+            Some(("tab_a".to_owned(), Some("hoyolab".to_owned())))
+        );
+        // Visible Tab B takes over from hidden Tab A via claim_or_check_pin_owner.
+        let t_take1 = t_vis + Duration::from_secs(2);
+        assert!(inner.claim_or_check_pin_owner(
+            Some("tab_b"),
+            Some("appsample"),
+            Some(true),
+            Some(false),
+            false,
+            t_take1,
+        ));
+        assert_eq!(
+            inner.current_owner_snapshot(t_take1),
+            Some(("tab_b".to_owned(), Some("appsample".to_owned())))
+        );
+        // Tab B goes hidden -> visible Tab A takes over via update_pin_owner_from_visibility.
+        let t_hide_b = t_take1 + Duration::from_secs(1);
+        assert!(inner.update_pin_owner_from_visibility(VisibilityOwnerUpdate {
+            tab_id: "tab_b",
+            provider: Some("appsample"),
+            visible: false,
+            focused: Some(false),
+            interacted: false,
+            closing: false,
+            now: t_hide_b,
+        }));
+        let t_take2 = t_hide_b + Duration::from_secs(1);
+        assert!(inner.update_pin_owner_from_visibility(VisibilityOwnerUpdate {
+            tab_id: "tab_a",
+            provider: Some("hoyolab"),
+            visible: true,
+            focused: Some(false),
+            interacted: false,
+            closing: false,
+            now: t_take2,
+        }));
+        assert_eq!(
+            inner.current_owner_snapshot(t_take2),
+            Some(("tab_a".to_owned(), Some("hoyolab".to_owned())))
+        );
+    }
+
+    #[test]
+    fn broadcast_inner_stamps_routed_events_respects_ttl_and_never_routes_non_routed_events() {
+        let srv = SyncServer::new(SyncServerConfig::default());
+        let inner = &srv.inner;
+        inner.is_running.store(true, Ordering::Release);
+
+        let pop_event = |seq: u64| -> Value {
+            let st = inner.poll_state.lock().expect("poll_state");
+            st.event_log
+                .iter()
+                .find(|(s, _)| *s == seq)
+                .map(|(_, v)| v.clone())
+                .expect("event in log")
+        };
+
+        // Set active provider = appsample and fresh owner tab = tab_as.
+        let _ = inner.update_active_provider(Some("appsample"));
+        assert!(inner.claim_or_check_pin_owner(
+            Some("tab_as"),
+            Some("appsample"),
+            Some(true),
+            Some(true),
+            true,
+            Instant::now(),
+        ));
+
+        // 1. All 7 routed event types receive target_provider + owner_tab_id.
+        let routed_cases = vec![
+            json!({"type": "NAV_MARK_PIN", "action": "mark", "pin_id": "appsample:7301"}),
+            json!({"type": "SYNC_AND_MARK", "map_id": 2, "lat": 1.0, "lng": 2.0}),
+            json!({"type": "TARGET_LOCK_UPDATED", "locked_target": {"id": "appsample:7301"}}),
+            json!({"type": "TSP_ROUTE_UPDATED", "map_id": 2}),
+            json!({"type": "FOCUS_MAP_TAB"}),
+            json!({"type": "LAN_FOCUS_PIN", "pin_id": "appsample:7301"}),
+            json!({"type": "LAN_SET_FLOOR", "floor_id": "10"}),
+        ];
+        for msg in routed_cases {
+            let seq = broadcast_inner(inner, msg, false, false);
+            let ev = pop_event(seq);
+            assert_eq!(ev["target_provider"], "appsample", "event={ev}");
+            assert_eq!(ev["owner_tab_id"], "tab_as", "event={ev}");
+        }
+
+        // 2. Non-routed events (including GH_CMD_EXPORT_PINS) are NEVER stamped with owner_tab_id
+        //    or non-HoYoLAB target_provider even when active provider is appsample or kongying.
+        for active_prov in ["appsample", "kongying"] {
+            let _ = inner.update_active_provider(Some(active_prov));
+            let owner_tid = format!("tab_{active_prov}");
+            assert!(inner.claim_or_check_pin_owner(
+                Some(&owner_tid),
+                Some(active_prov),
+                Some(true),
+                Some(true),
+                true,
+                Instant::now(),
+            ));
+            for non_routed in [
+                json!({"type": "MINIMAP_POSITION", "lat": 10.0, "lng": 20.0}),
+                json!({"type": "ENGINE_STATE_UPDATED", "engine_active": true}),
+                json!({"type": "GH_CMD_EXPORT_PINS", "map_id": 2}),
+            ] {
+                let seq = broadcast_inner(inner, non_routed, false, false);
+                let ev = pop_event(seq);
+                assert!(
+                    ev.get("owner_tab_id").is_none(),
+                    "non-routed event must not carry owner_tab_id: {ev}"
+                );
+                assert!(
+                    ev.get("target_provider").is_none(),
+                    "non-routed event must not carry target_provider: {ev}"
+                );
+            }
+        }
+
+        // 3. NAV_MARK_PIN only stamps owner_tab_id when the owner's provider matches the pin's inferred provider.
+        let _ = inner.update_active_provider(Some("appsample"));
+        assert!(inner.claim_or_check_pin_owner(
+            Some("tab_as"),
+            Some("appsample"),
+            Some(true),
+            Some(true),
+            true,
+            Instant::now(),
+        ));
+        let seq_hl_mismatch = broadcast_inner(
+            inner,
+            json!({"type": "NAV_MARK_PIN", "action": "mark", "pin_id": "12345"}),
+            false,
+            false,
+        );
+        let ev_hl_mismatch = pop_event(seq_hl_mismatch);
+        assert_eq!(ev_hl_mismatch["target_provider"], "hoyolab");
+        assert!(ev_hl_mismatch.get("owner_tab_id").is_none());
+
+        let seq_ky_mismatch = broadcast_inner(
+            inner,
+            json!({"type": "NAV_MARK_PIN", "action": "mark", "pin_id": "kongying:777"}),
+            false,
+            false,
+        );
+        let ev_ky_mismatch = pop_event(seq_ky_mismatch);
+        assert_eq!(ev_ky_mismatch["target_provider"], "kongying");
+        assert!(ev_ky_mismatch.get("owner_tab_id").is_none());
+
+        // Switching owner to HoYoLAB matches pure-digit pin and excludes appsample pin.
+        let _ = inner.update_active_provider(Some("hoyolab"));
+        assert!(inner.claim_or_check_pin_owner(
+            Some("tab_hl"),
+            Some("hoyolab"),
+            Some(true),
+            Some(true),
+            true,
+            Instant::now(),
+        ));
+        let seq_hl_match = broadcast_inner(
+            inner,
+            json!({"type": "NAV_MARK_PIN", "action": "mark", "pin_id": "12345"}),
+            false,
+            false,
+        );
+        let ev_hl_match = pop_event(seq_hl_match);
+        assert_eq!(ev_hl_match["target_provider"], "hoyolab");
+        assert_eq!(ev_hl_match["owner_tab_id"], "tab_hl");
+
+        let seq_as_mismatch = broadcast_inner(
+            inner,
+            json!({"type": "NAV_MARK_PIN", "action": "mark", "pin_id": "appsample:7301"}),
+            false,
+            false,
+        );
+        let ev_as_mismatch = pop_event(seq_as_mismatch);
+        assert_eq!(ev_as_mismatch["target_provider"], "appsample");
+        assert!(ev_as_mismatch.get("owner_tab_id").is_none());
+
+        // 4. Stale owner (> 22s old) must NOT stamp owner_tab_id on routed events.
+        let stale_ts = Instant::now()
+            .checked_sub(Duration::from_secs(23))
+            .expect("system uptime > 23s");
+        {
+            let mut guard = inner.pin_owner.lock().expect("pin_owner");
+            guard.as_mut().expect("active owner").last_seen = stale_ts;
+        }
+        let seq_stale = broadcast_inner(
+            inner,
+            json!({"type": "NAV_MARK_PIN", "action": "mark", "pin_id": "12345"}),
+            false,
+            false,
+        );
+        let ev_stale = pop_event(seq_stale);
+        assert_eq!(ev_stale["target_provider"], "hoyolab");
+        assert!(
+            ev_stale.get("owner_tab_id").is_none(),
+            "expired owner (>22s) must not be stamped: {ev_stale}"
+        );
     }
 }

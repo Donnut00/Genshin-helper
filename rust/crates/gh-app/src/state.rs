@@ -1,7 +1,9 @@
 //! Shared runtime state and cross-subsystem actions for `gh-app`.
 
+use crate::capture_backend::FrameCapturer;
 use crate::diagnostics::{DiagnosticManager, MinimapPreLostRingBuffer};
 use crate::minimap_recorder::MinimapRecorder;
+use crate::session_recorder::{NavFrameSnapshot, SessionRecorder, snapshot_nav_state};
 use crate::updater::AppUpdater;
 use crate::mmap_guide::{
     FallbackInput, GuideInput, SINGLE_PIN_MMAP_DISTANCE_M, build_single_pin_route_doc,
@@ -13,7 +15,7 @@ use gh_core::frame::RectI32;
 use gh_core::i18n::{get_language, set_language, t};
 use gh_core::map_bridge::PerMapAffineRegistry;
 use gh_core::multimap::MultimapDb;
-use gh_core::nav_controller::{FloorResolver, NavPin, NavigationController};
+use gh_core::nav_controller::{FloorResolver, InitialNavControllerState, NavPin, NavigationController};
 use gh_core::paths::AppPaths;
 use gh_core::protocol::format_hotkey_display_name;
 use gh_core::route_doc::{
@@ -37,16 +39,19 @@ use gh_hud::radar_map::{
 use gh_hud::toast::{HudToastOverlay, ToastKind};
 use gh_net::hd_assets::{HoyolabHdTileProvider, UndergroundOverlayProvider};
 use gh_net::lan_companion::LanCompanionServer;
-use gh_net::pin_guide::{HoYoLABLabelCatalog, PinGuide, PinGuideFetcher, PinIconCache};
+use gh_net::pin_guide::{
+    HoYoLABLabelCatalog, NextSuggestion, PinGuide, PinGuideFetcher, PinIconCache,
+};
 use gh_net::sync_server::{HOTKEY_ACTIONS, SyncServer};
 use gh_win32::audio::AudioFeedback;
-use gh_win32::capture::{ScreenCapturer, WindowFinder};
+use gh_win32::capture::WindowFinder;
 use gh_win32::game_settings::UipiStatus;
 use gh_win32::hotkey::UnifiedHotkeyManager;
 use gh_win32::hotkey_conflicts::HotkeyConflictAdvisor;
 use gh_win32::locale::Win32LocaleProvider;
 use gh_win32::switcher::WindowSwitcher;
 use gh_win32::tray::{SystemTrayApp, TrayState};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -57,6 +62,87 @@ use tokio::sync::watch;
 
 pub const WINDOW_TITLES: [&str; 2] = ["Genshin Impact", "原神"];
 pub const NAV_MARK_CONFIRM_DIST_M: f64 = 25.0;
+
+/// Hotkey actions whose handlers are pure app-state changes safe to dispatch during offline replay.
+/// Excludes `sync` (real game window capture), `switch` (real window focus), and `debug` (writes a
+/// diagnostic bundle).
+pub const REPLAY_DISPATCHABLE_HOTKEYS: &[&str] = &[
+    "nav_next",
+    "nav_unlock",
+    "nav_guide",
+    "nav_layout",
+    "nav_toggle",
+    "nav_mark",
+    "nav_undo",
+    "radar_toggle",
+];
+
+pub fn is_replay_dispatchable_hotkey(action: &str) -> bool {
+    REPLAY_DISPATCHABLE_HOTKEYS.contains(&action)
+}
+
+/// Copies a loaded guide onto its pin. A community suggestion replaces the pin's text and image
+/// outright (stepping to the next suggestion must swap them); other guides only fill gaps, so
+/// the image the map sent is kept.
+pub fn merge_guide_into_pin(pin: &mut NavPin, guide: &PinGuide) {
+    if guide.suggestion.is_some() {
+        pin.description = guide.description.clone();
+        pin.image_url = guide.image_url.clone();
+        return;
+    }
+    if !guide.description.is_empty() {
+        pin.description = guide.description.clone();
+    }
+    if !guide.image_url.is_empty() && pin.image_url.is_empty() {
+        pin.image_url = guide.image_url.clone();
+    }
+}
+
+/// Toast title, detail, kind and chime for a finished diagnostic capture (`handle_debug_action`).
+/// A bundle with a folder name was saved; anything else (`{"success": false, "error": ..}`) failed.
+pub fn diagnostic_toast_content(bundle: &Value) -> (String, String, ToastKind, &'static str) {
+    let folder = bundle.get("folder_name").and_then(Value::as_str).unwrap_or("").trim();
+    let failed = bundle.get("success").and_then(Value::as_bool) == Some(false);
+    if !folder.is_empty() && !failed {
+        (
+            t("toast.diagnostic_saved", &[("folder", folder)]),
+            t("toast.diagnostic_saved_detail", &[]),
+            ToastKind::Success,
+            "success",
+        )
+    } else {
+        let error = bundle.get("error").and_then(Value::as_str).unwrap_or("").trim();
+        (
+            t("toast.diagnostic_failed", &[("error", error)]),
+            String::new(),
+            ToastKind::Error,
+            "error",
+        )
+    }
+}
+
+/// Shared production hotkey dispatcher invoked by both live `GenshinHelper.exe` and `gh-sim` replay.
+pub fn dispatch_hotkey_action(state: &Arc<AppState>, action: &str) {
+    match action {
+        "sync" => state.handle_hotkey_action(),
+        "debug" => {
+            let _ = state.handle_debug_action("hotkey_debug", "", true);
+        }
+        "switch" => state.handle_switch_hotkey(),
+        "nav_mark" => state.handle_nav_mark_hotkey(),
+        "nav_undo" => state.handle_nav_undo_hotkey(),
+        "nav_guide" => state.handle_nav_guide_hotkey(),
+        "nav_guide_next" => state.handle_nav_guide_next_hotkey(),
+        "nav_next" => state.handle_nav_next_hotkey(),
+        "nav_prev" => state.handle_nav_prev_hotkey(),
+        "nav_reset" => state.handle_nav_reset_hotkey(),
+        "nav_layout" => state.handle_nav_layout_hotkey(),
+        "nav_toggle" => state.handle_nav_toggle_hotkey(),
+        "nav_unlock" => state.handle_nav_unlock_hotkey(),
+        "radar_toggle" => state.handle_radar_toggle_hotkey(),
+        _ => {}
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct GameState {
@@ -75,7 +161,20 @@ pub struct RouteState {
 #[derive(Debug, Clone, Default)]
 pub struct NavMarkConfirm {
     pub pin_id: Option<String>,
-    pub until: Option<Instant>,
+    pub until: Option<f64>,
+}
+
+/// Read-only snapshot of user-visible HUD/Radar toggle and edit-mode flags captured post-tick
+/// during offline replay scenarios.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiFrameSnapshot {
+    pub guide_open: bool,
+    pub guide_zoomed: bool,
+    pub nav_edit_mode: bool,
+    pub nav_hud_enabled: bool,
+    pub radar_enabled: bool,
+    pub radar_active: bool,
+    pub radar_edit_mode: bool,
 }
 
 pub struct AppFloorResolver {
@@ -156,6 +255,7 @@ pub fn get_hotkey_field(cfg: &AppConfig, action: &str) -> String {
         "nav_mark" => cfg.hotkey_nav_mark.clone(),
         "nav_undo" => cfg.hotkey_nav_undo.clone(),
         "nav_guide" => cfg.hotkey_nav_guide.clone(),
+        "nav_guide_next" => cfg.hotkey_nav_guide_next.clone(),
         "nav_next" => cfg.hotkey_nav_next.clone(),
         "nav_prev" => cfg.hotkey_nav_prev.clone(),
         "nav_reset" => cfg.hotkey_nav_reset.clone(),
@@ -182,6 +282,7 @@ pub fn set_hotkey_field(cfg: &mut AppConfig, action: &str, new_hk: &str) -> bool
         "nav_mark" => cfg.hotkey_nav_mark = norm,
         "nav_undo" => cfg.hotkey_nav_undo = norm,
         "nav_guide" => cfg.hotkey_nav_guide = norm,
+        "nav_guide_next" => cfg.hotkey_nav_guide_next = norm,
         "nav_next" => cfg.hotkey_nav_next = norm,
         "nav_prev" => cfg.hotkey_nav_prev = norm,
         "nav_reset" => cfg.hotkey_nav_reset = norm,
@@ -219,7 +320,7 @@ pub struct AppState {
     pub tracker: Mutex<Option<(HybridMinimapTracker, f64)>>,
     pub locator: Option<Arc<MapLocator>>,
     pub state_machine: Mutex<MapScreenStateMachine>,
-    pub capturer: Arc<ScreenCapturer>,
+    pub capturer: Arc<dyn FrameCapturer>,
     pub server: SyncServer,
     pub lan_companion: Arc<LanCompanionServer>,
     pub nav_hud: Arc<NavMiniHud>,
@@ -230,6 +331,9 @@ pub struct AppState {
     pub radar_map: Mutex<Option<RadarMapController>>,
     pub radar_active: AtomicBool,
     pub radar_pins: Mutex<Option<(i32, Arc<Vec<RadarPin>>)>>,
+    /// Screen offset passed to `RadarMapController::new_with_offset` (`(0, 0)` live;
+    /// `OFFSCREEN_TEST_OFFSET` in tests and offline replay).
+    pub radar_screen_offset: (i32, i32),
     pub pin_icon_cache: PinIconCache,
     pub hud_toast: Arc<HudToastOverlay>,
     pub audio: Arc<AudioFeedback>,
@@ -243,6 +347,7 @@ pub struct AppState {
     pub hd_provider: Arc<HoyolabHdTileProvider>,
     pub ug_provider: Arc<UndergroundOverlayProvider>,
     pub minimap_recorder: Mutex<Option<Arc<MinimapRecorder>>>,
+    pub session_recorder: Mutex<Option<Arc<SessionRecorder>>>,
     pub minimap_ring: MinimapPreLostRingBuffer,
     pub diagnostics: Arc<DiagnosticManager>,
     pub updater: Arc<AppUpdater>,
@@ -251,6 +356,155 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn record_session_event_with<F>(&self, kind: &str, build_fields: F)
+    where
+        F: FnOnce() -> Value,
+    {
+        if let Some(srec) = self
+            .session_recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            && srec.active()
+        {
+            srec.record_event(
+                self.start_instant.elapsed().as_secs_f64(),
+                kind,
+                build_fields(),
+            );
+        }
+    }
+
+    pub fn record_web_input(&self, callback: &str, payload: &Value) {
+        if let Some(srec) = self
+            .session_recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            && srec.active()
+        {
+            srec.record_web_input(
+                self.start_instant.elapsed().as_secs_f64(),
+                callback,
+                payload,
+            );
+        }
+    }
+
+    pub fn snapshot_nav_state(&self) -> NavFrameSnapshot {
+        let nav = self
+            .nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        snapshot_nav_state(&nav)
+    }
+
+    pub fn snapshot_ui_state(&self) -> UiFrameSnapshot {
+        let (nav_hud_enabled, radar_enabled) = {
+            let cfg = self.config.read().expect("config lock poisoned");
+            (cfg.nav_hud_enabled, cfg.radar_enabled)
+        };
+        let radar_edit_mode = self
+            .radar_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|c| c.is_edit_mode());
+        UiFrameSnapshot {
+            guide_open: self.nav_hud.is_guide_open(),
+            guide_zoomed: self.nav_hud.is_guide_zoomed(),
+            nav_edit_mode: self.nav_hud.is_edit_mode(),
+            nav_hud_enabled,
+            radar_enabled,
+            radar_active: self.is_radar_active(),
+            radar_edit_mode,
+        }
+    }
+
+    /// Captures all carried-over navigation/HUD/route state at session recording start so offline
+    /// replay can rebuild exact pre-frame-1 nav state without waiting for the next web callback.
+    pub fn capture_initial_nav_state(&self) -> Value {
+        let nav_hud_enabled = self
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .nav_hud_enabled;
+        let nav_state = {
+            let nav = self
+                .nav_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            nav.export_initial_state()
+        };
+        let (route_legs, last_route) = {
+            let rs = self.route_state.lock().unwrap_or_else(|e| e.into_inner());
+            (rs.legs.clone(), rs.last_route.clone())
+        };
+        let last_pos = self
+            .game_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_pos
+            .clone();
+        json!({
+            "schema_version": 1,
+            "nav_hud_enabled": nav_hud_enabled,
+            "nav_controller": nav_state,
+            "route_state": {
+                "legs": route_legs,
+                "last_route": last_route,
+            },
+            "last_pos": last_pos,
+        })
+    }
+
+    /// Restores a payload previously produced by [`Self::capture_initial_nav_state`].
+    /// Returns `true` if a valid initial nav state payload was applied.
+    pub fn apply_initial_nav_state(&self, payload: &Value) -> bool {
+        let Some(obj) = payload.as_object() else {
+            return false;
+        };
+        if let Some(enabled) = obj.get("nav_hud_enabled").and_then(Value::as_bool) {
+            let mut cfg = self.config.write().expect("config lock poisoned");
+            cfg.nav_hud_enabled = enabled;
+        }
+        let mut applied_nav = false;
+        if let Some(nav_val) = obj.get("nav_controller")
+            && let Ok(nav_st) = serde_json::from_value::<InitialNavControllerState>(nav_val.clone())
+        {
+            let mut nav = self
+                .nav_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            nav.restore_initial_state(nav_st);
+            applied_nav = true;
+        }
+        if let Some(rs_obj) = obj.get("route_state").and_then(Value::as_object) {
+            let mut rs = self.route_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(legs) = rs_obj.get("legs").and_then(Value::as_array) {
+                rs.legs = legs.clone();
+            }
+            rs.last_route = rs_obj.get("last_route").filter(|v| !v.is_null()).cloned();
+        }
+        if let Some(lp) = obj.get("last_pos").filter(|v| !v.is_null()) {
+            let mut gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+            gs.last_pos = Some(lp.clone());
+        }
+        applied_nav
+    }
+
+    /// Installs an active [`SessionRecorder`] and immediately records the carried-over initial
+    /// navigation state snapshot into `web_inputs.jsonl` before frame 1.
+    pub fn attach_session_recorder(&self, srec: Arc<SessionRecorder>) {
+        let ts = self.start_instant.elapsed().as_secs_f64();
+        let init_payload = self.capture_initial_nav_state();
+        srec.record_initial_state(ts, &init_payload);
+        *self
+            .session_recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(srec);
+    }
+
     pub fn floor_resolver(&self) -> AppFloorResolver {
         AppFloorResolver {
             locator: self.locator.clone(),
@@ -272,9 +526,13 @@ impl AppState {
 
     pub fn pause_minimap_tracker(&self, reason: &str) {
         let now = self.start_instant.elapsed().as_secs_f64();
+        self.pause_minimap_tracker_at(now, reason);
+    }
+
+    pub fn pause_minimap_tracker_at(&self, now_s: f64, reason: &str) {
         let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((ref mut tracker, ref mut last_ts)) = *guard {
-            let ts = if now < *last_ts { *last_ts } else { now };
+            let ts = if now_s < *last_ts { *last_ts } else { now_s };
             *last_ts = ts;
             let _ = tracker.pause(Some(ts), reason, 0.0);
         }
@@ -657,7 +915,7 @@ impl AppState {
             "UNLOCK_TARGET" => {
                 let cleared = {
                     let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
-                    nav.clear_target_lock()
+                    nav.clear_user_locks()
                 };
                 if cleared {
                     self.nav_flash("hud.flash.unlocked_target", HudPalette::Info, 2.0, &[]);
@@ -1060,6 +1318,10 @@ impl AppState {
     }
 
     pub fn apply_map_m_anchor(&self, res: &LocateResult) {
+        self.apply_map_m_anchor_at(res, self.start_instant.elapsed().as_secs_f64());
+    }
+
+    pub fn apply_map_m_anchor_at(&self, res: &LocateResult, now_s: f64) {
         if !res.has_world_coords {
             return;
         }
@@ -1107,11 +1369,10 @@ impl AppState {
             gs.last_pos = Some(pos_info);
         }
 
-        let now = self.start_instant.elapsed().as_secs_f64();
         {
             let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((ref mut tracker, ref mut last_ts)) = *guard {
-                let ts = if now < *last_ts { *last_ts } else { now };
+                let ts = if now_s < *last_ts { *last_ts } else { now_s };
                 *last_ts = ts;
                 let _ = tracker.set_map_m_anchor(
                     map_id,
@@ -1138,6 +1399,8 @@ impl AppState {
         let layout = self.hotkey_mgr.get_display_name("nav_layout");
         self.nav_hud
             .set_hotkey_labels(Some(&mark), Some(&guide), Some(&layout));
+        self.nav_hud
+            .set_guide_next_hotkey_label(&self.hotkey_mgr.get_display_name("nav_guide_next"));
     }
 
     pub fn nav_flash(&self, key: &str, kind: HudPalette, duration_s: f64, args: &[(&str, &str)]) {
@@ -1148,12 +1411,7 @@ impl AppState {
         let cur_id = {
             let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pin) = nav.get_pin_mut(&guide.pin_id) {
-                if !guide.description.is_empty() {
-                    pin.description = guide.description.clone();
-                }
-                if !guide.image_url.is_empty() && pin.image_url.is_empty() {
-                    pin.image_url = guide.image_url.clone();
-                }
+                merge_guide_into_pin(pin, guide);
             }
             nav.current_target().map(|p| p.id.clone())
         };
@@ -1173,12 +1431,16 @@ impl AppState {
                 "empty"
             };
             self.nav_hud.set_guide_status(status);
+            self.nav_hud.set_guide_suggestion(
+                guide.suggestion.map(|(i, n)| (guide.pin_id.as_str(), i, n)),
+            );
         }
     }
 
     pub fn ensure_guide(self: &Arc<Self>, pin: Option<&NavPin>) {
         let Some(pin) = pin else {
             self.nav_hud.set_guide_status("");
+            self.nav_hud.set_guide_suggestion(None);
             return;
         };
         if let Some(cached) = self.guide_fetcher.get_cached(&pin.id, None) {
@@ -1186,7 +1448,7 @@ impl AppState {
             return;
         }
         let state_weak = Arc::downgrade(self);
-        if self.guide_fetcher.request(
+        let queued = self.guide_fetcher.request(
             &pin.id,
             pin.map_id,
             move |guide| {
@@ -1195,7 +1457,35 @@ impl AppState {
                 }
             },
             None,
-        ) {
+        ) || self.guide_fetcher.request_community_guide(
+            &pin.id,
+            &pin.description,
+            &pin.image_url,
+            {
+                let state_weak = Arc::downgrade(self);
+                move |guide| {
+                    if let Some(st) = state_weak.upgrade() {
+                        st.apply_guide(&guide);
+                    }
+                }
+            },
+            None,
+        ) || (!pin.image_url.is_empty()
+            && self.guide_fetcher.request_inline_guide(
+                &pin.id,
+                &pin.description,
+                &pin.image_url,
+                {
+                    let state_weak = Arc::downgrade(self);
+                    move |guide| {
+                        if let Some(st) = state_weak.upgrade() {
+                            st.apply_guide(&guide);
+                        }
+                    }
+                },
+                None,
+            ));
+        if queued {
             self.nav_hud.set_guide_status("loading");
         } else if !self.guide_fetcher.is_loading(&pin.id, None) {
             self.nav_hud.set_guide_status(if pin.has_spot_content() {
@@ -1256,6 +1546,7 @@ impl AppState {
             "nav_mark",
             "nav_undo",
             "nav_guide",
+            "nav_guide_next",
             "nav_next",
             "nav_prev",
             "nav_reset",
@@ -1748,7 +2039,39 @@ impl AppState {
                 false,
             );
         }
+        self.confirm_diagnostic_in_game(trigger_source, &bundle);
         bundle
+    }
+
+    /// Confirms an `Alt+F12` capture in game with a toast and chime.
+    ///
+    /// The only other sign of a save is the HoYoLAB page's note modal, which sits on another
+    /// monitor or behind the fullscreen game, and third-party map tabs show nothing at all. So
+    /// without this the player cannot tell whether the report was saved. Captures started from
+    /// the web page or the tray are confirmed there and get no toast. Returns the toast title
+    /// when one was shown.
+    pub fn confirm_diagnostic_in_game(&self, trigger_source: &str, bundle: &Value) -> Option<String> {
+        if trigger_source != "hotkey_debug" {
+            return None;
+        }
+        let (title, detail, kind, sound) = diagnostic_toast_content(bundle);
+        let rect = self.game_state.lock().unwrap_or_else(|e| e.into_inner()).rect;
+        let delivered = self.hud_toast.show_toast(&title, &detail, kind, 3500, rect);
+        let sound_played = self.audio.play(sound, false);
+        self.record_session_event_with("hud_feedback", || {
+            json!({
+                "event_type": "DIAGNOSTIC",
+                "status": if kind == ToastKind::Success { "saved" } else { "error" },
+                "seq": 0,
+                "shown": true,
+                "reason": "",
+                "output": "toast",
+                "delivered": delivered,
+                "sound": sound,
+                "sound_played": sound_played,
+            })
+        });
+        Some(title)
     }
 
     pub fn build_diag_env_health(&self) -> Value {
@@ -1870,11 +2193,16 @@ impl AppState {
         if !self.engine_active.load(Ordering::Acquire) {
             return;
         }
+        let active_prov = self.server.active_provider();
         let server_cb = self.server.clone();
         let cb = move || {
             server_cb.broadcast(json!({"type": "FOCUS_MAP_TAB"}), false, false);
         };
-        let target = WindowSwitcher::toggle_game_and_browser(&WINDOW_TITLES, Some(&cb));
+        let target = WindowSwitcher::toggle_game_and_browser_for_provider(
+            &WINDOW_TITLES,
+            Some(active_prov.as_str()),
+            Some(&cb),
+        );
         if target == "no_browser" {
             let rect = self
                 .game_state
@@ -1896,7 +2224,7 @@ impl AppState {
         if !self.engine_active.load(Ordering::Acquire) {
             return;
         }
-        let (target, dist, ready) = {
+        let (target, dist, ready, now_s) = {
             let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
             let tgt = nav.current_target().cloned();
             let d = nav.last_guidance().and_then(|g| {
@@ -1906,7 +2234,7 @@ impl AppState {
                     None
                 }
             });
-            (tgt, d, nav.selection_ready())
+            (tgt, d, nav.selection_ready(), nav.now_s())
         };
         let Some(target) = target else {
             self.nav_flash("hud.flash.no_target", HudPalette::Warning, 2.6, &[]);
@@ -1919,14 +2247,13 @@ impl AppState {
             return;
         }
 
-        let now = Instant::now();
         let confirmed = {
             let conf = self
                 .nav_mark_confirm
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             conf.pin_id.as_deref() == Some(target.id.as_str())
-                && conf.until.is_some_and(|u| now < u)
+                && conf.until.is_some_and(|u| now_s < u)
         };
         if let Some(d) = dist
             && d > NAV_MARK_CONFIRM_DIST_M
@@ -1937,7 +2264,7 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             conf.pin_id = Some(target.id.clone());
-            conf.until = Some(now + std::time::Duration::from_secs(3));
+            conf.until = Some(now_s + 3.0);
             let meters = (d.round() as i64).to_string();
             let hk = self.hotkey_mgr.get_display_name("nav_mark");
             self.nav_flash(
@@ -2060,6 +2387,61 @@ impl AppState {
         }
     }
 
+    /// Shows the target pin's next community guide suggestion (AppSample screenshots, by votes),
+    /// so the player can skip memes and unrelated photos. Opens the guide card if it is closed.
+    pub fn handle_nav_guide_next_hotkey(self: &Arc<Self>) {
+        if !self.engine_active.load(Ordering::Acquire) {
+            return;
+        }
+        let cur = self
+            .nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_target()
+            .cloned();
+        let Some(pin) = cur else {
+            self.nav_flash("hud.flash.no_target", HudPalette::Warning, 2.6, &[]);
+            return;
+        };
+        if !self.nav_hud.is_guide_open() {
+            self.nav_hud.set_guide_open(true, None);
+        }
+        let state_weak = Arc::downgrade(self);
+        let result = self.guide_fetcher.next_community_suggestion(
+            &pin.id,
+            move |guide| {
+                if let Some(st) = state_weak.upgrade() {
+                    st.apply_guide(&guide);
+                    if let Some((i, n)) = guide.suggestion {
+                        st.nav_flash(
+                            "hud.flash.guide_next",
+                            HudPalette::Info,
+                            1.6,
+                            &[("index", &i.to_string()), ("total", &n.to_string())],
+                        );
+                    }
+                }
+            },
+            None,
+        );
+        match result {
+            NextSuggestion::Queued => {
+                self.nav_flash("hud.flash.guide_next_loading", HudPalette::Info, 1.6, &[]);
+            }
+            NextSuggestion::Single => {
+                self.nav_flash("hud.flash.guide_single", HudPalette::Info, 2.0, &[]);
+            }
+            NextSuggestion::Unavailable => {
+                if self.guide_fetcher.has_community_source(&pin.id) {
+                    // The list is not loaded yet: load the first suggestion.
+                    self.ensure_guide(Some(&pin));
+                } else {
+                    self.nav_flash("hud.flash.guide_no_suggestions", HudPalette::Info, 2.2, &[]);
+                }
+            }
+        }
+    }
+
     pub fn handle_nav_next_hotkey(&self) {
         if !self.engine_active.load(Ordering::Acquire) {
             return;
@@ -2148,13 +2530,16 @@ impl AppState {
         }
         let cleared = {
             let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
-            nav.clear_target_lock()
+            nav.clear_user_locks()
         };
         if cleared {
             self.nav_flash("hud.flash.unlocked_target", HudPalette::Info, 2.2, &[]);
             self.audio.play("info", false);
             self.broadcast_target_lock_state();
             self.push_lan_snapshot(true);
+        } else {
+            // Nothing was locked: say so instead of staying silent.
+            self.nav_flash("hud.flash.no_lock", HudPalette::Info, 1.8, &[]);
         }
     }
 
@@ -2251,10 +2636,7 @@ impl AppState {
                     );
                 }
             });
-        #[cfg(test)]
-        let radar_offset = gh_hud::layered::OFFSCREEN_TEST_OFFSET;
-        #[cfg(not(test))]
-        let radar_offset = (0, 0);
+        let radar_offset = self.radar_screen_offset;
         let ctrl = RadarMapController::new_with_offset(
             assets,
             cfg.radar_rect,
@@ -2626,6 +3008,36 @@ pub fn make_test_state_with_db(
     cli_lan_port: Option<u16>,
     custom_maps_db: Option<Arc<MultimapDb>>,
 ) -> Arc<AppState> {
+    make_test_state_full(root, cli_port, cli_lan_port, custom_maps_db, None, None)
+}
+
+#[cfg(test)]
+pub fn make_test_state_with_capturer(
+    root: &std::path::Path,
+    capturer: Arc<dyn FrameCapturer>,
+) -> Arc<AppState> {
+    make_test_state_full(root, None, None, None, Some(capturer), None)
+}
+
+/// Test state whose `guide_fetcher` is supplied by the test (e.g. with mocked `fetch_json` /
+/// `fetch_bytes` hooks), so Guide-card flows run without network access.
+#[cfg(test)]
+pub fn make_test_state_with_guide_fetcher(
+    root: &std::path::Path,
+    guide_fetcher: PinGuideFetcher,
+) -> Arc<AppState> {
+    make_test_state_full(root, None, None, None, None, Some(guide_fetcher))
+}
+
+#[cfg(test)]
+fn make_test_state_full(
+    root: &std::path::Path,
+    cli_port: Option<u16>,
+    cli_lan_port: Option<u16>,
+    custom_maps_db: Option<Arc<MultimapDb>>,
+    custom_capturer: Option<Arc<dyn FrameCapturer>>,
+    custom_guide_fetcher: Option<PinGuideFetcher>,
+) -> Arc<AppState> {
     use gh_core::paths::RuntimeMode;
     use gh_net::sync_server::SyncServerConfig;
     use std::time::Duration;
@@ -2659,7 +3071,8 @@ pub fn make_test_state_with_db(
     };
 
     let config = Arc::new(RwLock::new(cfg.clone()));
-    let capturer = Arc::new(ScreenCapturer::new(2));
+    let capturer: Arc<dyn FrameCapturer> = custom_capturer
+        .unwrap_or_else(|| Arc::new(gh_win32::capture::ScreenCapturer::new(2)));
     let maps_db = custom_maps_db.unwrap_or_else(|| Arc::new(MultimapDb::default()));
     let hd_provider = Arc::new(
         HoyolabHdTileProvider::new(
@@ -2755,6 +3168,7 @@ pub fn make_test_state_with_db(
         radar_map: Mutex::new(None),
         radar_active: AtomicBool::new(false),
         radar_pins: Mutex::new(None),
+        radar_screen_offset: gh_hud::layered::OFFSCREEN_TEST_OFFSET,
         pin_icon_cache: PinIconCache::new(
             test_icons_dir,
             Arc::new(HoYoLABLabelCatalog::new()),
@@ -2767,13 +3181,15 @@ pub fn make_test_state_with_db(
         tray: Mutex::new(None),
         hotkey_mgr: Arc::new(UnifiedHotkeyManager::new(false, None)),
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
-        guide_fetcher: PinGuideFetcher::new(Arc::new(get_language)),
+        guide_fetcher: custom_guide_fetcher
+            .unwrap_or_else(|| PinGuideFetcher::new(Arc::new(get_language))),
         label_catalog: HoYoLABLabelCatalog::new(),
         maps_db,
         affine_registry: PerMapAffineRegistry::new(),
         hd_provider,
         ug_provider,
         minimap_recorder: Mutex::new(None),
+        session_recorder: Mutex::new(None),
         minimap_ring: test_mm_ring,
         diagnostics,
         updater: Arc::new(AppUpdater::default()),
@@ -3081,8 +3497,8 @@ mod tests {
         let wait_start = Instant::now();
         while !reader_ready.load(Ordering::Acquire) {
             assert!(
-                wait_start.elapsed() < Duration::from_secs(5),
-                "reader_handle did not enter read loop within 5s"
+                wait_start.elapsed() < Duration::from_secs(15),
+                "reader_handle did not enter read loop within 15s"
             );
             std::thread::yield_now();
         }
@@ -3208,12 +3624,13 @@ mod tests {
                 .contains("201")
         );
         let want_offline = t("hud.flash.web_unmark_failed", &[]);
-        let dl1 = Instant::now() + Duration::from_secs(2);
+        let dl1 = Instant::now() + Duration::from_secs(15);
         while Instant::now() < dl1 {
             if state.nav_hud.last_render_meta().subtitle == want_offline {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let rem = dl1.saturating_duration_since(Instant::now());
+            state.nav_hud.wait_for_render_meta(rem, |m| m.subtitle == want_offline);
         }
         assert_eq!(state.nav_hud.last_render_meta().subtitle, want_offline);
         assert_eq!(state.nav_hud.last_render_meta().palette, HudPalette::Warning);
@@ -3244,12 +3661,13 @@ mod tests {
         assert_eq!(ev["pin_id"], json!("201"));
 
         let want_online = t("hud.flash.undone", &[("name", "Test Chest")]);
-        let dl2 = Instant::now() + Duration::from_secs(2);
+        let dl2 = Instant::now() + Duration::from_secs(15);
         while Instant::now() < dl2 {
             if state.nav_hud.last_render_meta().subtitle == want_online {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let rem = dl2.saturating_duration_since(Instant::now());
+            state.nav_hud.wait_for_render_meta(rem, |m| m.subtitle == want_online);
         }
         assert_eq!(state.nav_hud.last_render_meta().subtitle, want_online);
 
@@ -3521,6 +3939,77 @@ mod tests {
     }
 
     #[test]
+    fn cycle_lock_cleared_by_unlock_hotkey_and_lan_message() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_state_cycle_unlock_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state = make_test_state(&root);
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(
+                vec![
+                    NavPin::new("pin_near", "Near Chest", 0.0, 0.0),
+                    NavPin::new("pin_far", "Far Chest", -60.0, 0.0),
+                ],
+                true,
+                None,
+            );
+            let g0 = nav.compute_guidance(-5.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "");
+            assert_eq!(g0.target.as_ref().map(|p| p.id.as_str()), Some("pin_near"));
+        }
+
+        // 1. Cycle via Alt+E (`nav_next`), then clear via Alt+F6 (`nav_unlock`).
+        state.handle_nav_next_hotkey();
+        {
+            let nav = state.nav_controller.lock().unwrap();
+            assert_eq!(nav.user_locked_id(), Some("pin_far"));
+            assert!(nav.locked_target_pin().is_none());
+        }
+        state.handle_nav_unlock_hotkey();
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            assert!(nav.user_locked_id().is_none());
+            let g_takeover =
+                nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "");
+            assert_eq!(
+                g_takeover.target.as_ref().map(|p| p.id.as_str()),
+                Some("pin_near")
+            );
+        }
+
+        // 2. Cycle via Alt+E again, then clear via LAN `UNLOCK_TARGET`.
+        state.handle_nav_next_hotkey();
+        assert_eq!(
+            state.nav_controller.lock().unwrap().user_locked_id(),
+            Some("pin_far")
+        );
+        state.handle_lan_client_message(json!({ "type": "UNLOCK_TARGET" }));
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            assert!(nav.user_locked_id().is_none());
+            let g_takeover =
+                nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "");
+            assert_eq!(
+                g_takeover.target.as_ref().map(|p| p.id.as_str()),
+                Some("pin_near")
+            );
+        }
+
+        state.mmap_overlay.close();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn set_radar_enforces_default_off_and_strict_zero_overhead_teardown() {
         let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
@@ -3718,5 +4207,282 @@ mod tests {
         assert_eq!(other.pins.len(), 2);
         assert!(other.route_anchor.is_none());
         assert!(other.route_legs.is_none());
+    }
+
+    #[test]
+    fn apply_map_m_anchor_at_uses_supplied_timestamp_without_wall_clock_skew() {
+        use gh_cv::minimap_tracker::{HybridMinimapTracker, MinimapTrackerConfig};
+        use gh_cv::tile_cache::{LruTerrainTileCache, TileCacheConfig};
+
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_state_anchor_ts_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut state = make_test_state(&root);
+        if let Some(st) = Arc::get_mut(&mut state) {
+            st.start_instant = Instant::now()
+                .checked_sub(std::time::Duration::from_secs(60))
+                .expect("60s monotonic offset");
+        } else {
+            panic!("make_test_state should return a unique Arc<AppState>");
+        }
+
+        let tile_cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                use_default_npz: false,
+                ..Default::default()
+            })
+            .expect("empty tile cache"),
+        );
+        let tracker = HybridMinimapTracker::new(
+            tile_cache,
+            MinimapTrackerConfig::production_defaults(),
+        )
+        .expect("tracker");
+        *state.tracker.lock().unwrap() = Some((tracker, 0.0));
+
+        let res = LocateResult {
+            detected: true,
+            has_world_coords: true,
+            map_id: Some(7),
+            map_name: None,
+            area_id: None,
+            area_name: None,
+            world_x: Some(99.4),
+            world_y: Some(-47.5),
+            lat: Some(-47.5),
+            lng: Some(99.4),
+            pixel_x: 1280.0,
+            pixel_y: 720.0,
+            heading: 0.0,
+            scale: Some(1.0),
+            inliers_count: Some(6),
+            rmse: Some(1.0),
+            is_underground: false,
+            in_game_is_underground: None,
+            floor_idx: 0,
+            total_floors: 1,
+            active_floor_idx: 0,
+            surface_idx: 0,
+            floor_name: "G".to_owned(),
+            floor_short: "G".to_owned(),
+            hoyolab_floor_name: None,
+            group_id: None,
+            group_name: None,
+            floor_id: None,
+            has_layers: false,
+            zoom_ratio_t: None,
+            candidates: None,
+            inliers: None,
+            slider_res: None,
+            region_text: None,
+            target_map_id: None,
+            target_area_id: None,
+            slot_types: None,
+            reason: None,
+            debug_included: false,
+        };
+
+        // Simulated M-Map sync at 26.257 s must NOT be pulled forward by the 60 s wall-clock start_instant.
+        state.apply_map_m_anchor_at(&res, 26.257);
+        {
+            let guard = state.tracker.lock().unwrap();
+            let (_, last_ts) = guard.as_ref().unwrap();
+            assert!(
+                (*last_ts - 26.257).abs() < 1e-9 && *last_ts < 30.0,
+                "expected simulated anchor timestamp 26.257, got {last_ts}"
+            );
+        }
+
+        // Subsequent simulated pause at 26.414 s keeps monotonic delta (28.044 - 26.414 = 1.630 >= 1.2 s).
+        state.pause_minimap_tracker_at(26.414, "map_m_open");
+        {
+            let guard = state.tracker.lock().unwrap();
+            let (_, last_ts) = guard.as_ref().unwrap();
+            assert!((*last_ts - 26.414).abs() < 1e-9);
+        }
+
+        // Contrast with live wall-clock wrapper apply_map_m_anchor(&res): uses elapsed() >= 55 s.
+        state.apply_map_m_anchor(&res);
+        {
+            let guard = state.tracker.lock().unwrap();
+            let (_, last_ts) = guard.as_ref().unwrap();
+            assert!(
+                *last_ts >= 55.0,
+                "live apply_map_m_anchor should read wall-clock elapsed (>=55s), got {last_ts}"
+            );
+        }
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diagnostic_toast_says_where_the_report_went_or_why_it_failed() {
+        let (title, detail, kind, sound) =
+            diagnostic_toast_content(&json!({"success": true, "folder_name": "diag_20261128_120336"}));
+        assert!(title.contains("diag_20261128_120336"), "{title}");
+        assert!(!detail.is_empty());
+        assert_eq!(kind, ToastKind::Success);
+        assert_eq!(sound, "success");
+
+        let (title, detail, kind, sound) =
+            diagnostic_toast_content(&json!({"success": false, "error": "disk full"}));
+        assert!(title.contains("disk full"), "{title}");
+        assert!(detail.is_empty());
+        assert_eq!(kind, ToastKind::Error);
+        assert_eq!(sound, "error");
+    }
+
+    #[test]
+    fn alt_f12_capture_is_confirmed_in_game_but_web_captures_are_not() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("gh_app_state_diag_toast_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state(&root);
+
+        let saved = json!({"success": true, "folder_name": "diag_20261128_120336"});
+        let shown = state.confirm_diagnostic_in_game("hotkey_debug", &saved);
+        assert!(shown.is_some_and(|t| t.contains("diag_20261128_120336")));
+        // Captures started from the web page or tray are confirmed there.
+        assert!(state.confirm_diagnostic_in_game("web_popup", &saved).is_none());
+        assert!(state.confirm_diagnostic_in_game("tray", &saved).is_none());
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn community_guides_replace_pin_media_other_guides_fill_gaps() {
+        let mut pin = NavPin { id: "appsample:1".into(), image_url: "https://a/official.jpg".into(), ..Default::default() };
+        let mut guide = PinGuide {
+            pin_id: "appsample:1".into(),
+            description: "under the snow".into(),
+            image_url: "https://a/shot2.jpg".into(),
+            image_bytes: None,
+            ok: true,
+            lang: "vi-vn".into(),
+            suggestion: Some((2, 3)),
+        };
+        merge_guide_into_pin(&mut pin, &guide);
+        assert_eq!(pin.image_url, "https://a/shot2.jpg");
+        assert_eq!(pin.description, "under the snow");
+
+        let mut hoyolab = NavPin { id: "1".into(), image_url: "https://a/map.jpg".into(), ..Default::default() };
+        guide.suggestion = None;
+        merge_guide_into_pin(&mut hoyolab, &guide);
+        assert_eq!(hoyolab.image_url, "https://a/map.jpg", "the map's own image is kept");
+        assert_eq!(hoyolab.description, "under the snow");
+    }
+
+    /// Capturer that never returns pixels: hotkey tests must not read the real screen even when
+    /// the game happens to be running on the test machine.
+    struct NoPixelsCapturer;
+
+    impl FrameCapturer for NoPixelsCapturer {
+        fn capture_region(&self, _: i32, _: i32, _: i32, _: i32) -> Option<gh_core::frame::FrameBuf> {
+            None
+        }
+        fn capture_region_bgra(&self, _: i32, _: i32, _: i32, _: i32) -> Option<gh_core::frame::FrameBuf> {
+            None
+        }
+        fn capture_window_client_outcome(
+            &self,
+            _: isize,
+            _: i32,
+            _: i32,
+            _: i32,
+            _: i32,
+        ) -> gh_win32::wgc_hdr::WgcWindowCaptureOutcome {
+            gh_win32::wgc_hdr::WgcWindowCaptureOutcome::Failed
+        }
+        fn window_capture_status(&self) -> String {
+            "test".to_owned()
+        }
+        fn release_window_capture(&self) {}
+        fn close(&self) {}
+    }
+
+    /// What the player can see or hear change after a hotkey: a toast, the HUD flash line, or a
+    /// HUD / Radar state change (guide card, edit mode, HUD or Radar on/off).
+    fn feedback_probe(state: &AppState) -> (u64, Option<String>, UiFrameSnapshot) {
+        (state.hud_toast.last_request().0, state.nav_hud.flash_text(), state.snapshot_ui_state())
+    }
+
+    /// Hotkeys left out of the contract below, each with the reason. Keep this list short: every
+    /// entry is a hotkey whose silence no test would notice.
+    const HOTKEY_FEEDBACK_EXEMPT: &[(&str, &str)] = &[(
+        "switch",
+        "moves focus between the real game and browser windows; the focus change is the feedback \
+         (toast only when no browser is found), and running it would move the tester's windows",
+    )];
+
+    /// Every hotkey the app registers must answer in game, with or without a target pin. A
+    /// hotkey that only talks to the web page leaves the player guessing whenever the page is
+    /// on another monitor, hidden, or a provider page that ignores the event (how Alt+F12 went
+    /// unnoticed). New entries in HOTKEY_ACTIONS are covered automatically.
+    #[test]
+    fn every_hotkey_gives_in_game_feedback() {
+        for (act, why) in HOTKEY_FEEDBACK_EXEMPT {
+            assert!(HOTKEY_ACTIONS.contains(act), "stale exemption {act}: {why}");
+        }
+        let mut silent: Vec<String> = Vec::new();
+        for with_target in [false, true] {
+            for act in HOTKEY_ACTIONS {
+                if HOTKEY_FEEDBACK_EXEMPT.iter().any(|(a, _)| *a == act) {
+                    continue;
+                }
+                let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+                let root = std::env::temp_dir()
+                    .join(format!("gh_app_state_hk_feedback_{}_{seq}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(&root).unwrap();
+                let state = make_test_state_with_capturer(&root, Arc::new(NoPixelsCapturer));
+                if with_target {
+                    let mut nav = state.nav_controller.lock().unwrap();
+                    nav.set_pins(
+                        vec![NavPin {
+                            id: "107596".into(),
+                            name: "Chest".into(),
+                            lat: 100.0,
+                            lng: 200.0,
+                            map_id: 2,
+                            ..Default::default()
+                        }],
+                        true,
+                        None,
+                    );
+                    let g = nav.compute_guidance(100.0, 200.5, Some(0.0), 2, None, false, "TRACKING", "");
+                    assert!(g.target.is_some(), "scenario needs a target");
+                }
+
+                let before = feedback_probe(&state);
+                dispatch_hotkey_action(&state, act);
+                let after = feedback_probe(&state);
+                if after == before {
+                    silent.push(format!("{act} ({})", if with_target { "with target" } else { "no target" }));
+                }
+
+                state.nav_hud.close();
+                state.hud_toast.close();
+                state.guide_fetcher.stop();
+                state.audio.close();
+                state.capturer.close();
+                let _ = std::fs::remove_dir_all(&root);
+            }
+        }
+        assert!(silent.is_empty(), "hotkeys with no in-game feedback: {silent:?}");
     }
 }

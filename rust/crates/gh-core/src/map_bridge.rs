@@ -3758,6 +3758,19 @@ pub fn execute_cross_map_export(
     };
 
     let Some(affine) = affine else {
+        // Appsample v5 has calibrated multi-affine regional seeds (Teyvat Mainland/Inazuma/Nod-Krai
+        // + all 6 permanent sub-maps), so export succeeds cleanly even without an explicit affine.
+        if format == ExportFormat::Appsample {
+            return crate::cross_map_import::export_hoyolab_to_appsample_v5(
+                &source_pins,
+                if raw_targets.is_null() {
+                    None
+                } else {
+                    Some(raw_targets)
+                },
+                map_id,
+            );
+        }
         return Ok(json!({
             "ok": false,
             "format": format_str,
@@ -3842,15 +3855,1332 @@ pub fn execute_cross_map_export(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Live Multi-Provider Piecewise Coordinate Transform & Auto-Calibration
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpatialBbox {
+    pub min_x: f64,
+    pub max_x: f64,
+    pub min_y: f64,
+    pub max_y: f64,
+}
+
+impl SpatialBbox {
+    pub fn from_points(pts: &[(f64, f64)]) -> Option<Self> {
+        let first = *pts.first()?;
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (first.0, first.0, first.1, first.1);
+        for &(x, y) in pts.iter().skip(1) {
+            if x < min_x {
+                min_x = x;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y < min_y {
+                min_y = y;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+        }
+        Some(Self {
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        })
+    }
+
+    pub fn contains(&self, x: f64, y: f64, pad_x: f64, pad_y: f64) -> bool {
+        x >= self.min_x - pad_x
+            && x <= self.max_x + pad_x
+            && y >= self.min_y - pad_y
+            && y <= self.max_y + pad_y
+    }
+
+    pub fn distance_sq(&self, x: f64, y: f64) -> f64 {
+        let dx = if x < self.min_x {
+            self.min_x - x
+        } else if x > self.max_x {
+            x - self.max_x
+        } else {
+            0.0
+        };
+        let dy = if y < self.min_y {
+            self.min_y - y
+        } else if y > self.max_y {
+            y - self.max_y
+        } else {
+            0.0
+        };
+        dx * dx + dy * dy
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZoneAffine {
+    pub id: String,
+    pub canonical_bbox: SpatialBbox,
+    pub provider_bbox: SpatialBbox,
+    pub affine: AxisAffine,
+}
+
+/// Bidirectional transform between Canonical Internal CRS (HoYoLAB World Coordinates)
+/// and an external map provider's coordinate space, supporting per-region piecewise
+/// shifts (e.g. AppSample shifting Inazuma and Easybreeze Resort closer to the mainland)
+/// and swapped Leaflet axes (e.g. Kongying v3 mapping `lat = +X East, lng = +Y South`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PiecewiseMapTransform {
+    pub provider: String,
+    pub map_id: i64,
+    #[serde(default)]
+    pub swap_lat_lng: bool,
+    pub base: AxisAffine,
+    #[serde(default)]
+    pub zones: Vec<ZoneAffine>,
+    #[serde(default)]
+    pub matched_anchors: usize,
+    #[serde(default)]
+    pub total_canonical_anchors: usize,
+    #[serde(default)]
+    pub rmse_canonical: f64,
+    #[serde(default)]
+    pub source: String,
+}
+
+impl PiecewiseMapTransform {
+    /// Projects Canonical `(cx, cy)` (`lng = cx`, `lat = cy`) -> Provider `(px, py)`.
+    pub fn forward(&self, cx: f64, cy: f64) -> (f64, f64) {
+        let pad = 350.0;
+        let mut best_zone: Option<(&ZoneAffine, f64)> = None;
+        for z in &self.zones {
+            if z.canonical_bbox.contains(cx, cy, pad, pad) {
+                let d2 = z.canonical_bbox.distance_sq(cx, cy);
+                if best_zone.is_none_or(|(_, bd)| d2 < bd) {
+                    best_zone = Some((z, d2));
+                }
+            }
+        }
+        if let Some((zone, _)) = best_zone {
+            return zone.affine.transform(cx, cy);
+        }
+        self.base.transform(cx, cy)
+    }
+
+    /// Projects Provider `(px, py)` -> Canonical `(cx, cy)`.
+    pub fn inverse(&self, px: f64, py: f64) -> CoreResult<(f64, f64)> {
+        let pad_x = 350.0 * self.base.ax.abs();
+        let pad_y = 350.0 * self.base.cy.abs();
+        let mut best_zone: Option<(&ZoneAffine, f64)> = None;
+        for z in &self.zones {
+            if z.provider_bbox.contains(px, py, pad_x, pad_y) {
+                let d2 = z.provider_bbox.distance_sq(px, py);
+                if best_zone.is_none_or(|(_, bd)| d2 < bd) {
+                    best_zone = Some((z, d2));
+                }
+            }
+        }
+        if let Some((zone, _)) = best_zone {
+            return Ok(zone.affine.inverse()?.transform(px, py));
+        }
+        Ok(self.base.inverse()?.transform(px, py))
+    }
+
+    /// Converts Canonical `(cx, cy)` into Leaflet `(lat, lng)` respecting `swap_lat_lng`.
+    pub fn to_leaflet_latlng(&self, cx: f64, cy: f64) -> (f64, f64) {
+        let (px, py) = self.forward(cx, cy);
+        if self.swap_lat_lng {
+            (px, py)
+        } else {
+            (py, px)
+        }
+    }
+
+    /// Converts Leaflet `(lat, lng)` into Canonical `(cx, cy)` respecting `swap_lat_lng`.
+    pub fn from_leaflet_latlng(&self, lat: f64, lng: f64) -> CoreResult<(f64, f64)> {
+        let (px, py) = if self.swap_lat_lng {
+            (lat, lng)
+        } else {
+            (lng, lat)
+        };
+        self.inverse(px, py)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CanonicalAnchor {
+    pub x: f64,
+    pub y: f64,
+    pub label_id: i32,
+    pub area_id: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderAnchor {
+    pub x: f64,
+    pub y: f64,
+    pub is_statue: bool,
+}
+
+fn make_seed_affine(
+    ax: f64,
+    bx: f64,
+    cy: f64,
+    dy: f64,
+    map_id: i64,
+    source: &str,
+) -> AxisAffine {
+    AxisAffine {
+        ax,
+        bx,
+        cy,
+        dy,
+        map_id: Some(map_id),
+        rmse: 0.0,
+        max_residual: 0.0,
+        anchor_count: 0,
+        source: source.to_owned(),
+    }
+}
+
+/// Returns empirically verified default [`PiecewiseMapTransform`] seeds for live
+/// multi-provider sync (used as zero-latency initial fallback before runtime
+/// auto-calibration runs against the page's live waypoints).
+pub fn provider_default_transform(provider: &str, map_id: i64) -> Option<PiecewiseMapTransform> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "hoyolab" | "miyoushe" => Some(PiecewiseMapTransform {
+            provider: provider.trim().to_ascii_lowercase(),
+            map_id,
+            swap_lat_lng: false,
+            base: make_seed_affine(1.0, 0.0, 1.0, 0.0, map_id, "identity"),
+            zones: Vec::new(),
+            matched_anchors: 0,
+            total_canonical_anchors: 0,
+            rmse_canonical: 0.0,
+            source: "identity".to_owned(),
+        }),
+        "kongying" => match map_id {
+            2 => Some(PiecewiseMapTransform {
+                provider: "kongying".to_owned(),
+                map_id: 2,
+                swap_lat_lng: true,
+                base: make_seed_affine(
+                    1.335301544,
+                    1527.748294,
+                    1.335165651,
+                    -3931.249166,
+                    2,
+                    "seed_kongying_twt702",
+                ),
+                zones: Vec::new(),
+                matched_anchors: 0,
+                total_canonical_anchors: 0,
+                rmse_canonical: 0.0,
+                source: "seed_kongying_twt702".to_owned(),
+            }),
+            _ => None,
+        },
+        "appsample" => match map_id {
+            2 => {
+                let sx = 8.58624949353e-5;
+                let sy = -8.58625216451e-5;
+                let base = make_seed_affine(
+                    sx,
+                    0.522689857989,
+                    sy,
+                    0.199458672905,
+                    2,
+                    "seed_appsample_v72_m2",
+                );
+                let inazuma = ZoneAffine {
+                    id: "area_3".to_owned(),
+                    canonical_bbox: SpatialBbox {
+                        min_x: -169.0,
+                        max_x: 3840.0,
+                        min_y: 4087.0,
+                        max_y: 9019.2,
+                    },
+                    provider_bbox: SpatialBbox {
+                        min_x: sx * -169.0 + 0.3334857058,
+                        max_x: sx * 3840.0 + 0.3334857058,
+                        min_y: sy * 9019.2 + 0.1994622811,
+                        max_y: sy * 4087.0 + 0.1994622811,
+                    },
+                    affine: make_seed_affine(
+                        sx,
+                        0.3334857058,
+                        sy,
+                        0.1994622811,
+                        2,
+                        "seed_appsample_v72_inazuma",
+                    ),
+                };
+                let easybreeze = ZoneAffine {
+                    id: "area_11_west".to_owned(),
+                    canonical_bbox: SpatialBbox {
+                        min_x: -15949.9,
+                        max_x: -14339.4,
+                        min_y: 695.5,
+                        max_y: 2662.2,
+                    },
+                    provider_bbox: SpatialBbox {
+                        min_x: sx * -15949.9 + 0.6943898695,
+                        max_x: sx * -14339.4 + 0.6943898695,
+                        min_y: sy * 2662.2 + 0.1994580854,
+                        max_y: sy * 695.5 + 0.1994580854,
+                    },
+                    affine: make_seed_affine(
+                        sx,
+                        0.6943898695,
+                        sy,
+                        0.1994580854,
+                        2,
+                        "seed_appsample_v72_easybreeze",
+                    ),
+                };
+                Some(PiecewiseMapTransform {
+                    provider: "appsample".to_owned(),
+                    map_id: 2,
+                    swap_lat_lng: false,
+                    base,
+                    zones: vec![inazuma, easybreeze],
+                    matched_anchors: 0,
+                    total_canonical_anchors: 0,
+                    rmse_canonical: 0.0,
+                    source: "seed_appsample_v72".to_owned(),
+                })
+            }
+            7 => Some(PiecewiseMapTransform {
+                provider: "appsample".to_owned(),
+                map_id: 7,
+                swap_lat_lng: false,
+                base: make_seed_affine(
+                    0.0003425009681,
+                    -0.06889919302,
+                    -0.0003424994737,
+                    0.09208809008,
+                    7,
+                    "seed_appsample_v72_m7",
+                ),
+                zones: Vec::new(),
+                matched_anchors: 0,
+                total_canonical_anchors: 0,
+                rmse_canonical: 0.0,
+                source: "seed_appsample_v72".to_owned(),
+            }),
+            9 => Some(PiecewiseMapTransform {
+                provider: "appsample".to_owned(),
+                map_id: 9,
+                swap_lat_lng: false,
+                base: make_seed_affine(
+                    0.0006849998113,
+                    0.1389419667,
+                    -0.0006849998961,
+                    -0.007533606738,
+                    9,
+                    "seed_appsample_v72_m9",
+                ),
+                zones: Vec::new(),
+                matched_anchors: 0,
+                total_canonical_anchors: 0,
+                rmse_canonical: 0.0,
+                source: "seed_appsample_v72".to_owned(),
+            }),
+            34 => Some(PiecewiseMapTransform {
+                provider: "appsample".to_owned(),
+                map_id: 34,
+                swap_lat_lng: false,
+                base: make_seed_affine(
+                    0.0003433756412,
+                    0.03262133342,
+                    -0.000343387891,
+                    -0.03090441433,
+                    34,
+                    "seed_appsample_v72_m34",
+                ),
+                zones: Vec::new(),
+                matched_anchors: 0,
+                total_canonical_anchors: 0,
+                rmse_canonical: 0.0,
+                source: "seed_appsample_v72".to_owned(),
+            }),
+            36 => Some(PiecewiseMapTransform {
+                provider: "appsample".to_owned(),
+                map_id: 36,
+                swap_lat_lng: false,
+                base: make_seed_affine(
+                    0.0005150052408,
+                    0.0,
+                    -0.0005150024515,
+                    0.0,
+                    36,
+                    "seed_appsample_v72_m36",
+                ),
+                zones: Vec::new(),
+                matched_anchors: 0,
+                total_canonical_anchors: 0,
+                rmse_canonical: 0.0,
+                source: "seed_appsample_v72".to_owned(),
+            }),
+            37 => Some(PiecewiseMapTransform {
+                provider: "appsample".to_owned(),
+                map_id: 37,
+                swap_lat_lng: false,
+                base: make_seed_affine(
+                    0.0003430005951,
+                    -0.00411639969,
+                    -0.0003429997946,
+                    0.04287577188,
+                    37,
+                    "seed_appsample_v72_m37",
+                ),
+                zones: Vec::new(),
+                matched_anchors: 0,
+                total_canonical_anchors: 0,
+                rmse_canonical: 0.0,
+                source: "seed_appsample_v72".to_owned(),
+            }),
+            40 => Some(PiecewiseMapTransform {
+                provider: "appsample".to_owned(),
+                map_id: 40,
+                swap_lat_lng: false,
+                base: make_seed_affine(
+                    0.0001495201733,
+                    -0.3464388249,
+                    -0.0001495198016,
+                    0.0001504959339,
+                    40,
+                    "seed_appsample_v72_m40",
+                ),
+                zones: Vec::new(),
+                matched_anchors: 0,
+                total_canonical_anchors: 0,
+                rmse_canonical: 0.0,
+                source: "seed_appsample_v72".to_owned(),
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Zero-seed robust multi-cluster RANSAC + per-area piecewise zone discovery between
+/// canonical HoYoLAB landmarks (`multimap_v4.json`) and live provider waypoints.
+pub fn calibrate_piecewise_from_anchors(
+    provider: &str,
+    map_id: i64,
+    canonical_anchors: &[CanonicalAnchor],
+    provider_anchors: &[ProviderAnchor],
+    expected_y_flip: Option<bool>,
+    swap_lat_lng: bool,
+    seed_override: Option<&PiecewiseMapTransform>,
+) -> CoreResult<PiecewiseMapTransform> {
+    let prov = provider.trim().to_ascii_lowercase();
+    if canonical_anchors.len() < 3 || provider_anchors.len() < 3 {
+        if let Some(seed) = seed_override
+            .cloned()
+            .or_else(|| provider_default_transform(&prov, map_id))
+        {
+            return Ok(seed);
+        }
+        return Err(CoreError::InvalidArgument(format!(
+            "Need at least 3 canonical ({}) and provider ({}) anchors for {prov} map {map_id}",
+            canonical_anchors.len(),
+            provider_anchors.len()
+        )));
+    }
+
+    // 1. Evaluate seed hypothesis first if available (handles single-area partial loads cleanly).
+    let mut best_hyp: Option<(usize, f64, f64, f64, f64)> = None;
+    let eval_hyp = |sx: f64, bx: f64, sy: f64, dy: f64, thresh: f64| -> usize {
+        if !sx.is_finite() || !sy.is_finite() || sx.abs() < 1e-10 || sy.abs() < 1e-10 {
+            return 0;
+        }
+        let inv_sx = 1.0 / sx.abs();
+        let inv_sy = 1.0 / sy.abs();
+        let mut count = 0usize;
+        for p in provider_anchors {
+            let mut min_err = f64::INFINITY;
+            for c in canonical_anchors {
+                let ex = (p.x - (sx * c.x + bx)) * inv_sx;
+                let ey = (p.y - (sy * c.y + dy)) * inv_sy;
+                let err = ex.hypot(ey);
+                if err < min_err {
+                    min_err = err;
+                }
+            }
+            if min_err < thresh {
+                count += 1;
+            }
+        }
+        count
+    };
+
+    if let Some(seed) = seed_override
+        .cloned()
+        .or_else(|| provider_default_transform(&prov, map_id))
+    {
+        let inl = eval_hyp(seed.base.ax, seed.base.bx, seed.base.cy, seed.base.dy, 60.0);
+        if inl >= 4 {
+            best_hyp = Some((inl, seed.base.ax, seed.base.bx, seed.base.cy, seed.base.dy));
+        }
+    }
+
+    // 2. Pair-voting RANSAC on Statues (label_id == 2) first, falling back to full anchors
+    //    when fewer than 4 Statues exist on the map (e.g. Chasm / Enkanomiya / partial area).
+    let need_ransac = best_hyp.is_none_or(|(inl, ..)| inl * 2 < provider_anchors.len().min(canonical_anchors.len()));
+    if need_ransac {
+        let can_statues: Vec<&CanonicalAnchor> = canonical_anchors
+            .iter()
+            .filter(|a| a.label_id == 2)
+            .collect();
+        let prv_statues: Vec<&ProviderAnchor> = provider_anchors
+            .iter()
+            .filter(|a| a.is_statue)
+            .collect();
+
+        type Point2Pair = (Vec<(f64, f64)>, Vec<(f64, f64)>);
+        let (src_sub, dst_sub): Point2Pair =
+            if can_statues.len() >= 4 && prv_statues.len() >= 4 && can_statues.len() <= 80 && prv_statues.len() <= 80 {
+                (
+                    can_statues.iter().map(|a| (a.x, a.y)).collect(),
+                    prv_statues.iter().map(|a| (a.x, a.y)).collect(),
+                )
+            } else {
+                // Subsample deterministically to <= 45 points so O(n^2 * m^2) finishes in < 5ms.
+                let step_c = (canonical_anchors.len() / 40).max(1);
+                let step_p = (provider_anchors.len() / 40).max(1);
+                (
+                    canonical_anchors
+                        .iter()
+                        .step_by(step_c)
+                        .take(45)
+                        .map(|a| (a.x, a.y))
+                        .collect(),
+                    provider_anchors
+                        .iter()
+                        .step_by(step_p)
+                        .take(45)
+                        .map(|a| (a.x, a.y))
+                        .collect(),
+                )
+            };
+
+        let target_early = (dst_sub.len().min(src_sub.len()) * 85) / 100;
+        let span_x = src_sub
+            .iter()
+            .map(|p| p.0)
+            .fold(f64::NEG_INFINITY, f64::max)
+            - src_sub.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let span_y = src_sub
+            .iter()
+            .map(|p| p.1)
+            .fold(f64::NEG_INFINITY, f64::max)
+            - src_sub.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let min_dx = (span_x * 0.12).max(120.0);
+        let min_dy = (span_y * 0.12).max(120.0);
+
+        'outer: for i in 0..src_sub.len() {
+            for j in (i + 1)..src_sub.len() {
+                let dx_c = src_sub[j].0 - src_sub[i].0;
+                let dy_c = src_sub[j].1 - src_sub[i].1;
+                if dx_c.abs() < min_dx || dy_c.abs() < min_dy {
+                    continue;
+                }
+                for a in 0..dst_sub.len() {
+                    for b in 0..dst_sub.len() {
+                        if a == b {
+                            continue;
+                        }
+                        let sx = (dst_sub[b].0 - dst_sub[a].0) / dx_c;
+                        let sy = (dst_sub[b].1 - dst_sub[a].1) / dy_c;
+                        if sx <= 1e-10 {
+                            continue;
+                        }
+                        if let Some(flip) = expected_y_flip {
+                            if flip && sy >= -1e-10 {
+                                continue;
+                            }
+                            if !flip && sy <= 1e-10 {
+                                continue;
+                            }
+                        } else if sy.abs() <= 1e-10 {
+                            continue;
+                        }
+                        if ((sx.abs() / sy.abs()) - 1.0).abs() > 0.06 {
+                            continue;
+                        }
+                        let bx = dst_sub[a].0 - sx * src_sub[i].0;
+                        let dy = dst_sub[a].1 - sy * src_sub[i].1;
+                        let inv_sx = 1.0 / sx.abs();
+                        let inv_sy = 1.0 / sy.abs();
+                        let mut inl = 0usize;
+                        for &(px, py) in &dst_sub {
+                            let mut ok = false;
+                            for &(cx, cy) in &src_sub {
+                                let err = ((px - (sx * cx + bx)) * inv_sx)
+                                    .hypot((py - (sy * cy + dy)) * inv_sy);
+                                if err < 45.0 {
+                                    ok = true;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                inl += 1;
+                            }
+                        }
+                        if best_hyp.is_none_or(|(b_inl, ..)| inl > b_inl) {
+                            best_hyp = Some((inl, sx, bx, sy, dy));
+                            if inl >= target_early.max(4) {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((_, mut sx, mut bx, mut sy, mut dy)) = best_hyp else {
+        if let Some(seed) = seed_override
+            .cloned()
+            .or_else(|| provider_default_transform(&prov, map_id))
+        {
+            return Ok(seed);
+        }
+        return Err(CoreError::NotFound(format!(
+            "Auto-calibration found no consistent affine for {prov} map {map_id}"
+        )));
+    };
+
+    // 3. Iterative ICP refinement on all anchors with progressive outlier rejection.
+    const ICP_THRESHOLDS: [f64; 6] = [65.0, 35.0, 15.0, 6.0, 3.0, 3.0];
+    let mut matched_can = Vec::new();
+    let mut prev_matched = 0usize;
+    for &thresh in &ICP_THRESHOLDS {
+        let inv_sx = 1.0 / sx.abs();
+        let inv_sy = 1.0 / sy.abs();
+        let mut round_can = Vec::new();
+        let mut round_prv = Vec::new();
+        for c in canonical_anchors {
+            let pred_x = sx * c.x + bx;
+            let pred_y = sy * c.y + dy;
+            let mut best_j = None;
+            let mut best_err = f64::INFINITY;
+            for (j, p) in provider_anchors.iter().enumerate() {
+                let err = ((p.x - pred_x) * inv_sx).hypot((p.y - pred_y) * inv_sy);
+                if err < best_err {
+                    best_err = err;
+                    best_j = Some(j);
+                }
+            }
+            if let Some(j) = best_j
+                && best_err < thresh
+            {
+                round_can.push((c.x, c.y));
+                round_prv.push((provider_anchors[j].x, provider_anchors[j].y));
+            }
+        }
+        // Keep the tighter pass only if enough consistent anchors survive (protects noisier maps).
+        if round_can.len() < 3 || (thresh <= 6.0 && prev_matched >= 10 && round_can.len() * 2 < prev_matched) {
+            break;
+        }
+        prev_matched = round_can.len();
+        matched_can = round_can;
+        let cx_v: Vec<f64> = matched_can.iter().map(|p| p.0).collect();
+        let cy_v: Vec<f64> = matched_can.iter().map(|p| p.1).collect();
+        let px_v: Vec<f64> = round_prv.iter().map(|p| p.0).collect();
+        let py_v: Vec<f64> = round_prv.iter().map(|p| p.1).collect();
+        if let (Ok((ax_n, bx_n)), Ok((cy_n, dy_n))) =
+            (fit_1d_linear(&cx_v, &px_v), fit_1d_linear(&cy_v, &py_v))
+            && ax_n.is_finite()
+            && cy_n.is_finite()
+            && ax_n.abs() > 1e-10
+            && cy_n.abs() > 1e-10
+        {
+            sx = ax_n;
+            bx = bx_n;
+            sy = cy_n;
+            dy = dy_n;
+        }
+    }
+
+    if matched_can.len() < 3 {
+        if let Some(seed) = seed_override
+            .cloned()
+            .or_else(|| provider_default_transform(&prov, map_id))
+        {
+            return Ok(seed);
+        }
+        return Err(CoreError::NotFound(format!(
+            "Calibration matched too few anchors ({}) for {prov} map {map_id}",
+            matched_can.len()
+        )));
+    }
+
+    // 4. Piecewise zone discovery for unmatched area clusters (e.g. AppSample Inazuma & Easybreeze).
+    let inv_sx = 1.0 / sx.abs();
+    let inv_sy = 1.0 / sy.abs();
+    let mut unmatched_by_area: BTreeMap<i32, Vec<&CanonicalAnchor>> = BTreeMap::new();
+    let mut total_sq_err = 0.0;
+    let mut total_matched = 0usize;
+
+    for c in canonical_anchors {
+        let pred_x = sx * c.x + bx;
+        let pred_y = sy * c.y + dy;
+        let mut best_err = f64::INFINITY;
+        for p in provider_anchors {
+            let err = ((p.x - pred_x) * inv_sx).hypot((p.y - pred_y) * inv_sy);
+            if err < best_err {
+                best_err = err;
+            }
+        }
+        if best_err < 12.0 {
+            total_sq_err += best_err * best_err;
+            total_matched += 1;
+        } else if best_err >= 35.0 {
+            unmatched_by_area.entry(c.area_id).or_default().push(c);
+        }
+    }
+
+    let mut zones = Vec::new();
+    for (area_id, cluster) in unmatched_by_area {
+        if cluster.len() < 4 {
+            continue;
+        }
+        // Translation voting at fixed base scale (sx, sy).
+        let mut best_shift: Option<(usize, f64, f64)> = None;
+        for c0 in cluster.iter().take(6) {
+            for p0 in provider_anchors {
+                let cand_bx = p0.x - sx * c0.x;
+                let cand_dy = p0.y - sy * c0.y;
+                let mut inl = 0usize;
+                for c in &cluster {
+                    let px = sx * c.x + cand_bx;
+                    let py = sy * c.y + cand_dy;
+                    let ok = provider_anchors
+                        .iter()
+                        .any(|p| ((p.x - px) * inv_sx).hypot((p.y - py) * inv_sy) < 20.0);
+                    if ok {
+                        inl += 1;
+                    }
+                }
+                if best_shift.is_none_or(|(bi, ..)| inl > bi) {
+                    best_shift = Some((inl, cand_bx, cand_dy));
+                }
+            }
+        }
+        let Some((inl, z_bx, z_dy)) = best_shift else {
+            continue;
+        };
+        if inl < 4 || inl * 10 < cluster.len() * 7 {
+            continue;
+        }
+        // Refine zone offset via mean residual and verify sub-15u RMSE.
+        let mut c_pts = Vec::new();
+        let mut p_pts = Vec::new();
+        let mut z_sq = 0.0;
+        let mut z_max = 0.0_f64;
+        for c in &cluster {
+            let px = sx * c.x + z_bx;
+            let py = sy * c.y + z_dy;
+            if let Some((best_p, err)) = provider_anchors
+                .iter()
+                .map(|p| (p, ((p.x - px) * inv_sx).hypot((p.y - py) * inv_sy)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                && err < 20.0
+            {
+                c_pts.push((c.x, c.y));
+                p_pts.push((best_p.x, best_p.y));
+                z_sq += err * err;
+                z_max = z_max.max(err);
+            }
+        }
+        if c_pts.len() < 4 {
+            continue;
+        }
+        let z_rmse = (z_sq / c_pts.len() as f64).sqrt();
+        if z_rmse > 15.0 {
+            continue;
+        }
+        // Compute exact mean offset for the zone at shared scale (or refit if well-spread).
+        let mean_bx = p_pts
+            .iter()
+            .zip(c_pts.iter())
+            .map(|(p, c)| p.0 - sx * c.0)
+            .sum::<f64>()
+            / c_pts.len() as f64;
+        let mean_dy = p_pts
+            .iter()
+            .zip(c_pts.iter())
+            .map(|(p, c)| p.1 - sy * c.1)
+            .sum::<f64>()
+            / c_pts.len() as f64;
+        let (Some(cbbox), Some(pbbox)) =
+            (SpatialBbox::from_points(&c_pts), SpatialBbox::from_points(&p_pts))
+        else {
+            continue;
+        };
+        total_sq_err += z_sq;
+        total_matched += c_pts.len();
+        zones.push(ZoneAffine {
+            id: format!("area_{area_id}"),
+            canonical_bbox: cbbox,
+            provider_bbox: pbbox,
+            affine: AxisAffine {
+                ax: sx,
+                bx: mean_bx,
+                cy: sy,
+                dy: mean_dy,
+                map_id: Some(map_id),
+                rmse: z_rmse,
+                max_residual: z_max,
+                anchor_count: c_pts.len(),
+                source: "auto_calibrated_zone".to_owned(),
+            },
+        });
+    }
+
+    let overall_rmse = if total_matched > 0 {
+        (total_sq_err / total_matched as f64).sqrt()
+    } else {
+        0.0
+    };
+
+    Ok(PiecewiseMapTransform {
+        provider: prov,
+        map_id,
+        swap_lat_lng,
+        base: AxisAffine {
+            ax: sx,
+            bx,
+            cy: sy,
+            dy,
+            map_id: Some(map_id),
+            rmse: overall_rmse,
+            max_residual: 0.0,
+            anchor_count: matched_can.len(),
+            source: "auto_calibrated".to_owned(),
+        },
+        zones,
+        matched_anchors: total_matched,
+        total_canonical_anchors: canonical_anchors.len(),
+        rmse_canonical: overall_rmse,
+        source: "auto_calibrated".to_owned(),
+    })
+}
+
+/// Unified `POST /calibrate_provider` entrypoint invoked by `gh-net::sync_server`
+/// and `gh-app::callbacks`.
+pub fn execute_provider_calibration(
+    payload: &Value,
+    canonical_anchors: &[CanonicalAnchor],
+) -> CoreResult<Value> {
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| CoreError::InvalidData("Calibration payload must be a JSON object".into()))?;
+    let provider = obj
+        .get("provider")
+        .or_else(|| obj.get("provider_id"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CoreError::InvalidArgument("Missing provider".into()))?;
+    let map_id = obj
+        .get("map_id")
+        .and_then(|v| coerce_strict_int(v, "map_id").ok())
+        .unwrap_or(2);
+    let swap_lat_lng = obj
+        .get("swap_lat_lng")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| provider == "kongying");
+    let expected_y_flip = obj.get("expected_y_flip").and_then(Value::as_bool).or(
+        match provider.as_str() {
+            "appsample" | "mapgenie" => Some(true),
+            "kongying" | "hoyolab" | "miyoushe" => Some(false),
+            _ => None,
+        },
+    );
+
+    let mut provider_anchors = Vec::new();
+    if let Some(arr) = obj.get("anchors").and_then(Value::as_array) {
+        for item in arr {
+            let Some(m) = item.as_object() else {
+                continue;
+            };
+            let x_v = m.get("x").or_else(|| m.get("lng"));
+            let y_v = m.get("y").or_else(|| m.get("lat"));
+            let (Some(xv), Some(yv)) = (x_v, y_v) else {
+                continue;
+            };
+            let (Ok(x), Ok(y)) = (coerce_f64(xv, "anchor.x"), coerce_f64(yv, "anchor.y")) else {
+                continue;
+            };
+            let is_statue = m
+                .get("is_statue")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    m.get("category")
+                        .or_else(|| m.get("type"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| {
+                            let low = t.to_ascii_lowercase();
+                            low == "o2"
+                                || low.contains("statue")
+                                || low.contains("七天神像")
+                        })
+                });
+            provider_anchors.push(ProviderAnchor { x, y, is_statue });
+        }
+    }
+
+    let transform = calibrate_piecewise_from_anchors(
+        &provider,
+        map_id,
+        canonical_anchors,
+        &provider_anchors,
+        expected_y_flip,
+        swap_lat_lng,
+        None,
+    )?;
+
+    Ok(json!({
+        "ok": true,
+        "provider": provider,
+        "map_id": map_id,
+        "transform": transform,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
 
     #[test]
+    fn piecewise_auto_calibration_discovers_shifted_island_zones() {
+        // Synthetic Teyvat mainland (area 1) + shifted Inazuma island (area 3)
+        // mimicking AppSample v7.2's -2203.6u horizontal island shift.
+        let sx = 8.58625e-5_f64;
+        let sy = -8.58625e-5_f64;
+        let bx_main = 0.52269_f64;
+        let dy_main = 0.19946_f64;
+        let bx_inazuma = 0.33349_f64;
+
+        let mut canonical = Vec::new();
+        let mut provider = Vec::new();
+        for i in 0..16 {
+            let cx = -8000.0 + (i as f64) * 650.0;
+            let cy = -4000.0 + ((i % 4) as f64) * 1800.0;
+            let is_statue = i % 2 == 0;
+            canonical.push(CanonicalAnchor {
+                x: cx,
+                y: cy,
+                label_id: if is_statue { 2 } else { 3 },
+                area_id: 1,
+            });
+            provider.push(ProviderAnchor {
+                x: sx * cx + bx_main,
+                y: sy * cy + dy_main,
+                is_statue,
+            });
+        }
+        for i in 0..8 {
+            let cx = 1200.0 + (i as f64) * 320.0;
+            let cy = 5000.0 + ((i % 3) as f64) * 1100.0;
+            let is_statue = i % 2 == 0;
+            canonical.push(CanonicalAnchor {
+                x: cx,
+                y: cy,
+                label_id: if is_statue { 2 } else { 3 },
+                area_id: 3,
+            });
+            provider.push(ProviderAnchor {
+                x: sx * cx + bx_inazuma,
+                y: sy * cy + dy_main,
+                is_statue,
+            });
+        }
+
+        let tf = calibrate_piecewise_from_anchors(
+            "appsample",
+            2,
+            &canonical,
+            &provider,
+            Some(true),
+            false,
+            None,
+        )
+        .expect("piecewise calibration must succeed");
+        assert_eq!(tf.matched_anchors, 24);
+        assert!(tf.rmse_canonical < 0.05, "rmse={}", tf.rmse_canonical);
+        assert_eq!(tf.zones.len(), 1);
+        assert_eq!(tf.zones[0].id, "area_3");
+
+        // Verify round-trip forward <-> inverse on both mainland and shifted Inazuma.
+        for &(cx, cy) in &[(-2500.0, 500.0), (2000.0, 6200.0)] {
+            let (lat, lng) = tf.to_leaflet_latlng(cx, cy);
+            let (rcx, rcy) = tf.from_leaflet_latlng(lat, lng).unwrap();
+            assert!((rcx - cx).abs() < 1e-4 && (rcy - cy).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn kongying_seed_swaps_leaflet_lat_lng_axes() {
+        let tf = provider_default_transform("kongying", 2).expect("kongying map 2 seed");
+        assert!(tf.swap_lat_lng);
+        let (lat, lng) = tf.to_leaflet_latlng(1000.0, -500.0);
+        // lat corresponds to +X East, lng corresponds to +Y South
+        assert!((lat - (1.335301544 * 1000.0 + 1527.748294)).abs() < 1e-4);
+        assert!((lng - (1.335165651 * -500.0 - 3931.249166)).abs() < 1e-4);
+        let (cx, cy) = tf.from_leaflet_latlng(lat, lng).unwrap();
+        assert!((cx - 1000.0).abs() < 1e-4 && (cy - (-500.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn piecewise_calibration_icp_rejects_gross_and_moderate_outliers() {
+        // Use a non-seed provider so calibration must run zero-seed RANSAC + 6-round progressive ICP.
+        let sx = 0.00012_f64;
+        let sy = -0.00012_f64;
+        let bx = 0.45_f64;
+        let dy = 0.25_f64;
+
+        let mut canonical = Vec::new();
+        let mut provider = Vec::new();
+        let mut json_anchors = Vec::new();
+
+        // 20 clean inliers (alternating Statues label_id=2 and Waypoints label_id=3).
+        for i in 0..20 {
+            let cx = -6000.0 + (i as f64) * 550.0;
+            let cy = -3500.0 + ((i % 5) as f64) * 1650.0;
+            let is_statue = i % 2 == 0;
+            canonical.push(CanonicalAnchor {
+                x: cx,
+                y: cy,
+                label_id: if is_statue { 2 } else { 3 },
+                area_id: 1,
+            });
+            let px = sx * cx + bx;
+            let py = sy * cy + dy;
+            provider.push(ProviderAnchor {
+                x: px,
+                y: py,
+                is_statue,
+            });
+            json_anchors.push(json!({
+                "x": px,
+                "y": py,
+                "category": if is_statue { "Statue of The Seven" } else { "Waypoint" },
+            }));
+        }
+
+        // 2 moderate outliers shifted by 20u canonical (admitted by early 65u/35u ICP passes,
+        // then rejected by progressive 15u/6u/3u passes).
+        for (idx, &(cx, cy)) in [(7500.0, -2000.0), (8200.0, 2100.0)].iter().enumerate() {
+            canonical.push(CanonicalAnchor {
+                x: cx,
+                y: cy,
+                label_id: 3,
+                area_id: 20 + idx as i32,
+            });
+            let px = sx * (cx + 20.0) + bx;
+            let py = sy * (cy - 18.0) + dy;
+            provider.push(ProviderAnchor {
+                x: px,
+                y: py,
+                is_statue: false,
+            });
+            json_anchors.push(json!({ "lng": px, "lat": py, "is_statue": false }));
+        }
+
+        // 2 gross outliers shifted by 450u+ canonical plus 3 stray provider points.
+        for (idx, &(cx, cy)) in [(9000.0, -1000.0), (9600.0, 1500.0)].iter().enumerate() {
+            canonical.push(CanonicalAnchor {
+                x: cx,
+                y: cy,
+                label_id: 3,
+                area_id: 30 + idx as i32,
+            });
+            let px = sx * (cx + 520.0) + bx;
+            let py = sy * (cy - 480.0) + dy;
+            provider.push(ProviderAnchor {
+                x: px,
+                y: py,
+                is_statue: false,
+            });
+            json_anchors.push(json!({ "x": px, "y": py, "is_statue": false }));
+        }
+        for &(stray_x, stray_y) in &[(9.5, -4.2), (-7.1, 8.3), (3.3, 3.3)] {
+            provider.push(ProviderAnchor {
+                x: stray_x,
+                y: stray_y,
+                is_statue: true,
+            });
+            json_anchors.push(json!({ "x": stray_x, "y": stray_y, "is_statue": true }));
+        }
+
+        let tf = calibrate_piecewise_from_anchors(
+            "custom_icp",
+            2,
+            &canonical,
+            &provider,
+            Some(true),
+            false,
+            None,
+        )
+        .expect("progressive ICP calibration must recover base affine");
+        assert_eq!(tf.matched_anchors, 20);
+        assert!(tf.rmse_canonical < 0.5, "rmse={}", tf.rmse_canonical);
+        assert!(tf.zones.is_empty());
+        assert!((tf.base.ax - sx).abs() < 1e-8);
+        assert!((tf.base.bx - bx).abs() < 1e-5);
+        assert!((tf.base.cy - sy).abs() < 1e-8);
+        assert!((tf.base.dy - dy).abs() < 1e-5);
+
+        // Verify the JSON entrypoint produces the same accurate recovery.
+        let res = execute_provider_calibration(
+            &json!({
+                "provider_id": "custom_icp",
+                "map_id": 2,
+                "expected_y_flip": true,
+                "anchors": json_anchors,
+            }),
+            &canonical,
+        )
+        .expect("execute_provider_calibration must succeed");
+        assert_eq!(res["ok"], true);
+        let tf_json: PiecewiseMapTransform =
+            serde_json::from_value(res["transform"].clone()).expect("deserialize transform");
+        assert_eq!(tf_json.matched_anchors, 20);
+        assert!(tf_json.rmse_canonical < 0.5, "json rmse={}", tf_json.rmse_canonical);
+        assert!((tf_json.base.ax - sx).abs() < 1e-8);
+        assert!((tf_json.base.bx - bx).abs() < 1e-5);
+    }
+
+    #[test]
+    fn piecewise_calibration_discovers_multi_zones_and_rejects_noisy_or_small_clusters() {
+        let sx = 8.58625e-5_f64;
+        let sy = -8.58625e-5_f64;
+        let bx_main = 0.52269_f64;
+        let dy_main = 0.19946_f64;
+        let bx_inazuma = bx_main - 2203.6 * sx;
+        let bx_easybreeze = bx_main + 2000.0 * sx;
+
+        let mut canonical = Vec::new();
+        let mut provider = Vec::new();
+
+        // Mainland (area_1): 16 clean anchors.
+        for i in 0..16 {
+            let cx = -8000.0 + (i as f64) * 600.0;
+            let cy = -4000.0 + ((i % 4) as f64) * 1700.0;
+            let is_statue = i % 2 == 0;
+            canonical.push(CanonicalAnchor {
+                x: cx,
+                y: cy,
+                label_id: if is_statue { 2 } else { 3 },
+                area_id: 1,
+            });
+            provider.push(ProviderAnchor {
+                x: sx * cx + bx_main,
+                y: sy * cy + dy_main,
+                is_statue,
+            });
+        }
+
+        // Valid shifted zone 1: Inazuma (area_3), 6 anchors.
+        for i in 0..6 {
+            let cx = 1200.0 + (i as f64) * 350.0;
+            let cy = 5000.0 + ((i % 3) as f64) * 900.0;
+            canonical.push(CanonicalAnchor {
+                x: cx,
+                y: cy,
+                label_id: if i % 2 == 0 { 2 } else { 3 },
+                area_id: 3,
+            });
+            provider.push(ProviderAnchor {
+                x: sx * cx + bx_inazuma,
+                y: sy * cy + dy_main,
+                is_statue: i % 2 == 0,
+            });
+        }
+
+        // Valid shifted zone 2: Easybreeze West (area_11), 6 anchors.
+        for i in 0..6 {
+            let cx = -15600.0 + (i as f64) * 260.0;
+            let cy = 900.0 + ((i % 3) as f64) * 700.0;
+            canonical.push(CanonicalAnchor {
+                x: cx,
+                y: cy,
+                label_id: if i % 2 == 0 { 2 } else { 3 },
+                area_id: 11,
+            });
+            provider.push(ProviderAnchor {
+                x: sx * cx + bx_easybreeze,
+                y: sy * cy + dy_main,
+                is_statue: i % 2 == 0,
+            });
+        }
+
+        // Undersized shifted cluster (area_99): only 3 anchors (< 4 minimum) -> must be rejected.
+        for i in 0..3 {
+            let cx = 6500.0 + (i as f64) * 300.0;
+            let cy = -6500.0 + (i as f64) * 250.0;
+            canonical.push(CanonicalAnchor {
+                x: cx,
+                y: cy,
+                label_id: 3,
+                area_id: 99,
+            });
+            provider.push(ProviderAnchor {
+                x: sx * (cx + 900.0) + bx_main,
+                y: sy * cy + dy_main,
+                is_statue: false,
+            });
+        }
+
+        // Noisy cluster (area_98): 5 anchors with inconsistent shifts so RMSE exceeds 15u
+        // (anchored around +600u with +/-18u residuals inside the 20u voting gate -> RMSE > 15u).
+        let noisy_dx = [0.0, 18.0, -18.0, 18.5, -18.5];
+        for (i, &jitter) in noisy_dx.iter().enumerate() {
+            let cx = -12000.0 + (i as f64) * 400.0;
+            let cy = -7000.0 + ((i % 2) as f64) * 500.0;
+            canonical.push(CanonicalAnchor {
+                x: cx,
+                y: cy,
+                label_id: 3,
+                area_id: 98,
+            });
+            provider.push(ProviderAnchor {
+                x: sx * (cx + 600.0 + jitter) + bx_main,
+                y: sy * cy + dy_main,
+                is_statue: false,
+            });
+        }
+
+        let tf = calibrate_piecewise_from_anchors(
+            "appsample",
+            2,
+            &canonical,
+            &provider,
+            Some(true),
+            false,
+            None,
+        )
+        .expect("multi-zone calibration must succeed");
+
+        let zone_ids: Vec<&str> = tf.zones.iter().map(|z| z.id.as_str()).collect();
+        assert_eq!(zone_ids, vec!["area_3", "area_11"]);
+        assert_eq!(tf.matched_anchors, 28);
+        assert!(tf.rmse_canonical < 0.05, "rmse={}", tf.rmse_canonical);
+
+        // Forward <-> inverse round-trip holds in mainland, area_3, and area_11.
+        for &(cx, cy) in &[(-2500.0, 500.0), (2000.0, 6200.0), (-15000.0, 1500.0)] {
+            let (lat, lng) = tf.to_leaflet_latlng(cx, cy);
+            let (rcx, rcy) = tf.from_leaflet_latlng(lat, lng).unwrap();
+            assert!((rcx - cx).abs() < 1e-4 && (rcy - cy).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn execute_provider_calibration_swap_lat_lng_defaults_overrides_and_leaflet_roundtrip() {
+        let sx = 1.335_f64;
+        let sy = 1.335_f64;
+        let bx = 1520.0_f64;
+        let dy = -3930.0_f64;
+
+        let mut canonical = Vec::new();
+        let mut ky_anchors = Vec::new();
+        let mut as_anchors = Vec::new();
+        let as_sx = 8.58625e-5_f64;
+        let as_sy = -8.58625e-5_f64;
+        let as_bx = 0.52269_f64;
+        let as_dy = 0.19946_f64;
+
+        for i in 0..8 {
+            let cx = -3000.0 + (i as f64) * 900.0;
+            let cy = -2000.0 + ((i % 4) as f64) * 1400.0;
+            let is_statue = i % 2 == 0;
+            canonical.push(CanonicalAnchor {
+                x: cx,
+                y: cy,
+                label_id: if is_statue { 2 } else { 3 },
+                area_id: 1,
+            });
+            ky_anchors.push(json!({
+                "x": sx * cx + bx,
+                "y": sy * cy + dy,
+                "is_statue": is_statue,
+            }));
+            as_anchors.push(json!({
+                "x": as_sx * cx + as_bx,
+                "y": as_sy * cy + as_dy,
+                "is_statue": is_statue,
+            }));
+        }
+
+        // Defaults: kongying -> swap_lat_lng=true, appsample -> swap_lat_lng=false.
+        let ky_def = execute_provider_calibration(
+            &json!({"provider_id": "kongying", "map_id": 2, "anchors": ky_anchors}),
+            &canonical,
+        )
+        .unwrap();
+        let ky_tf: PiecewiseMapTransform =
+            serde_json::from_value(ky_def["transform"].clone()).unwrap();
+        assert!(ky_tf.swap_lat_lng);
+        let (px, py) = ky_tf.forward(1000.0, -500.0);
+        let (lat, lng) = ky_tf.to_leaflet_latlng(1000.0, -500.0);
+        assert!((lat - px).abs() < 1e-6 && (lng - py).abs() < 1e-6);
+        let (rcx, rcy) = ky_tf.from_leaflet_latlng(lat, lng).unwrap();
+        assert!((rcx - 1000.0).abs() < 1e-4 && (rcy - (-500.0)).abs() < 1e-4);
+
+        let as_def = execute_provider_calibration(
+            &json!({"provider_id": "appsample", "map_id": 2, "anchors": as_anchors}),
+            &canonical,
+        )
+        .unwrap();
+        let as_tf: PiecewiseMapTransform =
+            serde_json::from_value(as_def["transform"].clone()).unwrap();
+        assert!(!as_tf.swap_lat_lng);
+        let (apx, apy) = as_tf.forward(1000.0, -500.0);
+        let (alat, alng) = as_tf.to_leaflet_latlng(1000.0, -500.0);
+        assert!((alat - apy).abs() < 1e-9 && (alng - apx).abs() < 1e-9);
+        let (arcx, arcy) = as_tf.from_leaflet_latlng(alat, alng).unwrap();
+        assert!((arcx - 1000.0).abs() < 1e-4 && (arcy - (-500.0)).abs() < 1e-4);
+
+        // Explicit overrides flip both defaults and preserve Leaflet round-trip.
+        let ky_ovr = execute_provider_calibration(
+            &json!({"provider_id": "kongying", "map_id": 2, "swap_lat_lng": false, "anchors": ky_anchors}),
+            &canonical,
+        )
+        .unwrap();
+        let ky_ovr_tf: PiecewiseMapTransform =
+            serde_json::from_value(ky_ovr["transform"].clone()).unwrap();
+        assert!(!ky_ovr_tf.swap_lat_lng);
+        let (olat, olng) = ky_ovr_tf.to_leaflet_latlng(1000.0, -500.0);
+        assert!((olat - py).abs() < 1e-6 && (olng - px).abs() < 1e-6);
+        let (ocx, ocy) = ky_ovr_tf.from_leaflet_latlng(olat, olng).unwrap();
+        assert!((ocx - 1000.0).abs() < 1e-4 && (ocy - (-500.0)).abs() < 1e-4);
+
+        let as_ovr = execute_provider_calibration(
+            &json!({"provider_id": "appsample", "map_id": 2, "swap_lat_lng": true, "anchors": as_anchors}),
+            &canonical,
+        )
+        .unwrap();
+        let as_ovr_tf: PiecewiseMapTransform =
+            serde_json::from_value(as_ovr["transform"].clone()).unwrap();
+        assert!(as_ovr_tf.swap_lat_lng);
+        let (slat, slng) = as_ovr_tf.to_leaflet_latlng(1000.0, -500.0);
+        assert!((slat - apx).abs() < 1e-9 && (slng - apy).abs() < 1e-9);
+        let (scx, scy) = as_ovr_tf.from_leaflet_latlng(slat, slng).unwrap();
+        assert!((scx - 1000.0).abs() < 1e-4 && (scy - (-500.0)).abs() < 1e-4);
+    }
+
+    #[test]
     fn category_aliases_n_to_1_and_duplicate_rejection() {
         let reg = CategoryRegistry::embedded();
-        for lid in [8, 9, 212, 411, 509, 577] {
+        for lid in [8, 9, 212, 411, 509, 577, 703, 835] {
             assert_eq!(
                 reg.resolve_hoyolab_label(lid, None).as_deref(),
                 Some("shrine_of_depths")
@@ -3883,7 +5213,7 @@ mod tests {
         assert_eq!(reg.resolve_hoyolab_label(148, None).as_deref(), Some("seelie"));
         assert_eq!(reg.get_appsample_code("seelie"), Some("o18"));
         assert_eq!(
-            reg.resolve_hoyolab_label(217, None).as_deref(),
+            reg.resolve_hoyolab_label(205, None).as_deref(),
             Some("electro_seelie")
         );
         assert_eq!(
@@ -3898,20 +5228,26 @@ mod tests {
         );
 
         for (lid, expected) in [
-            (44, "common_chest"),
-            (45, "exquisite_chest"),
-            (46, "precious_chest"),
-            (64, "luxurious_chest"),
-            (236, "remarkable_chest"),
+            (17, "common_chest"),
+            (44, "exquisite_chest"),
+            (45, "precious_chest"),
+            (46, "luxurious_chest"),
+            (269, "remarkable_chest"),
+            (64, "time_trial_challenge"),
             (5, "anemoculus"),
             (6, "geoculus"),
-            (147, "crimson_agate"),
-            (210, "electroculus"),
-            (345, "lumenspar"),
-            (395, "dendroculus"),
+            (141, "crimson_agate"),
+            (194, "electroculus"),
+            (357, "lumenspar"),
+            (403, "dendroculus"),
             (508, "hydroculus"),
-            (559, "spirit_carp"),
-            (575, "pyroculus"),
+            (554, "spirit_carp"),
+            (626, "pyroculus"),
+            (694, "lunoculus"),
+            (833, "cryoculus"),
+            (85, "viewpoint"),
+            (356, "radiant_spincrystal"),
+            (597, "monetoo"),
         ] {
             assert_eq!(reg.resolve_hoyolab_label(lid, None).as_deref(), Some(expected));
         }
@@ -3940,14 +5276,14 @@ mod tests {
             "message": "OK",
             "data": {
                 "label_list": [
-                    {"id": 44, "name": "Common Chest"},
+                    {"id": 17, "name": "Common Chest"},
                     {"id": 577, "name": "Natlan Shrine of Depths"},
                     {"id": 148, "name": "Warming Seelie"},
                     {"id": 9991, "name": "Mysterious Totem"},
                     {"id": 9992, "name": "Shrine of Depths"}
                 ],
                 "point_list": [
-                    {"id": 1001, "label_id": 44, "x_pos": 120.5, "y_pos": -340.25, "z_level": 0, "icon_sign": 0, "point_group": null},
+                    {"id": 1001, "label_id": 17, "x_pos": 120.5, "y_pos": -340.25, "z_level": 0, "icon_sign": 0, "point_group": null},
                     {"id": 1002, "label_id": 577, "x_pos": -500.0, "y_pos": 820.0, "z_level": 0, "icon_sign": 1, "point_group": {"group_id": 248, "floor_id": 372}},
                     {"id": 1003, "label_id": 148, "x_pos": "42.25", "y_pos": "19.75"},
                     {"id": 1004, "label_id": 9991, "x_pos": 10.0, "y_pos": 20.0},
@@ -4502,7 +5838,7 @@ mod tests {
             "id": [7000, 15, 20, 5],
             "lng": [ll[0].0, ll[1].0, ll[2].0, 0.0],
             "lat": [ll[0].1, ll[1].1, ll[2].1, 0.0],
-            "type": ["o44", "o8", "o18", "o44"],
+            "type": ["o17", "o8", "o18", "o17"],
             "mid": [2, 2, 2, 7]
         });
         let app_targets = AppsampleAdapter::parse_markers(&col_app, 2, 13, true, None).unwrap();
@@ -4679,7 +6015,7 @@ mod tests {
             "lng": [lng],
             "lat": [lat],
             "type": [],
-            "cat": ["o44"]
+            "cat": ["o17"]
         });
         let app_col = AppsampleAdapter::parse_markers(&col, 2, 13, true, None).unwrap();
         assert_eq!(app_col.len(), 1);
@@ -4691,7 +6027,7 @@ mod tests {
 
         // 3) AppsampleAdapter row: empty appsample_code="" falls through to type / o.
         let rows = json!([
-            {"id": 7000, "x": 100.0, "y": 200.0, "appsample_code": "", "type": "o44"},
+            {"id": 7000, "x": 100.0, "y": 200.0, "appsample_code": "", "type": "o17"},
             {"id": 7001, "x": 105.0, "y": 205.0, "appsample_code": "", "type": "", "o": "o8"}
         ]);
         let app_rows = AppsampleAdapter::parse_markers(&rows, 2, 13, true, None).unwrap();
@@ -4859,10 +6195,10 @@ mod tests {
             "map_id": 2,
             "affine": {"ax": 1.0, "bx": 0.0, "cy": 1.0, "dy": 0.0},
             "pins": [
-                {"hoyolab_id": 1, "map_id": 2, "label_id": 44, "canonical_category": "common_chest", "x_pos": 100.0, "y_pos": 200.0}
+                {"hoyolab_id": 1, "map_id": 2, "label_id": 17, "canonical_category": "common_chest", "x_pos": 100.0, "y_pos": 200.0}
             ],
             "target_markers": [
-                {"id": 7000, "target_id": 7000, "x": 100.0, "y": 200.0, "type": "o44"}
+                {"id": 7000, "target_id": 7000, "x": 100.0, "y": 200.0, "type": "o17"}
             ]
         });
         let res_app_raw = execute_cross_map_export(&req_app_raw, None, None).unwrap();
@@ -4993,5 +6329,134 @@ mod tests {
             GenshinMapGithubAdapter::export(&empty_report, true, Some(1000), Some(&bad_features_neg)),
             Err(CoreError::InvalidData(_))
         ));
+    }
+
+    #[test]
+    fn transform_vectors_fixture_parity() {
+        let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/fixtures/multimap/transform_vectors.json");
+        let raw = std::fs::read_to_string(&fixture_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", fixture_path.display()));
+        let doc: Value = serde_json::from_str(&raw).expect("valid transform_vectors.json");
+
+        assert_eq!(doc["schema_version"].as_i64(), Some(1));
+        let forward_abs = doc["tolerances"]["forward_abs"]
+            .as_f64()
+            .expect("tolerances.forward_abs");
+        let leaflet_abs = doc["tolerances"]["leaflet_abs"]
+            .as_f64()
+            .expect("tolerances.leaflet_abs");
+        let roundtrip_abs = doc["tolerances"]["roundtrip_canonical_abs"]
+            .as_f64()
+            .expect("tolerances.roundtrip_canonical_abs");
+
+        let vectors = doc["vectors"]
+            .as_array()
+            .expect("vectors array in transform_vectors.json");
+        assert!(!vectors.is_empty(), "vectors must not be empty");
+
+        let mut seen_pairs: HashSet<(String, i64)> = HashSet::new();
+        for v in vectors {
+            let id = v["id"].as_str().expect("vector.id");
+            let provider = v["provider"].as_str().expect("vector.provider");
+            let map_id = v["map_id"].as_i64().expect("vector.map_id");
+            let expected_zone = v["expected_zone"].as_str().expect("vector.expected_zone");
+            let swap_lat_lng = v["swap_lat_lng"].as_bool().expect("vector.swap_lat_lng");
+            let cx = v["canonical"]["x"].as_f64().expect("canonical.x");
+            let cy = v["canonical"]["y"].as_f64().expect("canonical.y");
+            let exp_px = v["expected_provider"]["x"]
+                .as_f64()
+                .expect("expected_provider.x");
+            let exp_py = v["expected_provider"]["y"]
+                .as_f64()
+                .expect("expected_provider.y");
+            let exp_lat = v["expected_leaflet"]["lat"]
+                .as_f64()
+                .expect("expected_leaflet.lat");
+            let exp_lng = v["expected_leaflet"]["lng"]
+                .as_f64()
+                .expect("expected_leaflet.lng");
+
+            seen_pairs.insert((provider.to_owned(), map_id));
+
+            let tf = provider_default_transform(provider, map_id)
+                .unwrap_or_else(|| panic!("{id}: missing seed transform for {provider}:{map_id}"));
+            assert_eq!(
+                tf.swap_lat_lng, swap_lat_lng,
+                "{id}: swap_lat_lng mismatch"
+            );
+
+            let (px, py) = tf.forward(cx, cy);
+            assert!(
+                (px - exp_px).abs() <= forward_abs && (py - exp_py).abs() <= forward_abs,
+                "{id}: forward({cx}, {cy}) = ({px}, {py}) != expected ({exp_px}, {exp_py})"
+            );
+
+            let (zone_px, zone_py) = if expected_zone == "base" {
+                tf.base.transform(cx, cy)
+            } else {
+                let z = tf
+                    .zones
+                    .iter()
+                    .find(|z| z.id == expected_zone)
+                    .unwrap_or_else(|| panic!("{id}: expected_zone {expected_zone:?} not found"));
+                z.affine.transform(cx, cy)
+            };
+            assert!(
+                (px - zone_px).abs() <= forward_abs && (py - zone_py).abs() <= forward_abs,
+                "{id}: expected_zone={expected_zone} mismatch: forward=({px}, {py}) vs zone=({zone_px}, {zone_py})"
+            );
+
+            let (lat, lng) = tf.to_leaflet_latlng(cx, cy);
+            assert!(
+                (lat - exp_lat).abs() <= leaflet_abs && (lng - exp_lng).abs() <= leaflet_abs,
+                "{id}: to_leaflet_latlng({cx}, {cy}) = ({lat}, {lng}) != expected ({exp_lat}, {exp_lng})"
+            );
+
+            let (rcx, rcy) = tf
+                .inverse(px, py)
+                .unwrap_or_else(|e| panic!("{id}: inverse failed: {e}"));
+            assert!(
+                (rcx - cx).abs() <= roundtrip_abs && (rcy - cy).abs() <= roundtrip_abs,
+                "{id}: inverse roundtrip ({rcx}, {rcy}) != ({cx}, {cy})"
+            );
+
+            let (lrcx, lrcy) = tf
+                .from_leaflet_latlng(lat, lng)
+                .unwrap_or_else(|e| panic!("{id}: from_leaflet_latlng failed: {e}"));
+            assert!(
+                (lrcx - cx).abs() <= roundtrip_abs && (lrcy - cy).abs() <= roundtrip_abs,
+                "{id}: from_leaflet_latlng roundtrip ({lrcx}, {lrcy}) != ({cx}, {cy})"
+            );
+        }
+
+        let required_pairs = [
+            ("hoyolab", 2_i64),
+            ("kongying", 2),
+            ("appsample", 2),
+            ("appsample", 7),
+            ("appsample", 9),
+            ("appsample", 34),
+            ("appsample", 36),
+            ("appsample", 37),
+            ("appsample", 40),
+        ];
+        for (provider, map_id) in required_pairs {
+            assert!(
+                seen_pairs.contains(&(provider.to_owned(), map_id)),
+                "transform_vectors.json missing required seeded pair {provider}:{map_id}"
+            );
+        }
+
+        // Verify forward-only base fallback on non-invertible ocean fold-over sides just outside 350u pad.
+        let as2 = provider_default_transform("appsample", 2).expect("appsample map 2");
+        for (cx, cy) in [(-569.0, 6000.0), (-13939.4, 1500.0)] {
+            let (px, py) = as2.forward(cx, cy);
+            let (bx, by) = as2.base.transform(cx, cy);
+            assert!(
+                (px - bx).abs() <= forward_abs && (py - by).abs() <= forward_abs,
+                "appsample map 2 ({cx}, {cy}) did not fall back to base"
+            );
+        }
     }
 }

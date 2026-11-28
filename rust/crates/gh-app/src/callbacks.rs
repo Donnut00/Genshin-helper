@@ -1,8 +1,13 @@
 //! Concrete `gh_core::traits::ServerCallbacks` & `ConflictAdvisor` bridging `gh-net` to subsystems.
 
-use crate::state::{AppState, get_hotkey_field, json_f64, json_i64, json_str_trimmed, json_truthy};
+use crate::state::{
+    AppState, get_hotkey_field, json_f64, json_i64, json_str_trimmed, json_truthy,
+    merge_guide_into_pin,
+};
 use gh_core::i18n::{get_language, t};
-use gh_core::map_bridge::execute_cross_map_export;
+use gh_core::map_bridge::{
+    CanonicalAnchor, execute_cross_map_export, execute_provider_calibration,
+};
 use gh_core::nav_controller::{NavAction, NavPin, normalize_raw_nav_pin};
 use gh_core::traits::{ConflictAdvisor, ServerCallbacks};
 use gh_core::tsp_route::{
@@ -11,7 +16,8 @@ use gh_core::tsp_route::{
 };
 use gh_core::{CoreError, CoreResult};
 use gh_hud::toast::ToastKind;
-use gh_net::pin_guide::HoYoLABLabelCatalog;
+use gh_net::community_guide::CommunitySource;
+use gh_net::pin_guide::{HoYoLABLabelCatalog, PinGuideFetcher};
 use gh_net::sync_server::HOTKEY_ACTIONS;
 use gh_win32::capture::WindowFinder;
 use gh_win32::game_settings::launch_genshin_borderless;
@@ -22,11 +28,93 @@ use std::sync::atomic::Ordering;
 
 pub struct AppServerCallbacks {
     pub state: Arc<AppState>,
+    /// When `true` (offline replay), suppresses real desktop window focus changes (`auto_switch`).
+    suppress_window_switch: bool,
 }
 
 impl AppServerCallbacks {
     pub fn new(state: Arc<AppState>) -> Self {
-        Self { state }
+        Self {
+            state,
+            suppress_window_switch: false,
+        }
+    }
+
+    pub fn new_offline_replay(state: Arc<AppState>) -> Self {
+        Self {
+            state,
+            suppress_window_switch: true,
+        }
+    }
+
+    fn record_in_game_feedback(&self, event_type: &str, status: &str, seq: u64, fb: &InGameFeedback<'_>) {
+        self.state.record_session_event_with("hud_feedback", || {
+            json!({
+                "event_type": event_type,
+                "status": status,
+                "seq": seq,
+                "shown": fb.shown,
+                "reason": fb.reason,
+                "output": fb.output,
+                "delivered": fb.delivered,
+                "sound": fb.sound,
+                "sound_played": fb.sound_played,
+            })
+        });
+    }
+}
+
+/// The community guide source of an AppSample pin from the extension payload
+/// (`type_code` + `community_guide`, sent by `provider_runtime.js` for markers whose popup shows
+/// comments). Returns `(pin_id, source)`.
+fn community_source_of(raw: &Value) -> Option<(String, CommunitySource)> {
+    let id = json_str_trimmed(raw.get("id"));
+    let doc_id = id.strip_prefix("appsample:")?;
+    if !json_truthy(raw.get("community_guide"), false) {
+        return None;
+    }
+    let source = CommunitySource::appsample(&json_str_trimmed(raw.get("type_code")), doc_id)?;
+    Some((id.clone(), source))
+}
+
+/// Whether the in-game HUD toast + chime should answer this web feedback.
+///
+/// A position-only M-Map sync (`SYNC_POSITION_ONLY` / `synced`) is always confirmed in game:
+/// the HoYoLAB page never beeps or toasts for it, so deferring to a visible map tab (for example
+/// on a second monitor) left the user with no feedback at all. Other feedback (marks, errors)
+/// keeps the visibility rule because the page plays its own beep for those.
+fn app_owns_feedback(event_type: &str, status: &str, native_feedback_wanted: impl FnOnce() -> bool) -> bool {
+    let position_only_sync =
+        event_type.eq_ignore_ascii_case("SYNC_POSITION_ONLY") && status.eq_ignore_ascii_case("synced");
+    position_only_sync || native_feedback_wanted()
+}
+
+/// What the app did in game for one web feedback. Recorded as a `hud_feedback` session event
+/// next to the `web_feedback` it answers, so `gh-sim qa` can check from a live recording that
+/// every confirmed M-Map sync got a toast and a chime.
+struct InGameFeedback<'a> {
+    shown: bool,
+    /// Why nothing was shown (empty when `shown`).
+    reason: &'a str,
+    /// `toast`, `nav_flash`, or empty when nothing was shown.
+    output: &'a str,
+    /// The toast/flash was handed to its HUD window (`show_toast` posted it).
+    delivered: bool,
+    sound: &'a str,
+    /// The chime was queued (false when the user muted sounds).
+    sound_played: bool,
+}
+
+impl<'a> InGameFeedback<'a> {
+    fn skipped(reason: &'a str) -> Self {
+        Self {
+            shown: false,
+            reason,
+            output: "",
+            delivered: false,
+            sound: "",
+            sound_played: false,
+        }
     }
 }
 
@@ -74,6 +162,8 @@ impl ServerCallbacks for AppServerCallbacks {
             "display_name_nav_undo": self.state.hotkey_mgr.get_display_name("nav_undo"),
             "hotkey_nav_guide": cfg.hotkey_nav_guide,
             "display_name_nav_guide": self.state.hotkey_mgr.get_display_name("nav_guide"),
+            "hotkey_nav_guide_next": cfg.hotkey_nav_guide_next,
+            "display_name_nav_guide_next": self.state.hotkey_mgr.get_display_name("nav_guide_next"),
             "hotkey_nav_next": cfg.hotkey_nav_next,
             "display_name_nav_next": self.state.hotkey_mgr.get_display_name("nav_next"),
             "hotkey_nav_layout": cfg.hotkey_nav_layout,
@@ -121,6 +211,10 @@ impl ServerCallbacks for AppServerCallbacks {
                 "app_update".into(),
                 self.state.updater.status_summary_json(&cfg.app_update_mode),
             );
+            m.insert(
+                "active_map_provider".into(),
+                Value::String(self.state.server.active_provider()),
+            );
         }
         out
     }
@@ -157,6 +251,20 @@ impl ServerCallbacks for AppServerCallbacks {
         let req = payload.as_object().cloned().unwrap_or_default();
         let event_type = json_str_trimmed(req.get("event_type")).to_ascii_uppercase();
         let status = json_str_trimmed(req.get("status")).to_ascii_lowercase();
+        let seq = req
+            .get("seq")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| json_i64(Some(v)).and_then(|n| u64::try_from(n).ok()))
+            })
+            .unwrap_or(0);
+        self.state.record_session_event_with("web_feedback", || {
+            json!({
+                "event_type": event_type,
+                "status": status,
+                "seq": seq,
+            })
+        });
         let action = json_str_trimmed(req.get("action")).to_ascii_lowercase();
         let pin_id = json_str_trimmed(req.get("pin_id"));
         let title_raw = json_str_trimmed(req.get("title"));
@@ -187,13 +295,28 @@ impl ServerCallbacks for AppServerCallbacks {
                 self.state
                     .nav_hud
                     .flash(&msg, gh_hud::nav_hud::HudPalette::Warning, 3.5);
-                self.state.audio.play("warning", false);
+                let sound_played = self.state.audio.play("warning", false);
+                self.record_in_game_feedback(
+                    &event_type,
+                    &status,
+                    seq,
+                    &InGameFeedback {
+                        shown: true,
+                        reason: "",
+                        output: "nav_flash",
+                        delivered: true,
+                        sound: "warning",
+                        sound_played,
+                    },
+                );
                 return Ok(json!(true));
             }
+            self.record_in_game_feedback(&event_type, &status, seq, &InGameFeedback::skipped("page_handles"));
             return Ok(json!(false));
         }
 
-        if !self.state.native_feedback_wanted() {
+        if !app_owns_feedback(&event_type, &status, || self.state.native_feedback_wanted()) {
+            self.record_in_game_feedback(&event_type, &status, seq, &InGameFeedback::skipped("map_tab_visible"));
             return Ok(json!(false));
         }
 
@@ -204,66 +327,53 @@ impl ServerCallbacks for AppServerCallbacks {
             .unwrap_or_else(|e| e.into_inner())
             .rect;
 
-        match status.as_str() {
-            "marked" => {
-                let title = if title_raw.is_empty() {
-                    t("toast.marked.title", &[])
-                } else {
-                    title_raw
-                };
-                self.state
-                    .hud_toast
-                    .show_toast(&title, &detail_raw, ToastKind::Success, 2400, rect);
-                self.state.audio.play("success", false);
-                Ok(json!(true))
+        let (title_key, kind, duration_ms, sound) = match status.as_str() {
+            "marked" => ("toast.marked.title", ToastKind::Success, 2400, "success"),
+            "already_marked" => ("toast.already_marked.title", ToastKind::Info, 2200, "info"),
+            "synced" => ("toast.synced.title", ToastKind::Info, 2000, "info"),
+            "no_nearby" | "no_coords" | "error" => ("toast.no_nearby.title", ToastKind::Warning, 2500, "warning"),
+            _ => {
+                self.record_in_game_feedback(&event_type, &status, seq, &InGameFeedback::skipped("unknown_status"));
+                return Ok(json!(false));
             }
-            "already_marked" => {
-                let title = if title_raw.is_empty() {
-                    t("toast.already_marked.title", &[])
-                } else {
-                    title_raw
-                };
-                self.state
-                    .hud_toast
-                    .show_toast(&title, &detail_raw, ToastKind::Info, 2200, rect);
-                self.state.audio.play("info", false);
-                Ok(json!(true))
-            }
-            "synced" => {
-                let title = if title_raw.is_empty() {
-                    t("toast.synced.title", &[])
-                } else {
-                    title_raw
-                };
-                self.state
-                    .hud_toast
-                    .show_toast(&title, &detail_raw, ToastKind::Info, 2000, rect);
-                self.state.audio.play("info", false);
-                Ok(json!(true))
-            }
-            "no_nearby" | "no_coords" | "error" => {
-                let title = if title_raw.is_empty() {
-                    t("toast.no_nearby.title", &[])
-                } else {
-                    title_raw
-                };
-                self.state
-                    .hud_toast
-                    .show_toast(&title, &detail_raw, ToastKind::Warning, 2500, rect);
-                self.state.audio.play("warning", false);
-                Ok(json!(true))
-            }
-            _ => Ok(json!(false)),
-        }
+        };
+        let title = if title_raw.is_empty() {
+            t(title_key, &[])
+        } else {
+            title_raw
+        };
+        let delivered = self
+            .state
+            .hud_toast
+            .show_toast(&title, &detail_raw, kind, duration_ms, rect);
+        let sound_played = self.state.audio.play(sound, false);
+        self.record_in_game_feedback(
+            &event_type,
+            &status,
+            seq,
+            &InGameFeedback {
+                shown: true,
+                reason: "",
+                output: "toast",
+                delivered,
+                sound,
+                sound_played,
+            },
+        );
+        Ok(json!(true))
     }
 
     fn on_quick_switch(&self) -> CoreResult<String> {
+        let active_prov = self.state.server.active_provider();
         let server_cb = self.state.server.clone();
         let cb = move || {
             server_cb.broadcast(json!({"type": "FOCUS_MAP_TAB"}), false, false);
         };
-        let target =
-            WindowSwitcher::toggle_game_and_browser(&crate::state::WINDOW_TITLES, Some(&cb));
+        let target = WindowSwitcher::toggle_game_and_browser_for_provider(
+            &crate::state::WINDOW_TITLES,
+            Some(active_prov.as_str()),
+            Some(&cb),
+        );
         Ok(target.to_owned())
     }
 
@@ -292,6 +402,7 @@ impl ServerCallbacks for AppServerCallbacks {
     }
 
     fn on_set_nav_hud(&self, payload: &Value) -> CoreResult<Value> {
+        self.state.record_web_input("on_set_nav_hud", payload);
         self.state.set_nav_hud(payload)
     }
 
@@ -334,6 +445,7 @@ impl ServerCallbacks for AppServerCallbacks {
     }
 
     fn on_nearby_pins(&self, payload: &Value) -> CoreResult<usize> {
+        self.state.record_web_input("on_nearby_pins", payload);
         let req = payload.as_object().cloned().unwrap_or_default();
         let map_id = json_i64(req.get("map_id")).unwrap_or(2) as i32;
         let raw_pins = req
@@ -348,14 +460,27 @@ impl ServerCallbacks for AppServerCallbacks {
             .filter_map(|item| normalize_raw_nav_pin(item, map_id, Some(&resolver)))
             .collect();
 
+        for item in &raw_pins {
+            if let Some((pin_id, source)) = community_source_of(item) {
+                self.state
+                    .guide_fetcher
+                    .register_community_source(&pin_id, source);
+            }
+        }
+
         for pin in &mut norm_pins {
+            if !PinGuideFetcher::is_fetchable_id(&pin.id)
+                && (!pin.description.is_empty() || !pin.image_url.is_empty())
+            {
+                self.state.guide_fetcher.register_inline_guide(
+                    &pin.id,
+                    &pin.description,
+                    &pin.image_url,
+                    None,
+                );
+            }
             if let Some(cached) = self.state.guide_fetcher.get_cached(&pin.id, None) {
-                if !cached.description.is_empty() {
-                    pin.description = cached.description;
-                }
-                if !cached.image_url.is_empty() && pin.image_url.is_empty() {
-                    pin.image_url = cached.image_url;
-                }
+                merge_guide_into_pin(pin, &cached);
             }
         }
 
@@ -391,6 +516,7 @@ impl ServerCallbacks for AppServerCallbacks {
     }
 
     fn on_nav_command(&self, payload: &Value) -> CoreResult<Value> {
+        self.state.record_web_input("on_nav_command", payload);
         let req = payload.as_object().cloned().unwrap_or_default();
         let act_str = json_str_trimmed(req.get("action")).to_ascii_lowercase();
         let pin_id = req
@@ -411,12 +537,21 @@ impl ServerCallbacks for AppServerCallbacks {
                     "Invalid pin payload for lock_target".to_owned(),
                 ));
             };
+            if let Some((pin_id, source)) = community_source_of(&pin_val) {
+                self.state
+                    .guide_fetcher
+                    .register_community_source(&pin_id, source);
+            }
             if let Some(cached) = self.state.guide_fetcher.get_cached(&pin.id, None) {
-                if !cached.description.is_empty() && pin.description.is_empty() {
-                    pin.description = cached.description;
-                }
-                if !cached.image_url.is_empty() && pin.image_url.is_empty() {
-                    pin.image_url = cached.image_url;
+                if cached.suggestion.is_some() {
+                    merge_guide_into_pin(&mut pin, &cached);
+                } else {
+                    if !cached.description.is_empty() && pin.description.is_empty() {
+                        pin.description = cached.description;
+                    }
+                    if !cached.image_url.is_empty() && pin.image_url.is_empty() {
+                        pin.image_url = cached.image_url;
+                    }
                 }
             }
             let (locked_pin, summary) = {
@@ -440,7 +575,7 @@ impl ServerCallbacks for AppServerCallbacks {
             self.state.broadcast_target_lock_state();
             self.state.push_lan_snapshot(true);
             let mut switched_to: Option<String> = None;
-            if json_truthy(req.get("auto_switch"), false) {
+            if !self.suppress_window_switch && json_truthy(req.get("auto_switch"), false) {
                 switched_to = self.on_quick_switch().ok();
             }
             return Ok(json!({
@@ -459,7 +594,7 @@ impl ServerCallbacks for AppServerCallbacks {
                     .nav_controller
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let cleared = nav.clear_target_lock();
+                let cleared = nav.clear_user_locks();
                 let tgt = nav.current_target().map(NavPin::to_wire_json);
                 let sum = serde_json::to_value(nav.summary()).unwrap_or(Value::Null);
                 (cleared, tgt, sum)
@@ -624,6 +759,7 @@ impl ServerCallbacks for AppServerCallbacks {
     }
 
     fn on_plan_tsp_route(&self, payload: &Value) -> CoreResult<Value> {
+        self.state.record_web_input("on_plan_tsp_route", payload);
         let req = payload.as_object().cloned().unwrap_or_default();
         let map_id = json_i64(req.get("map_id")).unwrap_or(2) as i32;
         let teleport_penalty = json_f64(req.get("teleport_penalty"))
@@ -723,6 +859,7 @@ impl ServerCallbacks for AppServerCallbacks {
     }
 
     fn on_route_command(&self, payload: &Value) -> CoreResult<Value> {
+        self.state.record_web_input("on_route_command", payload);
         self.state.handle_route_command(payload)
     }
 
@@ -897,6 +1034,54 @@ impl ServerCallbacks for AppServerCallbacks {
 
     fn on_app_update(&self, payload: &Value) -> CoreResult<Value> {
         self.state.handle_app_update_command(payload)
+    }
+
+    fn on_calibrate_provider(&self, payload: &Value) -> CoreResult<Value> {
+        let map_id = payload
+            .as_object()
+            .and_then(|o| json_i64(o.get("map_id")))
+            .unwrap_or(2) as i32;
+        let canonical_anchors: Vec<CanonicalAnchor> = self
+            .state
+            .maps_db
+            .maps
+            .get(&map_id)
+            .map(|m| {
+                m.waypoints
+                    .iter()
+                    .filter(|w| matches!(w.label_id, 2 | 3 | 154))
+                    .map(|w| CanonicalAnchor {
+                        x: w.x_pos,
+                        y: w.y_pos,
+                        label_id: w.label_id,
+                        area_id: w.area_id,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        execute_provider_calibration(payload, &canonical_anchors)
+    }
+
+    fn on_active_provider_change(&self, _provider_id: &str) {
+        let had_lock = {
+            let mut nav = self
+                .state
+                .nav_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            nav.clear_for_provider_switch()
+        };
+        if had_lock {
+            self.state.server.broadcast(
+                json!({
+                    "type": "TARGET_LOCK_UPDATED",
+                    "locked_target": Value::Null,
+                }),
+                false,
+                false,
+            );
+        }
+        self.state.push_lan_snapshot(true);
     }
 }
 
@@ -1212,12 +1397,13 @@ mod tests {
         assert_eq!(handled_unmark, json!(true));
 
         let want_unmark = t("hud.flash.web_unmark_failed", &[]);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while std::time::Instant::now() < deadline {
             if state.nav_hud.last_render_meta().subtitle == want_unmark {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            state.nav_hud.wait_for_render_meta(rem, |m| m.subtitle == want_unmark);
         }
         let meta_unmark = state.nav_hud.last_render_meta();
         assert_eq!(meta_unmark.subtitle, want_unmark);
@@ -1244,17 +1430,805 @@ mod tests {
         );
 
         let want_mark = t("hud.flash.web_failed", &[]);
-        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while std::time::Instant::now() < deadline2 {
             if state.nav_hud.last_render_meta().subtitle == want_mark {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            let rem = deadline2.saturating_duration_since(std::time::Instant::now());
+            state.nav_hud.wait_for_render_meta(rem, |m| m.subtitle == want_mark);
         }
         let meta_mark = state.nav_hud.last_render_meta();
         assert_eq!(meta_mark.subtitle, want_mark);
         assert_eq!(meta_mark.palette, gh_hud::nav_hud::HudPalette::Warning);
 
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn m_map_position_sync_is_always_confirmed_in_game_even_with_a_visible_map_tab() {
+        // A visible map tab on a second monitor makes native_feedback_wanted() false.
+        assert!(app_owns_feedback("SYNC_POSITION_ONLY", "synced", || false));
+        assert!(app_owns_feedback("sync_position_only", "SYNCED", || false));
+        // Marks and errors keep deferring to a visible page (it beeps itself).
+        assert!(!app_owns_feedback("SYNC_AND_MARK", "marked", || false));
+        assert!(!app_owns_feedback("SYNC_POSITION_ONLY", "error", || false));
+        assert!(!app_owns_feedback("SYNC_AND_MARK", "synced", || false));
+        // Nobody can see a map tab: the app answers everything, as before.
+        assert!(app_owns_feedback("SYNC_AND_MARK", "marked", || true));
+        assert!(app_owns_feedback("SYNC_POSITION_ONLY", "error", || true));
+    }
+
+    #[test]
+    fn on_action_feedback_records_web_feedback_event_only_when_recorder_active() {
+        let seq_id = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gh_app_cb_fb_ev_{}_{seq_id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let state = make_test_state(&tmp_root);
+        let cb = AppServerCallbacks::new(Arc::clone(&state));
+        let rec = crate::session_recorder::SessionRecorder::new(
+            crate::session_recorder::SessionRecorderConfig {
+                seconds: 0.0,
+                fps: crate::session_recorder::DEFAULT_SESSION_FPS,
+                codec: crate::session_recorder::SessionCodec::Libx264Rgb,
+                ffmpeg_path: std::env::current_exe().unwrap(),
+                out_root: tmp_root.join("out"),
+                tiles_dir: tmp_root.join("tiles"),
+                ug_overlays_dir: tmp_root.join("ug"),
+                paimon_cache_path: tmp_root.join("paimon.npz"),
+                data_dir: tmp_root.join("data"),
+                data_source: "dev".to_owned(),
+                maps_db: Arc::clone(&state.maps_db),
+                max_queue: 16,
+            },
+            None,
+        )
+        .unwrap();
+
+        // Active recorder receives events for every feedback, including missing seq -> 0
+        *state.session_recorder.lock().unwrap() = Some(Arc::clone(&rec));
+        let _ = cb
+            .on_action_feedback(&json!({
+                "event_type": "sync_position_only",
+                "status": "Synced",
+                "seq": 42
+            }))
+            .unwrap();
+        let _ = cb
+            .on_action_feedback(&json!({
+                "event_type": "NAV_MARK",
+                "status": "marked"
+            }))
+            .unwrap();
+
+        // Every web feedback is followed by one `hud_feedback` saying what the game showed.
+        let evs = rec.take_pending_events_for_test();
+        assert_eq!(evs.len(), 4, "events: {evs:?}");
+        assert_eq!(evs[0]["kind"], "web_feedback");
+        assert_eq!(evs[0]["event_type"], "SYNC_POSITION_ONLY");
+        assert_eq!(evs[0]["status"], "synced");
+        assert_eq!(evs[0]["seq"], 42);
+        assert!(evs[0]["ts"].as_f64().is_some());
+
+        // A confirmed M-Map sync always gets a toast + info chime in game, whatever the tab state.
+        assert_eq!(evs[1]["kind"], "hud_feedback");
+        assert_eq!(evs[1]["event_type"], "SYNC_POSITION_ONLY");
+        assert_eq!(evs[1]["seq"], 42);
+        assert_eq!(evs[1]["shown"], true);
+        assert_eq!(evs[1]["output"], "toast");
+        assert_eq!(evs[1]["sound"], "info");
+
+        assert_eq!(evs[2]["kind"], "web_feedback");
+        assert_eq!(evs[2]["event_type"], "NAV_MARK");
+        assert_eq!(evs[2]["status"], "marked");
+        assert_eq!(evs[2]["seq"], 0);
+
+        // A successful NAV_MARK is the page's to confirm.
+        assert_eq!(evs[3]["kind"], "hud_feedback");
+        assert_eq!(evs[3]["event_type"], "NAV_MARK");
+        assert_eq!(evs[3]["shown"], false);
+        assert_eq!(evs[3]["reason"], "page_handles");
+
+        // Finished recorder records nothing
+        rec.finish();
+        let _ = cb
+            .on_action_feedback(&json!({
+                "event_type": "SYNC_POSITION_ONLY",
+                "status": "synced",
+                "seq": 43
+            }))
+            .unwrap();
+        assert!(rec.take_pending_events_for_test().is_empty());
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn web_input_callbacks_record_sanitized_deduplicated_payloads_when_active() {
+        let seq_id = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gh_app_cb_web_rec_{}_{seq_id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let state = make_test_state(&tmp_root);
+        let cb = AppServerCallbacks::new_offline_replay(Arc::clone(&state));
+        let rec = crate::session_recorder::SessionRecorder::new(
+            crate::session_recorder::SessionRecorderConfig {
+                seconds: 0.0,
+                fps: crate::session_recorder::DEFAULT_SESSION_FPS,
+                codec: crate::session_recorder::SessionCodec::Libx264Rgb,
+                ffmpeg_path: std::env::current_exe().unwrap(),
+                out_root: tmp_root.join("out"),
+                tiles_dir: tmp_root.join("tiles"),
+                ug_overlays_dir: tmp_root.join("ug"),
+                paimon_cache_path: tmp_root.join("paimon.npz"),
+                data_dir: tmp_root.join("data"),
+                data_source: "dev".to_owned(),
+                maps_db: Arc::clone(&state.maps_db),
+                max_queue: 16,
+            },
+            None,
+        )
+        .unwrap();
+        *state.session_recorder.lock().unwrap() = Some(Arc::clone(&rec));
+
+        // 1. on_nearby_pins (with sensitive key + duplicate)
+        let pins_payload = json!({
+            "map_id": 2,
+            "cookie": "ltoken_v2=secret",
+            "pins": [{"id": "101", "lat": 10.0, "lng": 20.0, "name": "Chest A"}]
+        });
+        assert_eq!(cb.on_nearby_pins(&pins_payload).unwrap(), 1);
+        assert_eq!(cb.on_nearby_pins(&pins_payload).unwrap(), 1);
+
+        // 2. on_nav_command (lock_target with auto_switch suppressed in offline replay)
+        let _ = cb
+            .on_nav_command(&json!({
+                "action": "lock_target",
+                "pin": {"id": "101", "lat": 10.0, "lng": 20.0, "name": "Chest A"},
+                "auto_switch": true,
+                "authorization": "Bearer secret"
+            }))
+            .unwrap();
+
+        // 3. on_route_command
+        let _ = cb.on_route_command(&json!({"action": "status"})).unwrap();
+
+        // 4. on_plan_tsp_route
+        let _ = cb
+            .on_plan_tsp_route(&json!({
+                "map_id": 2,
+                "pins": [{"id": 101, "lat": 10.0, "lng": 20.0}],
+                "start_pos": {"lat": 0.0, "lng": 0.0}
+            }))
+            .unwrap();
+
+        // 5. on_set_nav_hud
+        let _ = cb
+            .on_set_nav_hud(&json!({"enabled": true, "position": "under_minimap"}))
+            .unwrap();
+
+        let (recorded, skipped, by_cb) = rec.web_input_stats();
+        assert_eq!(recorded, 5);
+        assert_eq!(skipped, 1);
+        assert_eq!(by_cb.get("on_nearby_pins"), Some(&1));
+
+        let items = rec.drain_pending_web_inputs();
+        assert_eq!(items.len(), 5);
+        let cbs: Vec<&str> = items.iter().map(|i| i.callback.as_str()).collect();
+        assert_eq!(
+            cbs,
+            vec![
+                "on_nearby_pins",
+                "on_nav_command",
+                "on_route_command",
+                "on_plan_tsp_route",
+                "on_set_nav_hud",
+            ]
+        );
+        assert!(items[0].payload.get("cookie").is_none());
+        assert!(items[1].payload.get("authorization").is_none());
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn on_nav_command_unlock_clears_cycle_lock_and_restores_proximity_takeover() {
+        let seq_id = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gh_app_cb_cycle_unlock_{}_{seq_id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let state = make_test_state(&tmp_root);
+        let cb = AppServerCallbacks::new_offline_replay(Arc::clone(&state));
+        assert_eq!(
+            cb.on_nearby_pins(&json!({
+                "map_id": 2,
+                "pins": [
+                    {"id": "pin_near", "lat": 0.0, "lng": 0.0, "name": "Near Chest"},
+                    {"id": "pin_far", "lat": -60.0, "lng": 0.0, "name": "Far Chest"}
+                ]
+            }))
+            .unwrap(),
+            2
+        );
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            let g0 = nav.compute_guidance(-5.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "");
+            assert_eq!(g0.target.as_ref().map(|p| p.id.as_str()), Some("pin_near"));
+        }
+
+        // Cycle via web nav_command `next`, then unlock via `unlock_target`.
+        let next_res = cb.on_nav_command(&json!({"action": "next"})).unwrap();
+        assert_eq!(next_res["target"]["id"], "pin_far");
+        assert_eq!(
+            state.nav_controller.lock().unwrap().user_locked_id(),
+            Some("pin_far")
+        );
+
+        let unlock_res = cb.on_nav_command(&json!({"action": "unlock_target"})).unwrap();
+        assert_eq!(unlock_res["ok"], json!(true));
+        assert_eq!(unlock_res["cleared"], json!(true));
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            assert!(nav.user_locked_id().is_none());
+            let g_after =
+                nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "");
+            assert_eq!(
+                g_after.target.as_ref().map(|p| p.id.as_str()),
+                Some("pin_near")
+            );
+        }
+
+        // Second unlock when no lock is active reports cleared = false.
+        let noop_res = cb
+            .on_nav_command(&json!({"action": "clear_target_lock"}))
+            .unwrap();
+        assert_eq!(noop_res["ok"], json!(true));
+        assert_eq!(noop_res["cleared"], json!(false));
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn on_calibrate_provider_filters_waypoint_labels_and_handles_insufficient_anchors() {
+        use crate::state::make_test_state_with_db;
+        use gh_core::multimap::{MapMeta, MultimapDb, WaypointEntry};
+
+        let seq_id = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gh_app_cb_calibrate_{}_{seq_id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let sx = 0.00015_f64;
+        let sy = -0.00015_f64;
+        let bx = 0.42_f64;
+        let dy = 0.18_f64;
+
+        let mut waypoints = Vec::new();
+        let mut provider_anchors = Vec::new();
+        // 12 valid calibration anchors across label_id in {2 (Statue), 3 (Teleport), 154 (Domain)}.
+        let valid_labels = [2, 3, 154];
+        for i in 0..12 {
+            let cx = -4000.0 + (i as f64) * 700.0;
+            let cy = -2500.0 + ((i % 4) as f64) * 1400.0;
+            let lid = valid_labels[i % valid_labels.len()];
+            waypoints.push(WaypointEntry {
+                id: 1000 + i as i64,
+                label_id: lid,
+                x_pos: cx,
+                y_pos: cy,
+                area_id: 1,
+                map_id: 2,
+                ..Default::default()
+            });
+            provider_anchors.push(json!({
+                "x": sx * cx + bx,
+                "y": sy * cy + dy,
+                "is_statue": lid == 2,
+            }));
+        }
+        // Non-anchor distractors (label_id = 5, 17, 85) MUST be excluded by on_calibrate_provider.
+        for (idx, lid) in [5, 17, 85].iter().enumerate() {
+            waypoints.push(WaypointEntry {
+                id: 9000 + idx as i64,
+                label_id: *lid,
+                x_pos: 50000.0 + (idx as f64) * 100.0,
+                y_pos: -50000.0,
+                area_id: 1,
+                map_id: 2,
+                ..Default::default()
+            });
+        }
+
+        let mut db = MultimapDb::default();
+        db.maps.insert(
+            2,
+            MapMeta {
+                id: 2,
+                name: "Teyvat".to_owned(),
+                waypoints,
+                ..Default::default()
+            },
+        );
+
+        let state = make_test_state_with_db(&tmp_root, None, None, Some(Arc::new(db)));
+        let cb = AppServerCallbacks::new_offline_replay(Arc::clone(&state));
+
+        // 1. Valid anchors calibrate cleanly and count ONLY the 12 anchors with label_id in 2|3|154.
+        let res = cb
+            .on_calibrate_provider(&json!({
+                "provider_id": "custom_cb",
+                "map_id": 2,
+                "expected_y_flip": true,
+                "anchors": provider_anchors,
+            }))
+            .expect("valid calibration");
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["provider"], json!("custom_cb"));
+        assert_eq!(res["map_id"], json!(2));
+        assert_eq!(res["transform"]["total_canonical_anchors"], json!(12));
+        assert_eq!(res["transform"]["matched_anchors"], json!(12));
+        assert!(res["transform"]["rmse_canonical"].as_f64().unwrap() < 0.05);
+
+        // 2. Insufficient provider anchors (< 3) on non-seed provider returns Err.
+        let err_few = cb.on_calibrate_provider(&json!({
+            "provider_id": "custom_cb",
+            "map_id": 2,
+            "anchors": [{"x": 0.1, "y": 0.2}, {"x": 0.3, "y": 0.4}],
+        }));
+        assert!(err_few.is_err(), "expected error on < 3 provider anchors");
+
+        // 3. Missing map_id in maps_db yields 0 canonical anchors -> Err on non-seed provider.
+        let err_missing_map = cb.on_calibrate_provider(&json!({
+            "provider_id": "custom_cb",
+            "map_id": 999,
+            "anchors": provider_anchors,
+        }));
+        assert!(err_missing_map.is_err(), "expected error on missing map_id");
+
+        // 4. Built-in seed provider (appsample map 2) falls back to seed when anchors are missing.
+        let seed_fb = cb
+            .on_calibrate_provider(&json!({
+                "provider_id": "appsample",
+                "map_id": 2,
+                "anchors": [],
+            }))
+            .expect("appsample seed fallback");
+        assert_eq!(seed_fb["ok"], json!(true));
+        assert_eq!(seed_fb["transform"]["source"], json!("seed_appsample_v72"));
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn on_active_provider_change_clears_lock_and_broadcasts_only_when_locked() {
+        let seq_id = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gh_app_cb_prov_switch_{}_{seq_id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let state = make_test_state(&tmp_root);
+        let cb = AppServerCallbacks::new_offline_replay(Arc::clone(&state));
+        let port = state.server.start().await.expect("start sync server");
+
+        // 1. Unlocked state: switching provider emits NO spurious TARGET_LOCK_UPDATED broadcast.
+        let seq0 = state.server.latest_seq();
+        cb.on_active_provider_change("appsample");
+        assert_eq!(
+            state.server.latest_seq(),
+            seq0,
+            "unlocked provider change must not emit spurious broadcast"
+        );
+
+        // 2. Lock a target pin via on_nav_command, then switch provider -> clears lock and
+        //    broadcasts TARGET_LOCK_UPDATED { locked_target: null }.
+        let lock_res = cb
+            .on_nav_command(&json!({
+                "action": "lock_target",
+                "pin": {
+                    "id": "appsample:7101",
+                    "name": "Exquisite Chest",
+                    "lat": 10.0,
+                    "lng": 20.0,
+                    "map_id": 2
+                }
+            }))
+            .expect("lock target");
+        assert_eq!(lock_res["ok"], json!(true));
+        assert!(
+            state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .locked_target_pin()
+                .is_some()
+        );
+
+        let seq_before = state.server.latest_seq();
+        cb.on_active_provider_change("kongying");
+        assert!(
+            state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .locked_target_pin()
+                .is_none(),
+            "active provider switch must clear locked_target_pin"
+        );
+        assert!(
+            state.server.latest_seq() > seq_before,
+            "clearing active lock must broadcast TARGET_LOCK_UPDATED"
+        );
+
+        let (code, ev) = tokio::task::spawn_blocking(move || {
+            http_request(port, "GET", &format!("/poll?since={seq_before}"), None)
+        })
+        .await
+        .unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(ev["type"], json!("TARGET_LOCK_UPDATED"));
+        assert_eq!(ev["locked_target"], Value::Null);
+
+        // 3. Subsequent switch while unlocked emits no spurious clear broadcast.
+        let seq_after = state.server.latest_seq();
+        cb.on_active_provider_change("hoyolab");
+        assert_eq!(state.server.latest_seq(), seq_after);
+
+        state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    /// End-to-end over the real sync server: the user follows a locked HoYoLAB pin, closes the
+    /// HoYoLAB tab and opens AppSample while the app keeps running. The old target and lock must
+    /// go, the HUD must pick an AppSample pin, and its Guide card must come from AppSample's inline
+    /// image (no HoYoLAB lookup for the namespaced id) and name AppSample as the source.
+    #[tokio::test]
+    async fn switching_web_map_tabs_moves_target_and_guide_to_the_new_provider() {
+        use gh_net::pin_guide::{PinGuideConfig, PinGuideFetcher};
+        use std::sync::Mutex as StdMutex;
+        use std::time::{Duration, Instant};
+
+        const AS_IMG: &str = "https://game-cdn.appsample.com/gim/item-imgs/15130.jpg";
+        let seq_id = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gh_app_cb_tab_switch_guide_{}_{seq_id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        // Guide fetcher with mocked network: HoYoLAB point-info JSON and image bytes are recorded.
+        let json_urls: Arc<StdMutex<Vec<String>>> = Arc::default();
+        let byte_urls: Arc<StdMutex<Vec<String>>> = Arc::default();
+        let png = {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 120, 40, 255]))
+                .write_to(&mut buf, image::ImageFormat::Png)
+                .unwrap();
+            buf.into_inner()
+        };
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some({
+                let urls = Arc::clone(&json_urls);
+                Arc::new(move |url: &str| {
+                    urls.lock().unwrap().push(url.to_owned());
+                    Ok(json!({"retcode": 0, "data": {"info": {"content": "HoYoLAB tip", "img": ""}}}))
+                })
+            }),
+            fetch_bytes: Some({
+                let urls = Arc::clone(&byte_urls);
+                Arc::new(move |url: &str| {
+                    urls.lock().unwrap().push(url.to_owned());
+                    Ok(png.clone())
+                })
+            }),
+            ..Default::default()
+        });
+
+        let state = crate::state::make_test_state_with_guide_fetcher(&tmp_root, fetcher);
+        let cb = Arc::new(AppServerCallbacks::new(Arc::clone(&state)));
+        state
+            .server
+            .set_callbacks(Some(Arc::clone(&cb) as Arc<dyn ServerCallbacks>));
+        let port = state.server.start().await.expect("start sync server");
+        let post = |path: &'static str, body: Value| async move {
+            tokio::task::spawn_blocking(move || {
+                http_request(port, "POST", path, Some(&body.to_string()))
+            })
+            .await
+            .unwrap()
+        };
+        // Same per-tick step the tracking loop runs: compute guidance, then refresh the Guide card.
+        let tick_target = |state: &Arc<AppState>| {
+            let g = state.nav_controller.lock().unwrap().compute_guidance(
+                100.0, 200.5, Some(0.0), 2, None, false, "TRACKING", "",
+            );
+            state.ensure_guide(g.target.as_ref());
+            g.target
+        };
+        // Hang guard only; returns as soon as the async guide worker has filled the cache.
+        let wait_guide = |state: &Arc<AppState>, pin_id: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(g) = state.guide_fetcher.get_cached(pin_id, None) {
+                    return g;
+                }
+                assert!(Instant::now() < deadline, "guide for {pin_id} never arrived");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // 1. HoYoLAB tab is the owner; the user locks a HoYoLAB pin and opens its guide.
+        let (code, _) = post(
+            "/nearby_pins",
+            json!({
+                "tab_id": "hl_tab", "provider_id": "hoyolab", "tab_visible": true,
+                "tab_focused": true, "user_initiated": true, "map_id": 2,
+                "pins": [{"id": "107596", "name": "Chest", "lat": 100.0, "lng": 200.0, "map_id": 2}]
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        cb.on_nav_command(&json!({
+            "action": "lock_target",
+            "pin": {"id": "107596", "name": "Chest", "lat": 100.0, "lng": 200.0, "map_id": 2}
+        }))
+        .expect("lock HoYoLAB pin");
+        let t1 = tick_target(&state).expect("HoYoLAB target");
+        assert_eq!(t1.id, "107596");
+        assert_eq!(wait_guide(&state, "107596").description, "HoYoLAB tip");
+        let hoyolab_calls = json_urls.lock().unwrap().len();
+        assert!(hoyolab_calls > 0, "HoYoLAB pin guide comes from HoYoLAB");
+
+        // 2. The user closes the HoYoLAB tab and opens AppSample, which reports its nearby pins.
+        let (code, _) = post(
+            "/tab_visibility",
+            json!({"tab_id": "hl_tab", "visible": false, "closing": true, "provider_id": "hoyolab"}),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let (code, _) = post(
+            "/nearby_pins",
+            json!({
+                "tab_id": "as_tab", "provider_id": "appsample", "tab_visible": true,
+                "tab_focused": true, "user_initiated": true, "map_id": 2,
+                "pins": [
+                    {"id": "appsample:15130", "name": "Book", "lat": 100.0, "lng": 200.3,
+                     "map_id": 2, "image_url": AS_IMG, "description": ""},
+                    {"id": "appsample:301", "name": "Anemoculus", "lat": 100.0, "lng": 202.0,
+                     "map_id": 2, "image_url": "", "description": ""}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(state.server.active_provider(), "appsample");
+        {
+            let nav = state.nav_controller.lock().unwrap();
+            assert!(nav.locked_target_pin().is_none(), "old HoYoLAB lock must be cleared");
+            assert!(nav.get_pin("107596").is_none(), "HoYoLAB pin must not survive the switch");
+        }
+
+        // 3. Next tick: the target and its Guide card come from AppSample.
+        let t2 = tick_target(&state).expect("AppSample target");
+        assert_eq!(t2.id, "appsample:15130");
+        assert_eq!(t2.image_url, AS_IMG);
+        let g2 = wait_guide(&state, "appsample:15130");
+        assert!(g2.ok, "inline AppSample guide must load: {g2:?}");
+        assert_eq!(g2.image_url, AS_IMG);
+        assert_eq!(
+            json_urls.lock().unwrap().len(),
+            hoyolab_calls,
+            "a namespaced AppSample pin must never trigger a HoYoLAB lookup: {:?}",
+            json_urls.lock().unwrap()
+        );
+        assert!(byte_urls.lock().unwrap().iter().any(|u| u == AS_IMG));
+        assert_eq!(gh_hud::nav_hud::guide_source_name(&t2.id), "AppSample");
+
+        state.server.set_callbacks(None);
+        state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    /// End-to-end over the real sync server: an AppSample pin whose popup shows community
+    /// comments gets the summary and the top-voted screenshot as its guide, a non-screenshot is
+    /// skipped, and the "next guide suggestion" hotkey swaps the target's image and text.
+    #[tokio::test]
+    async fn appsample_community_guide_steps_with_next_suggestion_hotkey() {
+        use gh_net::pin_guide::{PinGuideConfig, PinGuideFetcher};
+        use std::sync::Mutex as StdMutex;
+        use std::time::{Duration, Instant};
+
+        const SHOT1: &str = "https://game-cdn.appsample.com/gim/comments/o17/107156/one.jpg";
+        const SHOT2: &str = "https://game-cdn.appsample.com/gim/comments/o17/107156/two.jpg";
+        let seq_id = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gh_app_cb_community_guide_{}_{seq_id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let png = |w: u32, h: u32| {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(w, h, image::Rgba([90, 120, 160, 255]))
+                .write_to(&mut buf, image::ImageFormat::Png)
+                .unwrap();
+            buf.into_inner()
+        };
+        let (landscape, portrait) = (png(640, 360), png(360, 640));
+        let json_urls: Arc<StdMutex<Vec<String>>> = Arc::default();
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            lang_getter: Arc::new(|| "vi".to_owned()),
+            fetch_json: Some({
+                let urls = Arc::clone(&json_urls);
+                Arc::new(move |url: &str| {
+                    urls.lock().unwrap().push(url.to_owned());
+                    Ok(json!({"data": {
+                        "summary": {"content": "Between the boxes below the ledge."},
+                        "comments": [
+                            {"content": "selfie time", "lang": "en", "vote": 99,
+                             "image": "/gim/comments/o17/107156/selfie.jpg"},
+                            {"content": "between the boxes", "lang": "en", "vote": 50,
+                             "image": "/gim/comments/o17/107156/one.jpg"},
+                            {"content": "under the snow", "lang": "en", "vote": 20,
+                             "image": "/gim/comments/o17/107156/two.jpg"}
+                        ]
+                    }}))
+                })
+            }),
+            fetch_bytes: Some(Arc::new(move |url: &str| {
+                Ok(if url.ends_with("/selfie.jpg") { portrait.clone() } else { landscape.clone() })
+            })),
+            ..Default::default()
+        });
+
+        let state = crate::state::make_test_state_with_guide_fetcher(&tmp_root, fetcher);
+        let cb = Arc::new(AppServerCallbacks::new(Arc::clone(&state)));
+        state
+            .server
+            .set_callbacks(Some(Arc::clone(&cb) as Arc<dyn ServerCallbacks>));
+        let port = state.server.start().await.expect("start sync server");
+        let post = |path: &'static str, body: Value| async move {
+            tokio::task::spawn_blocking(move || {
+                http_request(port, "POST", path, Some(&body.to_string()))
+            })
+            .await
+            .unwrap()
+        };
+        // Hang guard only: returns as soon as the condition holds.
+        let wait_until = |what: &str, mut ok: Box<dyn FnMut() -> bool + '_>| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ok() {
+                assert!(Instant::now() < deadline, "{what} never happened");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let target_pin = |state: &Arc<AppState>| {
+            state.nav_controller.lock().unwrap().get_pin("appsample:107156").cloned().unwrap()
+        };
+
+        let (code, _) = post(
+            "/nearby_pins",
+            json!({
+                "tab_id": "as_tab", "provider_id": "appsample", "tab_visible": true,
+                "tab_focused": true, "user_initiated": true, "map_id": 2,
+                "pins": [
+                    {"id": "appsample:107156", "name": "Common Chest", "lat": 100.0, "lng": 200.3,
+                     "map_id": 2, "image_url": "", "description": "",
+                     "type_code": "o17", "community_guide": true},
+                    {"id": "appsample:55", "name": "Plant", "lat": 100.0, "lng": 260.0,
+                     "map_id": 2, "image_url": "", "description": "",
+                     "type_code": "o90", "community_guide": false}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(state.guide_fetcher.has_community_source("appsample:107156"));
+        assert!(!state.guide_fetcher.has_community_source("appsample:55"), "level-0 pins have no thread");
+
+        // The tracking loop's per-tick step picks the pin and loads its guide.
+        let g = state.nav_controller.lock().unwrap().compute_guidance(
+            100.0, 200.5, Some(0.0), 2, None, false, "TRACKING", "",
+        );
+        assert_eq!(g.target.as_ref().map(|t| t.id.as_str()), Some("appsample:107156"));
+        state.ensure_guide(g.target.as_ref());
+        wait_until("first suggestion", Box::new(|| target_pin(&state).image_url == SHOT1));
+        let pin = target_pin(&state);
+        assert_eq!(
+            pin.description,
+            "Between the boxes below the ledge.\n\u{201C}between the boxes\u{201D}"
+        );
+        assert_eq!(state.guide_fetcher.community_position(&pin.id, None), Some((1, 2)));
+        assert_eq!(json_urls.lock().unwrap().len(), 1);
+        assert!(json_urls.lock().unwrap()[0].contains("collection=o17&docId=107156"));
+
+        // Next suggestion hotkey: opens the guide card and swaps image and text.
+        assert!(!state.nav_hud.is_guide_open());
+        state.handle_nav_guide_next_hotkey();
+        assert!(state.nav_hud.is_guide_open());
+        wait_until("second suggestion", Box::new(|| target_pin(&state).image_url == SHOT2));
+        assert!(target_pin(&state).description.ends_with("\u{201C}under the snow\u{201D}"));
+        assert_eq!(state.guide_fetcher.community_position("appsample:107156", None), Some((2, 2)));
+
+        // A /nearby_pins refresh keeps the suggestion the player picked.
+        let (code, _) = post(
+            "/nearby_pins",
+            json!({
+                "tab_id": "as_tab", "provider_id": "appsample", "tab_visible": true,
+                "tab_focused": true, "user_initiated": false, "map_id": 2,
+                "pins": [
+                    {"id": "appsample:107156", "name": "Common Chest", "lat": 100.0, "lng": 200.3,
+                     "map_id": 2, "image_url": "", "description": "",
+                     "type_code": "o17", "community_guide": true}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(target_pin(&state).image_url, SHOT2);
+
+        // Past the last suggestion it wraps to the first; the thread is fetched only once.
+        state.handle_nav_guide_next_hotkey();
+        wait_until("wrap to first", Box::new(|| target_pin(&state).image_url == SHOT1));
+        assert_eq!(json_urls.lock().unwrap().len(), 1);
+
+        state.server.set_callbacks(None);
+        state.server.stop().await;
         state.nav_hud.close();
         state.hud_toast.close();
         state.guide_fetcher.stop();
