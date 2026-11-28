@@ -24,6 +24,7 @@ use crate::ops::phase_correlate::create_hanning_window;
 use crate::ops::ransac_similarity::estimate_affine_partial_2d_ransac;
 use crate::ops::resize::{resize_f32, resize_u8, resize_u8_hwc};
 use crate::ops::sift::SiftExtractor;
+use rayon::prelude::*;
 use crate::ops::sobel::sobel_magnitude_u8_f32;
 use crate::ops::warp::{get_rotation_matrix_2d, invert_affine_transform, warp_affine_u8};
 use crate::ops::{BorderMode, CvError, CvResult, Interpolation, KeyPoint, TemplateMatchMode};
@@ -80,8 +81,12 @@ const UG_WAYPOINT_PROBES_PER_STEP: usize = 4;
 const UG_WAYPOINT_PROBES_PER_STEP_COLD: usize = 16;
 /// SIFT inliers needed for an underground-waypoint hit (confirmed on a second frame).
 const UG_WAYPOINT_MIN_INLIERS: usize = 12;
-/// SIFT inliers that accept an underground-waypoint hit without the confirmation frame.
-const UG_WAYPOINT_INSTANT_INLIERS: usize = 22;
+/// Candidates scored per step while verifying a hit against every underground waypoint.
+const UG_WAYPOINT_SCAN_PER_STEP: usize = 24;
+/// A verified hit must beat the best disagreeing candidate by this ratio and margin (floors with
+/// similar layouts in other regions, e.g. two "L5" mansion floors, must not be confused).
+const UG_WAYPOINT_MIN_RATIO: f64 = 1.6;
+const UG_WAYPOINT_MIN_MARGIN: usize = 6;
 /// Search radius (world units) around an underground waypoint: teleports land next to it.
 const UG_WAYPOINT_MAX_DIST: f64 = 90.0;
 /// Paimon score above which the other HUD scale is not tried.
@@ -762,6 +767,48 @@ struct UgWaypointCandidate {
     wy: f64,
     floor_id: i32,
     floor_name: String,
+}
+
+/// Reference cell (CLAHE SIFT + Sobel) for a terrain/overlay patch; pure so it can run in parallel.
+fn build_ref_cell_record(
+    sift: &SiftExtractor,
+    patch: ArrayView2<'_, u8>,
+    meta: &crate::tile_cache::PatchMeta,
+    dl_seq: u64,
+) -> Option<RefCellRecord> {
+    if std_f64_u8(patch.as_standard_layout().as_slice().unwrap()) < 4.0 {
+        return None;
+    }
+    let eq = clahe_u8(patch, 2.0, (8, 8)).ok()?;
+    let (kp, des) = sift.detect_and_compute(eq.view(), None).ok()?;
+    let sobel = sobel_magnitude_u8_f32(patch).ok()?;
+    Some(RefCellRecord {
+        sobel,
+        sobel_half: None,
+        kp,
+        des,
+        ox: meta.origin_wx,
+        oy: meta.origin_wy,
+        ppu: meta.px_per_unit,
+        dl_seq,
+    })
+}
+
+/// Verification of an underground-waypoint hit: the minimap descriptors of the frame that
+/// produced it are scored against every candidate before the hit is accepted.
+#[derive(Debug, Clone)]
+struct UgWaypointScan {
+    kp: Vec<KeyPoint>,
+    des: Vec<[f32; 128]>,
+    mm_sz: usize,
+    map_id: i32,
+    /// Reference tier matching the hit's zoom (city-zoomed floors need z0).
+    tier: i32,
+    next: usize,
+    best_idx: usize,
+    best: (f64, f64, usize, f64, f64),
+    /// Most inliers of any candidate that disagrees with `best` (other floor or > 40 w away).
+    rival_inliers: usize,
 }
 
 pub struct MinimapGate {
@@ -1790,8 +1837,8 @@ pub struct HybridMinimapTracker {
     ug_wp_candidates: Vec<UgWaypointCandidate>,
     ug_wp_candidates_map: Option<i32>,
     ug_wp_cursor: usize,
-    /// Unconfirmed underground-waypoint hit `(candidate index, world x, world y)`.
-    ug_wp_pending: Option<(usize, f64, f64)>,
+    /// In-progress verification of an underground-waypoint hit against every candidate.
+    ug_wp_scan: Option<UgWaypointScan>,
     pending_layer_score: usize,
 
     pause_start_ts: Option<f64>,
@@ -1916,7 +1963,7 @@ impl HybridMinimapTracker {
             ug_wp_candidates: Vec::new(),
             ug_wp_candidates_map: None,
             ug_wp_cursor: 0,
-            ug_wp_pending: None,
+            ug_wp_scan: None,
             pending_layer_score: 0,
             pause_start_ts: None,
             long_pause_pending: false,
@@ -3806,22 +3853,7 @@ impl HybridMinimapTracker {
                 .extract_local_patch(map_id, cx_cell, cy_cell, half_ext, ppu)
         };
         let patch = patch_opt?;
-        if std_f64_u8(patch.as_slice().unwrap()) < 4.0 {
-            return None;
-        }
-        let eq = clahe_u8(patch.view(), 2.0, (8, 8)).ok()?;
-        let (kp, des) = self.sift_ref.detect_and_compute(eq.view(), None).ok()?;
-        let sobel = sobel_magnitude_u8_f32(patch.view()).ok()?;
-        let rec = RefCellRecord {
-            sobel,
-            sobel_half: None,
-            kp,
-            des,
-            ox: meta.origin_wx,
-            oy: meta.origin_wy,
-            ppu: meta.px_per_unit,
-            dl_seq,
-        };
+        let rec = build_ref_cell_record(&self.sift_ref, patch.view(), &meta, dl_seq)?;
         self.cell_cache.push_back((ckey, rec));
         while self.cell_cache.len() > self.max_cells {
             self.cell_cache.pop_front();
@@ -3897,6 +3929,7 @@ impl HybridMinimapTracker {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn match_sift_feats(
         &self,
         kp_m: &[KeyPoint],
@@ -3908,6 +3941,21 @@ impl HybridMinimapTracker {
         max_dist_w: f64,
     ) -> Option<(f64, f64, usize, f64, f64)> {
         let cell = &self.cell_cache[cell_idx].1;
+        self.match_sift_feats_rec(kp_m, des_m, sz, cell, anchor_x, anchor_y, max_dist_w)
+    }
+
+    /// [`Self::match_sift_feats`] against a reference cell that is not (or not yet) cached.
+    #[allow(clippy::too_many_arguments)]
+    fn match_sift_feats_rec(
+        &self,
+        kp_m: &[KeyPoint],
+        des_m: &[[f32; 128]],
+        sz: usize,
+        cell: &RefCellRecord,
+        anchor_x: f64,
+        anchor_y: f64,
+        max_dist_w: f64,
+    ) -> Option<(f64, f64, usize, f64, f64)> {
         let min_inl = self.config.sift_min_inliers;
         if cell.kp.len() < 10 || cell.des.is_empty() || kp_m.len() < min_inl || des_m.is_empty() {
             return None;
@@ -4397,7 +4445,7 @@ impl HybridMinimapTracker {
         self.ug_wp_candidates_map = Some(map_id);
         self.ug_wp_candidates.clear();
         self.ug_wp_cursor = 0;
-        self.ug_wp_pending = None;
+        self.ug_wp_scan = None;
         let Some(db) = self.multimap_db.as_ref() else {
             return;
         };
@@ -4443,6 +4491,21 @@ impl HybridMinimapTracker {
         self.ug_wp_candidates = floors.into_iter().flatten().collect();
     }
 
+    /// Raw match of the minimap against one candidate at one reference tier (no threshold).
+    fn match_ug_waypoint_tier(
+        &mut self,
+        idx: usize,
+        kp_m: &[KeyPoint],
+        des_m: &[[f32; 128]],
+        mm_sz: usize,
+        map_id: i32,
+        tier: i32,
+    ) -> Option<(f64, f64, usize, f64, f64)> {
+        let c = self.ug_wp_candidates.get(idx)?.clone();
+        let cell = self.get_or_build_ref_cell(map_id, c.wx, c.wy, true, Some(c.floor_id), tier)?;
+        self.match_sift_feats(kp_m, des_m, mm_sz, cell, c.wx, c.wy, UG_WAYPOINT_MAX_DIST)
+    }
+
     fn match_ug_waypoint(
         &mut self,
         idx: usize,
@@ -4478,7 +4541,8 @@ impl HybridMinimapTracker {
     /// Teleport relocation onto underground floors: the Teyvat global index only covers the
     /// surface, so after a loading screen the minimap is also matched against the HoYoLAB
     /// overlay around every waypoint that sits on an underground floor (a few per step,
-    /// round-robin). A hit needs a confirming second frame unless it is very strong.
+    /// round-robin). A hit is only accepted after the same minimap was scored against every
+    /// candidate and clearly beat any other floor/place (similar layouts exist across regions).
     /// Returns `(wx, wy, inliers, span, theta, floor_id, floor_name)`.
     #[allow(clippy::type_complexity)]
     fn probe_underground_waypoints(
@@ -4504,12 +4568,91 @@ impl HybridMinimapTracker {
             let c = &s.ug_wp_candidates[idx];
             (h.0, h.1, h.2, h.3, h.4, c.floor_id, c.floor_name.clone())
         };
-        if let Some((idx, px, py)) = self.ug_wp_pending.take()
-            && let Some(hit) = self.match_ug_waypoint(idx, kp_m, des_m, mm_sz, map_id)
-            && (hit.0 - px).hypot(hit.1 - py) <= 30.0
-        {
-            return Some(found(self, idx, hit));
+
+        // Phase 2: verify a pending hit against every candidate on the frame that produced it.
+        if let Some(mut scan) = self.ug_wp_scan.take() {
+            if scan.map_id != map_id {
+                return None;
+            }
+            let end = (scan.next + UG_WAYPOINT_SCAN_PER_STEP).min(n);
+            // Overlay crops are cheap and need `&mut self` (decoded-overlay cache); the reference
+            // SIFT + matching per candidate is the expensive part and runs in parallel.
+            let (step_w, ppu, half_ext) = if scan.tier == 0 {
+                (96.0, 1.0, 176.0)
+            } else {
+                (128.0, 0.5, 280.0)
+            };
+            let mut jobs = Vec::new();
+            for idx in scan.next..end {
+                if idx == scan.best_idx {
+                    continue;
+                }
+                let c = self.ug_wp_candidates[idx].clone();
+                let cx = (c.wx / step_w).round_ties_even() * step_w;
+                let cy = (c.wy / step_w).round_ties_even() * step_w;
+                if let (Some(patch), meta) =
+                    self.extract_ug_patch_from_provider(map_id, c.floor_id, cx, cy, half_ext, ppu)
+                {
+                    jobs.push((idx, c.wx, c.wy, patch, meta));
+                }
+            }
+            let this = &*self;
+            let hits: Vec<(usize, (f64, f64, usize, f64, f64))> = jobs
+                .par_iter()
+                .filter_map(|(idx, wx, wy, patch, meta)| {
+                    let rec = build_ref_cell_record(&this.sift_ref, patch.view(), meta, 0)?;
+                    this.match_sift_feats_rec(
+                        &scan.kp,
+                        &scan.des,
+                        scan.mm_sz,
+                        &rec,
+                        *wx,
+                        *wy,
+                        UG_WAYPOINT_MAX_DIST,
+                    )
+                    .map(|h| (*idx, h))
+                })
+                .collect();
+            for (idx, h) in hits {
+                let same_spot = self.ug_wp_candidates[idx].floor_id
+                    == self.ug_wp_candidates[scan.best_idx].floor_id
+                    && (h.0 - scan.best.0).hypot(h.1 - scan.best.1) <= 40.0;
+                if same_spot {
+                    if h.2 > scan.best.2 {
+                        scan.best = h;
+                        scan.best_idx = idx;
+                    }
+                } else if h.2 > scan.best.2 {
+                    // A different floor/place matches better: it becomes the hit, the old one
+                    // the rival.
+                    scan.rival_inliers = scan.rival_inliers.max(scan.best.2);
+                    scan.best = h;
+                    scan.best_idx = idx;
+                } else {
+                    scan.rival_inliers = scan.rival_inliers.max(h.2);
+                }
+            }
+            scan.next = end;
+            if scan.next < n {
+                self.ug_wp_scan = Some(scan);
+                return None;
+            }
+            let best_inl = scan.best.2;
+            let unambiguous = best_inl >= UG_WAYPOINT_MIN_INLIERS
+                && best_inl as f64 >= scan.rival_inliers as f64 * UG_WAYPOINT_MIN_RATIO
+                && best_inl >= scan.rival_inliers + UG_WAYPOINT_MIN_MARGIN;
+            if !unambiguous {
+                return None;
+            }
+            // The player may have moved during the scan: re-match the winner on this frame.
+            let h = self.match_ug_waypoint_tier(scan.best_idx, kp_m, des_m, mm_sz, map_id, scan.tier)?;
+            if h.2 >= UG_WAYPOINT_MIN_INLIERS && (h.0 - scan.best.0).hypot(h.1 - scan.best.1) <= 40.0 {
+                return Some(found(self, scan.best_idx, h));
+            }
+            return None;
         }
+
+        // Phase 1: round-robin search for a first hit.
         let mut best: Option<(usize, (f64, f64, usize, f64, f64))> = None;
         let per_step = if near.is_some() {
             UG_WAYPOINT_PROBES_PER_STEP
@@ -4525,12 +4668,18 @@ impl HybridMinimapTracker {
                 best = Some((idx, hit));
             }
         }
-        let (idx, hit) = best?;
-        if hit.2 >= UG_WAYPOINT_INSTANT_INLIERS {
-            return Some(found(self, idx, hit));
-        }
-        // Re-test this candidate first on the next step to confirm it.
-        self.ug_wp_pending = Some((idx, hit.0, hit.1));
+        let (best_idx, hit) = best?;
+        self.ug_wp_scan = Some(UgWaypointScan {
+            kp: kp_m.to_vec(),
+            des: des_m.to_vec(),
+            mm_sz,
+            map_id,
+            tier: if hit.3 < 195.0 { 0 } else { -1 },
+            next: 0,
+            best_idx,
+            best: hit,
+            rival_inliers: 0,
+        });
         None
     }
 
@@ -4548,7 +4697,7 @@ impl HybridMinimapTracker {
         let (wx, wy, ninl, span_w, theta_map, floor_id, floor_name) = fix;
         self.pending_layer_key = None;
         self.pending_layer_score = 0;
-        self.ug_wp_pending = None;
+        self.ug_wp_scan = None;
         self.motion_fallback_frames = 0;
         self.consecutive_sift_misses = 0;
         self.sift_interframe_budget = 0;
@@ -5882,7 +6031,10 @@ impl HybridMinimapTracker {
                 return Ok(self.build_pose(ts, false, "hd_sobel", reason, acc, p_score, 0));
             }
 
+            // While an underground hit is being verified the minimap shows a floor, so skip the
+            // (surface-only, costly) global query; it resumes if the verification rejects it.
             if map_id == 2
+                && self.ug_wp_scan.is_none()
                 && let Some(glob_pose) = self.try_global_teyvat_relocate(
                     mm_gray,
                     mm_bgr_opt,
@@ -7470,6 +7622,58 @@ mod tests {
             }
         }
         check(&fixed.expect("city-zoomed underground floor never relocated"), "city floor");
+    }
+
+    #[test]
+    fn underground_waypoint_relocation_refuses_ambiguous_lookalike_floors() {
+        // Two floors in different regions drawn with the same layout (like two "L5" mansion
+        // floors): the minimap matches both equally, so neither may be accepted.
+        let db_json = r#"{
+            "version": "test",
+            "maps": {"2": {
+                "id": 2, "name": "Teyvat",
+                "waypoints": [
+                    {"id": 1, "label_id": 2, "is_primary": true, "x_pos": 2000.0, "y_pos": 2100.0, "area_id": 1, "map_id": 2, "point_group": {"group_id": 900, "floor_id": 901}},
+                    {"id": 2, "label_id": 2, "is_primary": true, "x_pos": 7000.0, "y_pos": 7100.0, "area_id": 2, "map_id": 2, "point_group": {"group_id": 950, "floor_id": 951}}
+                ],
+                "point_groups": [
+                    {"id": 900, "map_id": 2, "name": "A", "floors": [
+                        {"id": 901, "floor_name": "Hall", "floor_short": "L5", "index": 5,
+                         "overlay": {"url": "a", "l_x": 1000.0, "l_y": 1000.0, "r_x": 3048.0, "r_y": 3048.0}}]},
+                    {"id": 950, "map_id": 2, "name": "B", "floors": [
+                        {"id": 951, "floor_name": "Hall", "floor_short": "L5", "index": 5,
+                         "overlay": {"url": "b", "l_x": 6000.0, "l_y": 6000.0, "r_x": 8048.0, "r_y": 8048.0}}]}
+                ]
+            }}
+        }"#;
+        let db = Arc::new(MultimapDb::from_json_str(db_json).unwrap());
+        let ov = make_cave_texture(2048, 0x1234_5678);
+        let bytes = png_bytes(&ov);
+        let ug: Arc<dyn UndergroundOverlaySource> =
+            Arc::new(MockUgOverlays(HashMap::from([(901, bytes.clone()), (951, bytes)])));
+        let rec = db.get_floor_overlay(2, 901, None).unwrap();
+        let bounds = crate::tile_cache::OverlayBounds::from_floor_overlay_meta(&rec.overlay);
+        let tmp = TempDirGuard::new("gh_mt_ug_ambiguous");
+        let mut tr =
+            HybridMinimapTracker::new(make_empty_cache(&tmp.0), MinimapTrackerConfig::default())
+                .unwrap()
+                .with_multimap_db(Arc::clone(&db))
+                .with_ug_provider(Arc::clone(&ug));
+        let span = tr.config.open_world_span_world;
+        let (patch, _) =
+            extract_underground_patch_gray(ov.view(), &bounds, 2025.0, 2085.0, 0.5 * span, 1.0, None);
+        let sq = resize_u8(patch.unwrap().view(), 218, 218, Interpolation::Area).unwrap();
+        let mm = make_circular_minimap_from_gray(sq.view());
+        let mut ts = 1.0;
+        for step in 0..20 {
+            ts += 0.1;
+            let pose = tr.step_array3(Some(mm.view()), Some(ts), None).unwrap();
+            assert_ne!(
+                pose.match_method, "hd_sift_ug_waypoint",
+                "step {step}: accepted an ambiguous floor {:?} at ({:?},{:?})",
+                pose.floor_id, pose.world_x, pose.world_y
+            );
+        }
     }
 
     #[test]
