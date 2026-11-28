@@ -10,6 +10,7 @@ use gh_core::multimap::MultimapDb;
 use gh_core::nav_controller::NavState;
 use gh_core::ui_layout::{compute_tracker_hud_crop, compute_ui_layout};
 use gh_cv::locator::{DEFAULT_AREA_NAMES, LocateResult, MapLocator};
+use gh_cv::map_m_guard::{LIVE_FIX_MAX_PAUSE_S, LiveMinimapFix, map_m_locate_conflict};
 use gh_cv::map_state::{
     CLOSE_PROBE_DEFAULT_THRESHOLD, MAX_RETRIES, MapScreenStateMachine, MapState, MapStepResult,
 };
@@ -241,6 +242,8 @@ pub struct LoopRuntimeState {
     last_wgc_win_status: String,
     /// Controller HUD layout last pushed to the Mini-HUD (anchors under the moved minimap).
     hud_gamepad_layout: bool,
+    /// Last confident live-minimap fix; cleared when the tracker loses or re-acquires position.
+    live_fix: Option<LiveMinimapFix>,
 }
 
 impl LoopRuntimeState {
@@ -913,6 +916,16 @@ pub fn apply_tick_output(
                                 tracing::info!(
                                     "[Auto-Sync M] Skipped: player arrow off-center ({dx_norm:.2}, {dy_norm:.2}) — user is panning."
                                 );
+                            } else if let Some(why) = map_m_locate_conflict(rt.live_fix.as_ref(), &res) {
+                                // The player cannot move while the M-Map is open: a locate that
+                                // contradicts the confident live-minimap fix is a false lock. Keep
+                                // the minimap position (web + tracker) instead of jumping away.
+                                tracing::info!(
+                                    "[Auto-Sync M] Ignored M-Map locate contradicting live minimap fix: {why}"
+                                );
+                                state.record_session_event_with("map_m_locate_rejected", || {
+                                    json!({ "reason": why })
+                                });
                             } else if res.map_id == Some(2) && inliers < 2 {
                                 let mut sm = state
                                     .state_machine
@@ -976,8 +989,11 @@ pub fn apply_tick_output(
                                     && v_res.group_id == pv.res.group_id;
                                 let v_inl = v_res.inliers_count.unwrap_or(0);
                                 let p_inl = pv.res.inliers_count.unwrap_or(0);
-                                if (dist > 60.0 && v_inl > p_inl)
-                                    || (!same_layer && v_inl >= p_inl)
+                                let live_conflict =
+                                    map_m_locate_conflict(rt.live_fix.as_ref(), &v_res);
+                                if live_conflict.is_none()
+                                    && ((dist > 60.0 && v_inl > p_inl)
+                                        || (!same_layer && v_inl >= p_inl))
                                 {
                                     let mid = v_res.map_id.unwrap_or(2);
                                     let lang = get_language();
@@ -1078,6 +1094,41 @@ pub fn apply_tick_output(
         TickMode::Minimap | TickMode::MinimapFast => {
             on_hide_mmap_overlay();
             if let Some(ref pose) = tick_out.pose {
+                let paused_or_held = matches!(
+                    pose.match_method.as_str(),
+                    "paused" | "paimon_pause" | "loading_pause" | "relocating_hold" | "gate_hold"
+                        | "gate_rejected"
+                );
+                match pose.state {
+                    // HUD hidden / held: no new measurement. Past a short menu blip (e.g. a
+                    // teleport loading screen) the player may have moved, so drop the fix.
+                    _ if paused_or_held => {
+                        if rt
+                            .live_fix
+                            .is_some_and(|f| tick_out.tick_ts - f.ts > LIVE_FIX_MAX_PAUSE_S)
+                        {
+                            rt.live_fix = None;
+                        }
+                    }
+                    TrackerState::Tracking => {
+                        if let (Some(map_id), Some(world_x), Some(world_y)) =
+                            (pose.map_id, pose.world_x, pose.world_y)
+                        {
+                            rt.live_fix = Some(LiveMinimapFix {
+                                ts: tick_out.tick_ts,
+                                map_id,
+                                world_x,
+                                world_y,
+                                is_underground: pose.is_underground,
+                                floor_id: pose.floor_id,
+                            });
+                        }
+                    }
+                    // Lost / relocating (e.g. after a teleport): the old fix no longer describes
+                    // where the player is, so the next M-Map locate must not be second-guessed.
+                    TrackerState::Lost | TrackerState::Relocating => rt.live_fix = None,
+                    TrackerState::Acquiring => {}
+                }
                 if pose.hdr_clipped {
                     rt.hdr_clip_streak += 1;
                     if rt.hdr_clip_streak >= HDR_CLIP_STREAK_WARN && !rt.hdr_warned {

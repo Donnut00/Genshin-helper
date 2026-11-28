@@ -6,6 +6,7 @@ pub mod global_relocator;
 pub mod heading360;
 pub mod image_io;
 pub mod locator;
+pub mod map_m_guard;
 pub mod map_state;
 pub mod minimap_tracker;
 pub mod ops;
