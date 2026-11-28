@@ -3929,7 +3929,6 @@ impl HybridMinimapTracker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn match_sift_feats(
         &self,
         kp_m: &[KeyPoint],
