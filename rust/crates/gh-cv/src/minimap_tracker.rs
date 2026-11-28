@@ -75,6 +75,9 @@ const GAMEPAD_HUD_SCALE: f64 = 182.0 / 218.0;
 const PAIMON_SEARCH_H_1080: f64 = 132.0;
 /// Underground teleport waypoints tested per tracking step while relocating.
 const UG_WAYPOINT_PROBES_PER_STEP: usize = 4;
+/// Underground teleport waypoints tested per step on a cold start (no position to protect and
+/// no ranking hint, so the whole list should be covered within a few seconds).
+const UG_WAYPOINT_PROBES_PER_STEP_COLD: usize = 16;
 /// SIFT inliers needed for an underground-waypoint hit (confirmed on a second frame).
 const UG_WAYPOINT_MIN_INLIERS: usize = 12;
 /// SIFT inliers that accept an underground-waypoint hit without the confirmation frame.
@@ -3765,11 +3768,9 @@ impl HybridMinimapTracker {
         floor_id: Option<i32>,
         zoom_tier: i32,
     ) -> Option<usize> {
-        let z_eff = if !is_underground && zoom_tier == 0 {
-            0
-        } else {
-            -1
-        };
+        // z0 (1 px/unit) also for underground floors: HoYoLAB floor overlays are drawn at
+        // ~1 px/unit, and city-zoomed floors (e.g. Novokitezhgrad) leave too little detail at z-1.
+        let z_eff = if zoom_tier == 0 { 0 } else { -1 };
         let (step_w, ppu, half_ext) = if z_eff == 0 {
             (96.0, 1.0, 176.0)
         } else {
@@ -4451,9 +4452,27 @@ impl HybridMinimapTracker {
         map_id: i32,
     ) -> Option<(f64, f64, usize, f64, f64)> {
         let c = self.ug_wp_candidates.get(idx)?.clone();
-        let cell = self.get_or_build_ref_cell(map_id, c.wx, c.wy, true, Some(c.floor_id), -1)?;
-        self.match_sift_feats(kp_m, des_m, mm_sz, cell, c.wx, c.wy, UG_WAYPOINT_MAX_DIST)
-            .filter(|hit| hit.2 >= UG_WAYPOINT_MIN_INLIERS)
+        // Floors can be open-world or city zoom (city floors show ~120 w across the minimap and
+        // need the 1 px/unit reference), so try both reference tiers, current zoom first.
+        let tiers = if self.zoom_regime == ZoomRegime::City {
+            [0, -1]
+        } else {
+            [-1, 0]
+        };
+        for tier in tiers {
+            let Some(cell) =
+                self.get_or_build_ref_cell(map_id, c.wx, c.wy, true, Some(c.floor_id), tier)
+            else {
+                continue;
+            };
+            if let Some(hit) =
+                self.match_sift_feats(kp_m, des_m, mm_sz, cell, c.wx, c.wy, UG_WAYPOINT_MAX_DIST)
+                && hit.2 >= UG_WAYPOINT_MIN_INLIERS
+            {
+                return Some(hit);
+            }
+        }
+        None
     }
 
     /// Teleport relocation onto underground floors: the Teyvat global index only covers the
@@ -4492,7 +4511,12 @@ impl HybridMinimapTracker {
             return Some(found(self, idx, hit));
         }
         let mut best: Option<(usize, (f64, f64, usize, f64, f64))> = None;
-        for _ in 0..UG_WAYPOINT_PROBES_PER_STEP.min(n) {
+        let per_step = if near.is_some() {
+            UG_WAYPOINT_PROBES_PER_STEP
+        } else {
+            UG_WAYPOINT_PROBES_PER_STEP_COLD
+        };
+        for _ in 0..per_step.min(n) {
             let idx = self.ug_wp_cursor % n;
             self.ug_wp_cursor = (idx + 1) % n;
             if let Some(hit) = self.match_ug_waypoint(idx, kp_m, des_m, mm_sz, map_id)
@@ -5329,7 +5353,7 @@ impl HybridMinimapTracker {
                 let is_ug = self.fsm.is_underground;
                 let floor_id = self.fsm.floor_id;
                 let want_z0 =
-                    self.config.enable_z0_city && !is_ug && self.confirmed_span_world < 195.0;
+                    self.config.enable_z0_city && self.confirmed_span_world < 195.0;
                 let mut z_tier = if want_z0 { 0 } else { -1 };
                 let mut cell_opt =
                     self.get_or_build_ref_cell(map_id, cur_x, cur_y, is_ug, floor_id, z_tier);
@@ -5543,7 +5567,7 @@ impl HybridMinimapTracker {
             && self.pending_layer_score == 0
         {
             let want_z0_fast =
-                self.config.enable_z0_city && !is_ug && self.confirmed_span_world < 195.0;
+                self.config.enable_z0_city && self.confirmed_span_world < 195.0;
             let mut z_tier_fast = if want_z0_fast { 0 } else { -1 };
             let mut cell_fast = self.get_or_build_ref_cell(
                 map_id,
@@ -5616,7 +5640,6 @@ impl HybridMinimapTracker {
         let wide_search = self.just_resumed_from_pause || self.consecutive_sift_misses >= 2;
         let max_dist = if wide_search { 320.0 } else { 85.0 };
         let want_z0 = self.config.enable_z0_city
-            && !is_ug
             && !wide_search
             && !self.long_pause_pending
             && self.span_confirmed
@@ -7295,12 +7318,22 @@ mod tests {
             seed
         };
         let mut img = Array2::<u8>::from_elem((size, size), 28);
-        for _ in 0..900 {
+        // Same block density per area whatever the size (900 blocks per 1024^2 px).
+        for _ in 0..(900 * size * size / (1024 * 1024)) {
             let w = 6 + (next() % 50) as usize;
             let h = 6 + (next() % 50) as usize;
             let x0 = (next() as usize) % (size - w);
             let y0 = (next() as usize) % (size - h);
             let v = 60 + (next() % 170) as u8;
+            img.slice_mut(s![y0..y0 + h, x0..x0 + w]).fill(v);
+        }
+        // Fine detail (props, stairs, small buildings) so city-zoomed views stay textured.
+        for _ in 0..(16000 * size * size / (1024 * 1024)) {
+            let w = 2 + (next() % 4) as usize;
+            let h = 2 + (next() % 4) as usize;
+            let x0 = (next() as usize) % (size - w);
+            let y0 = (next() as usize) % (size - h);
+            let v = 40 + (next() % 200) as u8;
             img.slice_mut(s![y0..y0 + h, x0..x0 + w]).fill(v);
         }
         img
@@ -7325,7 +7358,8 @@ mod tests {
 
     #[test]
     fn teleport_onto_underground_floor_relocates_via_underground_waypoints() {
-        // One cave group with two floors covering the same area (1000..3048 world, 0.5 px/unit):
+        // One cave group with two floors covering the same area (1000..3048 world, 1 px/unit like
+        // real HoYoLAB floor overlays):
         // floor 901 is where the player is, floor 902 is a decoy with a different overlay.
         let db_json = r#"{
             "version": "test",
@@ -7346,8 +7380,8 @@ mod tests {
             }}
         }"#;
         let db = Arc::new(MultimapDb::from_json_str(db_json).unwrap());
-        let ov901 = make_cave_texture(1024, 0x1234_5678);
-        let ov902 = make_cave_texture(1024, 0x0bad_f00d);
+        let ov901 = make_cave_texture(2048, 0x1234_5678);
+        let ov902 = make_cave_texture(2048, 0x0bad_f00d);
         let ug: Arc<dyn UndergroundOverlaySource> = Arc::new(MockUgOverlays(HashMap::from([
             (901, png_bytes(&ov901)),
             (902, png_bytes(&ov902)),
@@ -7359,7 +7393,7 @@ mod tests {
         let bounds = crate::tile_cache::OverlayBounds::from_floor_overlay_meta(&rec.overlay);
         let make_minimap = |span: f64| {
             let (patch, _) =
-                extract_underground_patch_gray(ov901.view(), &bounds, px, py, 0.5 * span, 0.6, None);
+                extract_underground_patch_gray(ov901.view(), &bounds, px, py, 0.5 * span, 1.0, None);
             let patch = patch.unwrap();
             let sq = resize_u8(patch.view(), 218, 218, Interpolation::Area).unwrap();
             make_circular_minimap_from_gray(sq.view())
@@ -7415,6 +7449,27 @@ mod tests {
             assert!(!pose.is_underground || pose.floor_id == Some(901), "wrong floor: {pose:?}");
         }
         check(&fixed.expect("teleport underground never relocated"), "teleport");
+
+        // 3. City-zoomed floor (e.g. Novokitezhgrad: ~120 w across the minimap). The coarse
+        //    0.5 px/unit reference leaves too little detail; the 1 px/unit tier must find it.
+        let tmp3 = TempDirGuard::new("gh_mt_ug_city");
+        let mut tr3 = new_tracker(&tmp3);
+        let mm_city = make_minimap(120.0);
+        let mut ts = 1.0;
+        tr3.set_map_m_anchor(2, 500.0, 500.0, false, None, "G", Some(ts)).unwrap();
+        ts += 0.1;
+        tr3.pause(Some(ts), "loading", 0.0).unwrap();
+        ts += 3.0;
+        let mut fixed = None;
+        for _ in 0..12 {
+            ts += 0.1;
+            let pose = tr3.step_array3(Some(mm_city.view()), Some(ts), None).unwrap();
+            if pose.match_method == "hd_sift_ug_waypoint" {
+                fixed = Some(pose);
+                break;
+            }
+        }
+        check(&fixed.expect("city-zoomed underground floor never relocated"), "city floor");
     }
 
     #[test]
