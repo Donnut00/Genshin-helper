@@ -40,7 +40,7 @@ use gh_core::ui_layout::{
 use ndarray::{Array2, Array3, ArrayView2, ArrayView3, s};
 use rustfft::num_complex::Complex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -72,6 +72,14 @@ const GAMEPAD_HUD_SCALE: f64 = 182.0 / 218.0;
 /// Paimon search height (canvas px @1080p). `paimon_maybe_rect` (10% = 108 px) barely reaches the
 /// controller Paimon (bottom edge ≈ 106 px), leaving no room for the scaled template or drift.
 const PAIMON_SEARCH_H_1080: f64 = 132.0;
+/// Underground teleport waypoints tested per tracking step while relocating.
+const UG_WAYPOINT_PROBES_PER_STEP: usize = 4;
+/// SIFT inliers needed for an underground-waypoint hit (confirmed on a second frame).
+const UG_WAYPOINT_MIN_INLIERS: usize = 12;
+/// SIFT inliers that accept an underground-waypoint hit without the confirmation frame.
+const UG_WAYPOINT_INSTANT_INLIERS: usize = 22;
+/// Search radius (world units) around an underground waypoint: teleports land next to it.
+const UG_WAYPOINT_MAX_DIST: f64 = 90.0;
 /// Paimon score above which the other HUD scale is not tried.
 const PAIMON_CONFIDENT_SCORE: f64 = 0.80;
 /// Minimum circular-border score gap between the two HUD layouts for a layout decision.
@@ -741,6 +749,15 @@ fn median_i32_rounded(vals: &[i32]) -> i32 {
 
 fn round_usize_even(val: f64) -> usize {
     (val.round_ties_even() as isize).max(0) as usize
+}
+
+/// A teleport waypoint located on an underground floor (relocation candidate after teleports).
+#[derive(Debug, Clone)]
+struct UgWaypointCandidate {
+    wx: f64,
+    wy: f64,
+    floor_id: i32,
+    floor_name: String,
 }
 
 pub struct MinimapGate {
@@ -1764,6 +1781,13 @@ pub struct HybridMinimapTracker {
     floor_switch_candidate_id: Option<i32>,
     layer_probe_tick: usize,
     pending_layer_key: Option<(bool, Option<i32>, String)>,
+    /// Teleport waypoints that sit on an underground floor of `ug_wp_candidates_map`, grouped by
+    /// floor (nearest floor first) so consecutive probes reuse the same decoded overlay.
+    ug_wp_candidates: Vec<UgWaypointCandidate>,
+    ug_wp_candidates_map: Option<i32>,
+    ug_wp_cursor: usize,
+    /// Unconfirmed underground-waypoint hit `(candidate index, world x, world y)`.
+    ug_wp_pending: Option<(usize, f64, f64)>,
     pending_layer_score: usize,
 
     pause_start_ts: Option<f64>,
@@ -1885,6 +1909,10 @@ impl HybridMinimapTracker {
             floor_switch_candidate_id: None,
             layer_probe_tick: 0,
             pending_layer_key: None,
+            ug_wp_candidates: Vec::new(),
+            ug_wp_candidates_map: None,
+            ug_wp_cursor: 0,
+            ug_wp_pending: None,
             pending_layer_score: 0,
             pause_start_ts: None,
             long_pause_pending: false,
@@ -4354,6 +4382,172 @@ impl HybridMinimapTracker {
         ))
     }
 
+    /// (Re)builds the underground teleport-waypoint list for `map_id`.
+    fn ensure_ug_waypoint_candidates(&mut self, map_id: i32, near: Option<(f64, f64)>) {
+        if self.ug_wp_candidates_map == Some(map_id) {
+            return;
+        }
+        self.ug_wp_candidates_map = Some(map_id);
+        self.ug_wp_candidates.clear();
+        self.ug_wp_cursor = 0;
+        self.ug_wp_pending = None;
+        let Some(db) = self.multimap_db.as_ref() else {
+            return;
+        };
+        let mut by_floor: BTreeMap<i32, Vec<UgWaypointCandidate>> = BTreeMap::new();
+        for wp in db.waypoints_for_map(map_id) {
+            let Some(pg) = wp.point_group.as_ref() else {
+                continue;
+            };
+            let Some(fid) = pg.floor_id.filter(|&f| f != 0) else {
+                continue;
+            };
+            if !wp.x_pos.is_finite() || !wp.y_pos.is_finite() {
+                continue;
+            }
+            let Some(rec) = db.get_floor_overlay(map_id, fid, Some(pg.group_id)) else {
+                continue;
+            };
+            let floor_name = if rec.floor_short.is_empty() {
+                rec.floor_name.clone()
+            } else {
+                rec.floor_short.clone()
+            };
+            let list = by_floor.entry(fid).or_default();
+            if list
+                .iter()
+                .any(|c| (c.wx - wp.x_pos).hypot(c.wy - wp.y_pos) < 1.0)
+            {
+                continue;
+            }
+            list.push(UgWaypointCandidate {
+                wx: wp.x_pos,
+                wy: wp.y_pos,
+                floor_id: fid,
+                floor_name,
+            });
+        }
+        let dist = |c: &UgWaypointCandidate| near.map_or(0.0, |(x, y)| (c.wx - x).hypot(c.wy - y));
+        let mut floors: Vec<Vec<UgWaypointCandidate>> = by_floor.into_values().collect();
+        for f in &mut floors {
+            f.sort_by(|a, b| dist(a).total_cmp(&dist(b)));
+        }
+        floors.sort_by(|a, b| dist(&a[0]).total_cmp(&dist(&b[0])));
+        self.ug_wp_candidates = floors.into_iter().flatten().collect();
+    }
+
+    fn match_ug_waypoint(
+        &mut self,
+        idx: usize,
+        kp_m: &[KeyPoint],
+        des_m: &[[f32; 128]],
+        mm_sz: usize,
+        map_id: i32,
+    ) -> Option<(f64, f64, usize, f64, f64)> {
+        let c = self.ug_wp_candidates.get(idx)?.clone();
+        let cell = self.get_or_build_ref_cell(map_id, c.wx, c.wy, true, Some(c.floor_id), -1)?;
+        self.match_sift_feats(kp_m, des_m, mm_sz, cell, c.wx, c.wy, UG_WAYPOINT_MAX_DIST)
+            .filter(|hit| hit.2 >= UG_WAYPOINT_MIN_INLIERS)
+    }
+
+    /// Teleport relocation onto underground floors: the Teyvat global index only covers the
+    /// surface, so after a loading screen the minimap is also matched against the HoYoLAB
+    /// overlay around every waypoint that sits on an underground floor (a few per step,
+    /// round-robin). A hit needs a confirming second frame unless it is very strong.
+    /// Returns `(wx, wy, inliers, span, theta, floor_id, floor_name)`.
+    #[allow(clippy::type_complexity)]
+    fn probe_underground_waypoints(
+        &mut self,
+        kp_m: &[KeyPoint],
+        des_m: &[[f32; 128]],
+        mm_sz: usize,
+        map_id: i32,
+        near: Option<(f64, f64)>,
+    ) -> Option<(f64, f64, usize, f64, f64, i32, String)> {
+        if self.ug_provider.is_none()
+            || !self.config.enable_auto_layer
+            || kp_m.len() < self.config.sift_min_inliers
+        {
+            return None;
+        }
+        self.ensure_ug_waypoint_candidates(map_id, near);
+        let n = self.ug_wp_candidates.len();
+        if n == 0 {
+            return None;
+        }
+        let found = |s: &Self, idx: usize, h: (f64, f64, usize, f64, f64)| {
+            let c = &s.ug_wp_candidates[idx];
+            (h.0, h.1, h.2, h.3, h.4, c.floor_id, c.floor_name.clone())
+        };
+        if let Some((idx, px, py)) = self.ug_wp_pending.take()
+            && let Some(hit) = self.match_ug_waypoint(idx, kp_m, des_m, mm_sz, map_id)
+            && (hit.0 - px).hypot(hit.1 - py) <= 30.0
+        {
+            return Some(found(self, idx, hit));
+        }
+        let mut best: Option<(usize, (f64, f64, usize, f64, f64))> = None;
+        for _ in 0..UG_WAYPOINT_PROBES_PER_STEP.min(n) {
+            let idx = self.ug_wp_cursor % n;
+            self.ug_wp_cursor = (idx + 1) % n;
+            if let Some(hit) = self.match_ug_waypoint(idx, kp_m, des_m, mm_sz, map_id)
+                && best.as_ref().is_none_or(|b| hit.2 > b.1.2)
+            {
+                best = Some((idx, hit));
+            }
+        }
+        let (idx, hit) = best?;
+        if hit.2 >= UG_WAYPOINT_INSTANT_INLIERS {
+            return Some(found(self, idx, hit));
+        }
+        // Re-test this candidate first on the next step to confirm it.
+        self.ug_wp_pending = Some((idx, hit.0, hit.1));
+        None
+    }
+
+    /// Commits an underground-waypoint relocation (same bookkeeping as a layer switch).
+    #[allow(clippy::too_many_arguments)]
+    fn accept_underground_waypoint_fix(
+        &mut self,
+        map_id: i32,
+        fix: (f64, f64, usize, f64, f64, i32, String),
+        mm_gray: ArrayView2<'_, u8>,
+        cone_excl: f64,
+        ts: f64,
+        p_score: f64,
+    ) -> MinimapPose {
+        let (wx, wy, ninl, span_w, theta_map, floor_id, floor_name) = fix;
+        self.pending_layer_key = None;
+        self.pending_layer_score = 0;
+        self.ug_wp_pending = None;
+        self.motion_fallback_frames = 0;
+        self.consecutive_sift_misses = 0;
+        self.sift_interframe_budget = 0;
+        self.just_resumed_from_pause = false;
+        self.resume_frames_left = 0;
+        self.long_pause_pending = false;
+        self.relocate_tier2_left = 0;
+        self.global_vote_bins.clear();
+        self.global_query_count = 0;
+        self.last_zoom_tier = -1;
+        self.last_sift_inliers = ninl;
+        self.stationary_settled = true;
+        self.update_zoom_from_span(span_w);
+        self.apply_rotation_mode(theta_map, ninl);
+        let _ = self
+            .fsm
+            .set_anchor(map_id, wx, wy, ts, true, Some(floor_id), &floor_name);
+        self.seed_phase_keyframe_lazy(mm_gray, cone_excl, Some((wx, wy)));
+        self.build_pose(
+            ts,
+            false,
+            "hd_sift_ug_waypoint",
+            Some(format!("ug_waypoint_{floor_name}")),
+            true,
+            p_score,
+            ninl,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn probe_tier2_neighbors(
         &mut self,
@@ -5017,6 +5211,8 @@ impl HybridMinimapTracker {
             if (ts - ps) >= 1.2 {
                 self.long_pause_pending = true;
                 self.relocate_tier2_left = 2;
+                // Re-rank underground teleport candidates around the last known position.
+                self.ug_wp_candidates_map = None;
             }
             self.pause_start_ts = None;
         }
@@ -5239,6 +5435,15 @@ impl HybridMinimapTracker {
                     self.matcher_calls += 1;
                     return Ok(cold_pose);
                 }
+            }
+            // Cold start while underground: try the underground teleport waypoints too.
+            let cold_map = self.fsm.map_id.unwrap_or(2);
+            let (kp_c, des_c, sz_c) = self.extract_mm_sift(mm_gray, mm_bgr_opt, 128);
+            if let Some(fix) = self.probe_underground_waypoints(&kp_c, &des_c, sz_c, cold_map, None) {
+                self.matcher_calls += 1;
+                return Ok(self.accept_underground_waypoint_fix(
+                    cold_map, fix, mm_gray, cone_excl, ts, p_score,
+                ));
             }
             self.seed_phase_keyframe_lazy(mm_gray, cone_excl, None);
             let (_, _, reason) = self.fsm.update(
@@ -5662,6 +5867,21 @@ impl HybridMinimapTracker {
                 )
             {
                 return Ok(glob_pose);
+            }
+
+            // Teleport onto an underground floor: the surface-only global index above cannot see
+            // it, so also try the waypoints that sit on underground floors.
+            if let Some(fix) = self.probe_underground_waypoints(
+                &kp_m,
+                &des_m,
+                mm_sz,
+                map_id,
+                Some((anchor_x, anchor_y)),
+            ) {
+                self.last_match_ms = t_match_start.elapsed().as_secs_f64() * 1000.0;
+                return Ok(self.accept_underground_waypoint_fix(
+                    map_id, fix, mm_gray, cone_excl, ts, p_score,
+                ));
             }
 
             self.clear_phase_keyframe();
@@ -7058,6 +7278,137 @@ mod tests {
         assert_eq!(tracker.paimon_suggests_gamepad_layout(), Some(false));
         tracker.paimon_last_xy_1080 = Some((88, 43));
         assert_eq!(tracker.paimon_suggests_gamepad_layout(), Some(true));
+    }
+
+    /// Synthetic "cave map" texture: dark background with many random filled blocks.
+    fn make_cave_texture(size: usize, mut seed: u32) -> Array2<u8> {
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut img = Array2::<u8>::from_elem((size, size), 28);
+        for _ in 0..900 {
+            let w = 6 + (next() % 50) as usize;
+            let h = 6 + (next() % 50) as usize;
+            let x0 = (next() as usize) % (size - w);
+            let y0 = (next() as usize) % (size - h);
+            let v = 60 + (next() % 170) as u8;
+            img.slice_mut(s![y0..y0 + h, x0..x0 + w]).fill(v);
+        }
+        img
+    }
+
+    struct MockUgOverlays(HashMap<i32, Vec<u8>>);
+    impl UndergroundOverlaySource for MockUgOverlays {
+        fn get_overlay_bytes(&self, _map_id: i32, floor_id: &str, _async_fetch: bool) -> Option<Vec<u8>> {
+            let fid: i32 = floor_id.rsplit(':').next()?.parse().ok()?;
+            self.0.get(&fid).cloned()
+        }
+    }
+
+    fn png_bytes(gray: &Array2<u8>) -> Vec<u8> {
+        let (h, w) = gray.dim();
+        let img = image::GrayImage::from_raw(w as u32, h as u32, gray.iter().copied().collect()).unwrap();
+        let mut buf = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    #[test]
+    fn teleport_onto_underground_floor_relocates_via_underground_waypoints() {
+        // One cave group with two floors covering the same area (1000..3048 world, 0.5 px/unit):
+        // floor 901 is where the player is, floor 902 is a decoy with a different overlay.
+        let db_json = r#"{
+            "version": "test",
+            "maps": {"2": {
+                "id": 2, "name": "Teyvat",
+                "waypoints": [
+                    {"id": 1, "label_id": 2, "is_primary": true, "x_pos": 2000.0, "y_pos": 2100.0, "area_id": 1, "map_id": 2, "point_group": {"group_id": 900, "floor_id": 902}},
+                    {"id": 2, "label_id": 2, "is_primary": true, "x_pos": 1500.0, "y_pos": 1400.0, "area_id": 1, "map_id": 2, "point_group": {"group_id": 900, "floor_id": 901}},
+                    {"id": 3, "label_id": 2, "is_primary": true, "x_pos": 2000.0, "y_pos": 2100.0, "area_id": 1, "map_id": 2, "point_group": {"group_id": 900, "floor_id": 901}},
+                    {"id": 4, "label_id": 2, "is_primary": true, "x_pos": 500.0, "y_pos": 500.0, "area_id": 1, "map_id": 2, "point_group": null}
+                ],
+                "point_groups": [{"id": 900, "map_id": 2, "name": "Cave", "floors": [
+                    {"id": 901, "floor_name": "Lower", "floor_short": "b1", "index": 1,
+                     "overlay": {"url": "u901", "l_x": 1000.0, "l_y": 1000.0, "r_x": 3048.0, "r_y": 3048.0}},
+                    {"id": 902, "floor_name": "Deep", "floor_short": "b2", "index": 2,
+                     "overlay": {"url": "u902", "l_x": 1000.0, "l_y": 1000.0, "r_x": 3048.0, "r_y": 3048.0}}
+                ]}]
+            }}
+        }"#;
+        let db = Arc::new(MultimapDb::from_json_str(db_json).unwrap());
+        let ov901 = make_cave_texture(1024, 0x1234_5678);
+        let ov902 = make_cave_texture(1024, 0x0bad_f00d);
+        let ug: Arc<dyn UndergroundOverlaySource> = Arc::new(MockUgOverlays(HashMap::from([
+            (901, png_bytes(&ov901)),
+            (902, png_bytes(&ov902)),
+        ])));
+
+        // Minimap as the game would draw it: floor 901 around a spot next to the waypoint.
+        let (px, py) = (2025.0, 2085.0);
+        let rec = db.get_floor_overlay(2, 901, None).unwrap();
+        let bounds = crate::tile_cache::OverlayBounds::from_floor_overlay_meta(&rec.overlay);
+        let make_minimap = |span: f64| {
+            let (patch, _) =
+                extract_underground_patch_gray(ov901.view(), &bounds, px, py, 0.5 * span, 0.6, None);
+            let patch = patch.unwrap();
+            let sq = resize_u8(patch.view(), 218, 218, Interpolation::Area).unwrap();
+            make_circular_minimap_from_gray(sq.view())
+        };
+
+        let new_tracker = |tmp: &TempDirGuard| {
+            HybridMinimapTracker::new(make_empty_cache(&tmp.0), MinimapTrackerConfig::default())
+                .unwrap()
+                .with_multimap_db(Arc::clone(&db))
+                .with_ug_provider(Arc::clone(&ug))
+        };
+        let check = |pose: &MinimapPose, what: &str| {
+            assert_eq!(pose.match_method, "hd_sift_ug_waypoint", "{what}: {pose:?}");
+            assert!(pose.is_underground, "{what}");
+            assert_eq!(pose.floor_id, Some(901), "{what}: picked the decoy floor");
+            let (wx, wy) = (pose.world_x.unwrap(), pose.world_y.unwrap());
+            assert!((wx - px).hypot(wy - py) <= 20.0, "{what}: ({wx:.1},{wy:.1}) vs ({px},{py})");
+        };
+
+        // 1. App started while underground (no position yet).
+        let tmp = TempDirGuard::new("gh_mt_ug_cold");
+        let mut tr = new_tracker(&tmp);
+        let span = tr.config.open_world_span_world;
+        let mm = make_minimap(span);
+        let mut ts = 1.0;
+        let mut fixed = None;
+        for _ in 0..12 {
+            ts += 0.1;
+            let pose = tr.step_array3(Some(mm.view()), Some(ts), None).unwrap();
+            if pose.match_method == "hd_sift_ug_waypoint" {
+                fixed = Some(pose);
+                break;
+            }
+        }
+        check(&fixed.expect("cold start underground never relocated"), "cold start");
+
+        // 2. Tracking on the surface far away, loading screen (teleport), then the cave minimap.
+        let tmp2 = TempDirGuard::new("gh_mt_ug_teleport");
+        let mut tr2 = new_tracker(&tmp2);
+        let mut ts = 1.0;
+        tr2.set_map_m_anchor(2, 500.0, 500.0, false, None, "G", Some(ts)).unwrap();
+        ts += 0.1;
+        tr2.pause(Some(ts), "loading", 0.0).unwrap();
+        ts += 3.0;
+        let mut fixed = None;
+        for _ in 0..12 {
+            ts += 0.1;
+            let pose = tr2.step_array3(Some(mm.view()), Some(ts), None).unwrap();
+            if pose.match_method == "hd_sift_ug_waypoint" {
+                fixed = Some(pose);
+                break;
+            }
+            assert!(!pose.is_underground || pose.floor_id == Some(901), "wrong floor: {pose:?}");
+        }
+        check(&fixed.expect("teleport underground never relocated"), "teleport");
     }
 
     #[test]
