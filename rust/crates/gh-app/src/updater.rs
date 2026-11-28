@@ -1700,7 +1700,7 @@ mod tests {
                     .next()
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("/");
-                if path == "/repos/tuanminh26596/Genshin-helper/releases/latest" {
+                if path == format!("/repos/{DEFAULT_GITHUB_REPO}/releases/latest") {
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{release_json}",
                         release_json.len()

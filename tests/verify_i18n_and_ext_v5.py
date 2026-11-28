@@ -93,7 +93,7 @@ def verify_extension_i18n_and_manifest() -> None:
 
     manifest = _read_json("extension/manifest.json")
     assert manifest["manifest_version"] == 3
-    assert manifest["version"] == "5.8.0"
+    assert manifest["version"] == "5.8.1"
     assert "nativeMessaging" in manifest.get("permissions", [])
     assert "scripting" in manifest.get("permissions", [])
     assert manifest.get("key"), "Missing pinned RSA key in extension/manifest.json"
@@ -432,6 +432,7 @@ const harnessSrc = [
   'let lastMinimapAreaSwitchTs = 0;',
   'let lastMinimapLayerSig = null;',
   'let lastMinimapLayerSyncTs = 0;',
+  'let lastUnfollowedLayerSig = null;',
   extractFn('clearMinimapAuxTimers'),
   extractFn('scheduleMinimapAuxTimer'),
   extractFn('ensureAreaSwitch'),
@@ -553,6 +554,20 @@ harness.handleContinuousMinimapUpdate({ map_id: 2, area_id: 11, area_name: 'Natl
 harness.handleContinuousMinimapUpdate({ map_id: 2, area_id: 11, area_name: 'Natlan', lat: 2512, lng: -4000, is_underground: false });
 assert.strictEqual(layeredCalls.length, 1, 'Cave->Surface exit should fire once while async quit settles');
 assert.strictEqual(layeredCalls[0].is_underground, false);
+
+// 3b. Map NOT following the player: entering a cave in game still switches the web layer, once
+// per in-game layer change (never re-forced while the user browses the map by hand).
+storeState.layeredExplorationInfo = null;
+harness.setFlags({ autoPanEnabled: false });
+harness.handleContinuousMinimapUpdate({ map_id: 2, area_id: 11, area_name: 'Natlan', lat: 2514, lng: -4000, is_underground: false });
+assert.strictEqual(layeredCalls.length, 1, 'Surface while web is on surface: no layer switch');
+harness.handleContinuousMinimapUpdate({ map_id: 2, area_id: 11, area_name: 'Natlan', lat: 2516, lng: -4000, is_underground: true, group_id: 99, floor_id: 501 });
+assert.strictEqual(layeredCalls.length, 2, 'Unfollowed map must still enter the cave layer on an in-game layer change');
+assert.strictEqual(layeredCalls[1].is_underground, true);
+runTimers(3000);
+harness.handleContinuousMinimapUpdate({ map_id: 2, area_id: 11, area_name: 'Natlan', lat: 2518, lng: -4000, is_underground: true, group_id: 99, floor_id: 501 });
+assert.strictEqual(layeredCalls.length, 2, 'Unfollowed map must not re-force the same layer');
+harness.setFlags({ autoPanEnabled: true });
 
 // 4. Route hook v3 (URL objects, routesById cache) + page_main.js live Vue/cache route switching & retry
 const routeHookSrc = fs.readFileSync(path.join(root, 'extension', 'route_hook.js'), 'utf8');

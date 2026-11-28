@@ -7,8 +7,8 @@
         return;
     }
 
-    const SCRIPT_VERSION = 'v5.8.0';
-    const SCRIPT_BUILD = '5.8.0-r1';
+    const SCRIPT_VERSION = 'v5.8.1';
+    const SCRIPT_BUILD = '5.8.1-r1';
 
     function bootGenshinHelper() {
     if (window.__gh_booted_build === SCRIPT_BUILD) return;
@@ -88,6 +88,9 @@
     let lastMinimapAreaSwitchTs = 0;
     let lastMinimapLayerSig = null;
     let lastMinimapLayerSyncTs = 0;
+    // Last in-game layer seen while the web map was NOT following the player (separate from the
+    // follow-mode retry state so re-enabling follow still corrects a stale layer immediately).
+    let lastUnfollowedLayerSig = null;
     let lastNoteModalFolder = '';
     let lastNoteModalTs = 0;
     let lastEventSeq = -1;
@@ -630,7 +633,7 @@
     }
 
     function setLog(msg, color) {
-        console.log('[Genshin Helper v5.8.0]', msg);
+        console.log('[Genshin Helper v5.8.1]', msg);
         if (document.hidden) {
             return;
         }
@@ -2728,7 +2731,7 @@
             const errEl = overlay.querySelector('#gh-note-error');
 
             const formatModalDiscordTemplate = () => {
-                const appVer = summary.app_version || '5.8.0';
+                const appVer = summary.app_version || '5.8.1';
                 const osStr = summary.os_label || 'Windows';
                 const resStr = summary.resolution_label || 'N/A';
                 const dpiStr = summary.dpi_scale_pct ? `${summary.dpi_scale_pct}%` : 'N/A';
@@ -3321,6 +3324,28 @@
                     lastMinimapLayerSyncTs = now;
                     layerTransitioned = true;
                     handleLayeredExploration(ctx, data, targetZoom, areaChanged);
+                }
+            } else if (autoSwitchLayerEnabled) {
+                // Not following the player (map dragged / route inspection): still switch the web
+                // map's layer when the player actually changes layer in game (surface <-> cave or
+                // floor to floor), but only on that change — never re-force it every few seconds,
+                // so browsing the map by hand is not fought.
+                const layerState = getWebLayerState(ctx);
+                const wantUnderground = Boolean(data.is_underground);
+                const parsedFloorId = (data.floor_id !== undefined && data.floor_id !== null && String(data.floor_id).trim() !== '')
+                    ? Number(data.floor_id)
+                    : NaN;
+                const targetFloorId = Number.isFinite(parsedFloorId) ? parsedFloorId : null;
+                const layerMismatch = wantUnderground
+                    ? (!layerState.inLayer || (targetFloorId !== null && layerState.activeFloorId !== null && layerState.activeFloorId !== targetFloorId))
+                    : layerState.inLayer;
+                const layerSig = buildLayerSyncSig(data);
+                if (layerSig !== lastUnfollowedLayerSig) {
+                    lastUnfollowedLayerSig = layerSig;
+                    if (layerMismatch) {
+                        layerTransitioned = true;
+                        handleLayeredExploration(ctx, data, preSwitchZoom, false);
+                    }
                 }
             }
 

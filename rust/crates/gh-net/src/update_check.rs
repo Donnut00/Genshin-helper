@@ -27,7 +27,9 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 
 /// Canonical GitHub repository slug (`owner/repo`) for official Genshin-Helper releases.
-pub const DEFAULT_GITHUB_REPO: &str = "tuanminh26596/Genshin-helper";
+/// Release source for in-app updates. This fork publishes its own builds, so it must not follow
+/// the upstream repo (`tuanminh26596/Genshin-helper`), whose releases would replace fork fixes.
+pub const DEFAULT_GITHUB_REPO: &str = "Donnut00/Genshin-helper";
 
 /// Default GitHub REST API base URL.
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
@@ -1272,7 +1274,7 @@ mod tests {
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
-                    let (ct, body) = if path == "/repos/tuanminh26596/Genshin-helper/releases/latest"
+                    let (ct, body) = if path == format!("/repos/{DEFAULT_GITHUB_REPO}/releases/latest")
                     {
                         ("application/json", release_json.as_str())
                     } else if path == "/download/SHA256SUMS.txt" {
@@ -1358,7 +1360,7 @@ mod tests {
 
         let (base_ok, handle_ok) = spawn_mock_http_server(
             vec![(
-                "/repos/tuanminh26596/Genshin-helper/releases/latest".to_owned(),
+                format!("/repos/{DEFAULT_GITHUB_REPO}/releases/latest"),
                 200,
                 "application/json",
                 no_sums_json,
@@ -1393,7 +1395,7 @@ mod tests {
         .to_string();
         let (base_evil, handle_evil) = spawn_mock_http_server(
             vec![(
-                "/repos/tuanminh26596/Genshin-helper/releases/latest".to_owned(),
+                format!("/repos/{DEFAULT_GITHUB_REPO}/releases/latest"),
                 200,
                 "application/json",
                 evil_json,
@@ -1433,7 +1435,7 @@ mod tests {
 
         let (base_url, handle) = spawn_mock_http_server(
             vec![(
-                "/repos/tuanminh26596/Genshin-helper/releases/latest".to_owned(),
+                format!("/repos/{DEFAULT_GITHUB_REPO}/releases/latest"),
                 200,
                 "application/json",
                 release_json,
