@@ -4689,7 +4689,7 @@ impl HybridMinimapTracker {
             }
 
             let this = &*self;
-            let hits: Vec<(usize, (f64, f64, usize, f64, f64))> = jobs
+            let hits: Vec<_> = jobs
                 .par_iter()
                 .filter_map(|(idx, wx, wy, patch, meta)| {
                     let rec = build_ref_cell_record(&this.sift_ref, patch.view(), meta, 0)?;
