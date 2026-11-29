@@ -7,8 +7,8 @@
         return;
     }
 
-    const SCRIPT_VERSION = 'v5.8.1';
-    const SCRIPT_BUILD = '5.8.1-r1';
+    const SCRIPT_VERSION = 'v5.8.2';
+    const SCRIPT_BUILD = '5.8.2-r1';
 
     function bootGenshinHelper() {
     if (window.__gh_booted_build === SCRIPT_BUILD) return;
@@ -633,7 +633,7 @@
     }
 
     function setLog(msg, color) {
-        console.log('[Genshin Helper v5.8.1]', msg);
+        console.log('[Genshin Helper v5.8.2]', msg);
         if (document.hidden) {
             return;
         }
@@ -1481,7 +1481,7 @@
         return 'none';
     }
 
-    function findMatchingPointGroup(targetLat, targetLng, targetFloorName, totalFloors = null, activeFloorIdx = null) {
+    function findMatchingPointGroup(targetLat, targetLng, targetFloorName, totalFloors = null, activeFloorIdx = null, surfaceIdx = null) {
         if (targetLat === null || targetLng === null) return null;
         const gisEl = document.querySelector('.mhy-game-gis');
         const vm = gisEl?.__vue__;
@@ -1538,14 +1538,19 @@
                             fScore += 500;
                         } else if (n.includes(cleanTargetFloor)) {
                             fScore += 300;
-                        } else if (cleanTargetFloor === 'B1' && (fIdx === 0 || s === '')) {
-                            // First underground floor represents B1 even if short name is empty
+                        } else if (cleanTargetFloor === 'B1' && fIdx === 0 && s === '') {
+                            // First underground floor represents B1 when short name is omitted
                             fScore += 400;
                         }
                     }
 
-                    // Active floor index matching (in-game activeFloorIdx: 0=Surface, 1=Underground1, 2=Underground2...)
-                    if (activeFloorIdx !== null && activeFloorIdx > 0 && fIdx === (activeFloorIdx - 1)) {
+                    // Active floor index matching supporting surface at top (0), bottom (L1..L5), or middle
+                    const expectedFloorIdx = (activeFloorIdx !== null && activeFloorIdx !== undefined)
+                        ? ((surfaceIdx !== null && surfaceIdx !== undefined && activeFloorIdx < surfaceIdx)
+                            ? activeFloorIdx
+                            : (activeFloorIdx > 0 ? activeFloorIdx - 1 : null))
+                        : null;
+                    if (expectedFloorIdx !== null && fIdx === expectedFloorIdx) {
                         fScore += 400;
                     }
 
@@ -2130,7 +2135,14 @@
                 group = list.find(g => Number(g.id) === Number(data.group_id)) || null;
             }
             if (!group && data.lat !== undefined && data.lng !== undefined) {
-                const match = findMatchingPointGroup(data.lat, data.lng, data.floor_short || data.floor_name, data.total_floors, data.active_floor_idx);
+                const match = findMatchingPointGroup(
+                    data.lat,
+                    data.lng,
+                    data.floor_short || data.floor_name,
+                    data.total_floors,
+                    data.active_floor_idx,
+                    data.surface_idx
+                );
                 if (match && match.group) {
                     group = match.group;
                     targetFloor = match.defaultFloor || null;
@@ -2147,12 +2159,17 @@
                         targetFloor = group.floors.find((f, fIdx) => {
                             const s = (f.floor_name_short || '').trim().toUpperCase();
                             const n = (f.floor_name || '').trim().toUpperCase();
-                            return s === cleanFloor || n.includes(cleanFloor) || (cleanFloor === 'B1' && fIdx === 0);
+                            return s === cleanFloor || n.includes(cleanFloor) || (cleanFloor === 'B1' && fIdx === 0 && s === '');
                         }) || null;
                     }
                 }
-                if (!targetFloor && data.active_floor_idx !== undefined && data.active_floor_idx > 0) {
-                    targetFloor = group.floors[data.active_floor_idx - 1] || null;
+                if (!targetFloor && data.active_floor_idx !== undefined && data.active_floor_idx !== null) {
+                    const sIdx = (data.surface_idx !== undefined && data.surface_idx !== null) ? Number(data.surface_idx) : 0;
+                    const aIdx = Number(data.active_floor_idx);
+                    const mappedIdx = (aIdx < sIdx) ? aIdx : (aIdx > 0 ? aIdx - 1 : -1);
+                    if (mappedIdx >= 0) {
+                        targetFloor = group.floors[mappedIdx] || null;
+                    }
                 }
                 if (!targetFloor) targetFloor = group.floors[0];
 
@@ -2174,11 +2191,20 @@
 
                 // Already inside the same group AND cave image overlay is mounted -> switch floor cleanly
                 if (isSameGroup && hasCanvasLayer) {
+                    const hasActiveFloorId = Boolean(
+                        activeInfo && activeInfo.activeFloorId !== undefined && activeInfo.activeFloorId !== null
+                    );
                     const alreadyOnFloor = Boolean(
                         activeInfo && (
-                            Number(activeInfo.activeFloorId) === Number(resolvedFloor.id) ||
-                            Number(activeInfo.activeIndex) === floorIndex
-                        ) && (!elevatorVm || Number(elevatorVm.activeFloorId) === Number(resolvedFloor.id))
+                            hasActiveFloorId
+                                ? Number(activeInfo.activeFloorId) === Number(resolvedFloor.id)
+                                : Number(activeInfo.activeIndex) === floorIndex
+                        ) && (
+                            !elevatorVm
+                            || elevatorVm.activeFloorId === undefined
+                            || elevatorVm.activeFloorId === null
+                            || Number(elevatorVm.activeFloorId) === Number(resolvedFloor.id)
+                        )
                     );
                     if (!alreadyOnFloor) {
                         const elevTIdx = (elevatorVm && Array.isArray(elevatorVm.floors))
@@ -2731,7 +2757,7 @@
             const errEl = overlay.querySelector('#gh-note-error');
 
             const formatModalDiscordTemplate = () => {
-                const appVer = summary.app_version || '5.8.1';
+                const appVer = summary.app_version || '5.8.2';
                 const osStr = summary.os_label || 'Windows';
                 const resStr = summary.resolution_label || 'N/A';
                 const dpiStr = summary.dpi_scale_pct ? `${summary.dpi_scale_pct}%` : 'N/A';
@@ -3157,24 +3183,34 @@
         const activeInfo = gisVm && gisVm.$store && gisVm.$store.state ? gisVm.$store.state.layeredExplorationInfo : null;
         const hasCanvasLayer = Boolean(gisVm && gisVm.canvasLayeredImageLayer);
         const elevatorEl = document.querySelector('#underground-elevator, .underground-elevator');
+        const elevatorVm = elevatorEl ? elevatorEl.__vue__ : null;
         const inLayer = Boolean(activeInfo || hasCanvasLayer || (elevatorEl && elevatorEl.offsetWidth > 0));
         const rawActiveFloorId = (activeInfo && activeInfo.activeFloorId !== undefined && activeInfo.activeFloorId !== null)
             ? Number(activeInfo.activeFloorId)
+            : ((elevatorVm && elevatorVm.activeFloorId !== undefined && elevatorVm.activeFloorId !== null)
+                ? Number(elevatorVm.activeFloorId)
+                : NaN);
+        const rawActiveGroupId = (activeInfo && activeInfo.id !== undefined && activeInfo.id !== null)
+            ? Number(activeInfo.id)
             : NaN;
         return {
             gisVm,
             activeInfo,
             inLayer,
-            activeFloorId: Number.isFinite(rawActiveFloorId) ? rawActiveFloorId : null
+            activeFloorId: Number.isFinite(rawActiveFloorId) ? rawActiveFloorId : null,
+            activeGroupId: Number.isFinite(rawActiveGroupId) ? rawActiveGroupId : null
         };
     }
 
     function buildLayerSyncSig(data) {
         if (!data || !data.is_underground) return 'surface';
+        const gid = (data.group_id !== undefined && data.group_id !== null && String(data.group_id).trim() !== '')
+            ? String(data.group_id).trim()
+            : '';
         const fid = (data.floor_id !== undefined && data.floor_id !== null && String(data.floor_id).trim() !== '')
             ? String(data.floor_id).trim()
             : ((data.floor_short || data.floor_name || '').trim().toUpperCase());
-        return `ug:${fid}`;
+        return `ug:${gid}:${fid}`;
     }
 
     function schedulePostAreaOrLayerRefresh(ctx, fallbackData, targetMapId, savedZoom, guardDriftNeeded) {
@@ -3260,12 +3296,25 @@
                     ? Number(data.floor_id)
                     : NaN;
                 const targetFloorId = Number.isFinite(parsedFloorId) ? parsedFloorId : null;
+                const parsedGroupId = (data.group_id !== undefined && data.group_id !== null && String(data.group_id).trim() !== '')
+                    ? Number(data.group_id)
+                    : NaN;
+                const targetGroupId = Number.isFinite(parsedGroupId) ? parsedGroupId : null;
+                const layerSig = buildLayerSyncSig(data);
+                const floorChangedWhileNull = Boolean(
+                    targetFloorId !== null
+                    && layerState.activeFloorId === null
+                    && lastMinimapLayerSig !== null
+                    && lastMinimapLayerSig !== layerSig
+                );
                 const layerMismatch = autoSwitchLayerEnabled && (
                     wantUnderground
-                        ? (!layerState.inLayer || (targetFloorId !== null && layerState.activeFloorId !== null && layerState.activeFloorId !== targetFloorId))
+                        ? (!layerState.inLayer
+                            || (targetFloorId !== null && layerState.activeFloorId !== null && layerState.activeFloorId !== targetFloorId)
+                            || (targetGroupId !== null && layerState.activeGroupId !== null && layerState.activeGroupId !== targetGroupId)
+                            || floorChangedWhileNull)
                         : layerState.inLayer
                 );
-                const layerSig = buildLayerSyncSig(data);
                 const shouldTriggerLayerTransition = Boolean(
                     layerMismatch &&
                     ((layerSig !== lastMinimapLayerSig) || ((now - lastMinimapLayerSyncTs) >= 2500))

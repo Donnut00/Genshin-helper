@@ -183,7 +183,7 @@ impl MapLocator {
     ) -> Option<ViewRegistration> {
         let allow_terrain_only = opts.allow_terrain_only;
         let (h, w, _) = bgr3.dim();
-        let layer_info = self.detect_layers_universal(bgr3);
+        let (layer_info, elevator_x) = self.detect_layers_universal_with_x(bgr3);
         let owned_slider;
         let slider_res: Option<&ZoomSliderResult> = match slider_res_override {
             Some(s) => Some(s),
@@ -195,8 +195,13 @@ impl MapLocator {
         let zoom_t = slider_res.map(|s| s.ratio_t);
         let known_scale_m2 = ZoomSliderDetector::get_map_scale(slider_res, 2, w);
 
-        let candidates =
-            self.detect_waypoint_candidates_with_gray(bgr3, None, Some(hsv), Some(frame_gray));
+        let candidates = self.detect_waypoint_candidates_inner(
+            bgr3,
+            None,
+            Some(hsv),
+            Some(frame_gray),
+            elevator_x,
+        );
         let (target_map_id, target_area_id) = match hint {
             ViewHint::None => (None, None),
             ViewHint::RegionOcr => {

@@ -89,6 +89,11 @@ const UG_WAYPOINT_MIN_RATIO: f64 = 1.6;
 const UG_WAYPOINT_MIN_MARGIN: usize = 6;
 /// Search radius (world units) around an underground waypoint: teleports land next to it.
 const UG_WAYPOINT_MAX_DIST: f64 = 90.0;
+/// Max consecutive retry ticks with zero newly downloaded overlays before concluding missing
+/// overlays are genuinely unavailable (offline / HTTP 404).
+const UG_WAYPOINT_PENDING_MAX_STALL: usize = 8;
+/// Higher inlier floor required if any rival overlay remained uncached after retries.
+const UG_WAYPOINT_UNVERIFIED_MIN_INLIERS: usize = 24;
 /// Paimon score above which the other HUD scale is not tried.
 const PAIMON_CONFIDENT_SCORE: f64 = 0.80;
 /// Minimum circular-border score gap between the two HUD layouts for a layout decision.
@@ -809,6 +814,28 @@ struct UgWaypointScan {
     best: (f64, f64, usize, f64, f64),
     /// Most inliers of any candidate that disagrees with `best` (other floor or > 40 w away).
     rival_inliers: usize,
+    /// Candidates whose overlay PNG was still downloading on the first pass.
+    pending_indices: Vec<usize>,
+    /// Consecutive pending-retry rounds where no new overlays became available.
+    stalled_rounds: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TieredSiftHit {
+    hit: (f64, f64, usize, f64, f64),
+    tier: i32,
+}
+
+#[derive(Debug, Clone)]
+struct UgWaypointFix {
+    wx: f64,
+    wy: f64,
+    ninl: usize,
+    span_w: f64,
+    theta_map: f64,
+    floor_id: i32,
+    floor_name: String,
+    zoom_tier: i32,
 }
 
 pub struct MinimapGate {
@@ -2012,10 +2039,10 @@ impl HybridMinimapTracker {
             annulus_masks: HashMap::new(),
             sift_mm: SiftExtractor::new(300, 0.012, 15.0),
             sift_ref: SiftExtractor::new(950, 0.011, 15.0),
-            cell_cache: VecDeque::with_capacity(18),
-            max_cells: 18,
-            ug_overlay_cache: VecDeque::with_capacity(12),
-            max_ug_overlays: 12,
+            cell_cache: VecDeque::with_capacity(36),
+            max_cells: 36,
+            ug_overlay_cache: VecDeque::with_capacity(32),
+            max_ug_overlays: 32,
             orb: OrbExtractor::new(OrbParams {
                 nfeatures: 800,
                 scale_factor: 1.15,
@@ -2770,6 +2797,7 @@ impl HybridMinimapTracker {
         self.floor_switch_candidate_id = None;
         self.pending_layer_key = None;
         self.pending_layer_score = 0;
+        self.ug_wp_scan = None;
         self.pause_start_ts = None;
         self.long_pause_pending = false;
         self.just_resumed_from_pause = false;
@@ -4264,7 +4292,8 @@ impl HybridMinimapTracker {
         let (Some(db), Some(_)) = (self.multimap_db.as_ref(), self.ug_provider.as_ref()) else {
             return None;
         };
-        let overlapping = db.find_overlapping_floors(map_id, anchor_x, anchor_y, 30.0);
+        let pad = if max_dist > 100.0 { 120.0 } else { 30.0 };
+        let overlapping = db.find_overlapping_floors(map_id, anchor_x, anchor_y, pad);
         if overlapping.is_empty() {
             self.pending_layer_key = None;
             self.pending_layer_score = 0;
@@ -4288,7 +4317,7 @@ impl HybridMinimapTracker {
                 let kb = sort_key(b);
                 ka.0.cmp(&kb.0).then_with(|| ka.1.total_cmp(&kb.1))
             });
-            for rec in sorted.into_iter().take(3) {
+            for rec in sorted.into_iter().take(10) {
                 let fname = if rec.floor_short.is_empty() {
                     rec.floor_name.clone()
                 } else {
@@ -4304,17 +4333,19 @@ impl HybridMinimapTracker {
                 .map(|r| r.group_id);
             let mut siblings: Vec<FloorOverlayRecord> = overlapping
                 .into_iter()
-                .filter(|r| {
-                    Some(r.floor_id) != cur_floor_id
-                        && cur_gid.is_none_or(|gid| r.group_id == gid)
-                })
+                .filter(|r| Some(r.floor_id) != cur_floor_id)
                 .collect();
             siblings.sort_by(|a, b| {
+                let same_a = i32::from(cur_gid.is_some_and(|gid| a.group_id != gid));
+                let same_b = i32::from(cur_gid.is_some_and(|gid| b.group_id != gid));
                 let ka = sort_key(a);
                 let kb = sort_key(b);
-                ka.0.cmp(&kb.0).then_with(|| ka.1.total_cmp(&kb.1))
+                same_a
+                    .cmp(&same_b)
+                    .then_with(|| ka.0.cmp(&kb.0))
+                    .then_with(|| ka.1.total_cmp(&kb.1))
             });
-            for rec in siblings.into_iter().take(2) {
+            for rec in siblings.into_iter().take(10) {
                 let fname = if rec.floor_short.is_empty() {
                     rec.floor_name.clone()
                 } else {
@@ -4329,6 +4360,17 @@ impl HybridMinimapTracker {
         } else {
             10usize.max(cur_ninl + 4)
         };
+        let tiers: &[i32] = if self.config.enable_z0_city {
+            if self.zoom_regime == ZoomRegime::City
+                || (self.span_confirmed && self.confirmed_span_world < 210.0)
+            {
+                &[0, -1]
+            } else {
+                &[-1, 0]
+            }
+        } else {
+            &[-1]
+        };
         struct LayerCandidate {
             is_ug: bool,
             floor_id: Option<i32>,
@@ -4338,34 +4380,41 @@ impl HybridMinimapTracker {
             wy: f64,
             span_w: f64,
             theta_map: f64,
+            zoom_tier: i32,
         }
         let mut best_cand: Option<LayerCandidate> = None;
 
         for (c_ug, c_fid, c_fname) in candidates {
-            let Some(cell_c_idx) =
-                self.get_or_build_ref_cell(map_id, anchor_x, anchor_y, c_ug, c_fid, -1)
-            else {
-                continue;
-            };
-            let Some((wx, wy, ninl, span_w, theta_map)) =
-                self.match_sift_feats(kp_m, des_m, mm_sz, cell_c_idx, anchor_x, anchor_y, max_dist)
-            else {
-                continue;
-            };
-            if ninl < min_cand_ninl {
-                continue;
-            }
-            if best_cand.as_ref().is_none_or(|b| ninl > b.ninl) {
-                best_cand = Some(LayerCandidate {
-                    is_ug: c_ug,
-                    floor_id: c_fid,
-                    floor_name: c_fname,
-                    ninl,
-                    wx,
-                    wy,
-                    span_w,
-                    theta_map,
-                });
+            for &tier in tiers {
+                let Some(cell_c_idx) =
+                    self.get_or_build_ref_cell(map_id, anchor_x, anchor_y, c_ug, c_fid, tier)
+                else {
+                    continue;
+                };
+                let Some((wx, wy, ninl, span_w, theta_map)) =
+                    self.match_sift_feats(kp_m, des_m, mm_sz, cell_c_idx, anchor_x, anchor_y, max_dist)
+                else {
+                    continue;
+                };
+                if ninl < min_cand_ninl {
+                    continue;
+                }
+                if best_cand.as_ref().is_none_or(|b| ninl > b.ninl) {
+                    best_cand = Some(LayerCandidate {
+                        is_ug: c_ug,
+                        floor_id: c_fid,
+                        floor_name: c_fname.clone(),
+                        ninl,
+                        wx,
+                        wy,
+                        span_w,
+                        theta_map,
+                        zoom_tier: tier,
+                    });
+                }
+                if ninl >= 16 {
+                    break;
+                }
             }
         }
 
@@ -4378,6 +4427,7 @@ impl HybridMinimapTracker {
             wy,
             span_w,
             theta_map,
+            zoom_tier,
         }) = best_cand
         else {
             if cur_ninl >= 10 {
@@ -4407,6 +4457,7 @@ impl HybridMinimapTracker {
 
         self.pending_layer_key = None;
         self.pending_layer_score = 0;
+        self.ug_wp_scan = None;
         self.motion_fallback_frames = 0;
         self.consecutive_sift_misses = 0;
         self.sift_interframe_budget = 0;
@@ -4416,7 +4467,7 @@ impl HybridMinimapTracker {
         self.relocate_tier2_left = 0;
         self.global_vote_bins.clear();
         self.global_query_count = 0;
-        self.last_zoom_tier = -1;
+        self.last_zoom_tier = zoom_tier;
         self.last_sift_inliers = ninl;
         self.stationary_settled = true;
         self.update_zoom_from_span(span_w);
@@ -4512,7 +4563,7 @@ impl HybridMinimapTracker {
         des_m: &[[f32; 128]],
         mm_sz: usize,
         map_id: i32,
-    ) -> Option<(f64, f64, usize, f64, f64)> {
+    ) -> Option<TieredSiftHit> {
         let c = self.ug_wp_candidates.get(idx)?.clone();
         // Floors can be open-world or city zoom (city floors show ~120 w across the minimap and
         // need the 1 px/unit reference), so try both reference tiers, current zoom first.
@@ -4531,7 +4582,7 @@ impl HybridMinimapTracker {
                 self.match_sift_feats(kp_m, des_m, mm_sz, cell, c.wx, c.wy, UG_WAYPOINT_MAX_DIST)
                 && hit.2 >= UG_WAYPOINT_MIN_INLIERS
             {
-                return Some(hit);
+                return Some(TieredSiftHit { hit, tier });
             }
         }
         None
@@ -4542,8 +4593,6 @@ impl HybridMinimapTracker {
     /// overlay around every waypoint that sits on an underground floor (a few per step,
     /// round-robin). A hit is only accepted after the same minimap was scored against every
     /// candidate and clearly beat any other floor/place (similar layouts exist across regions).
-    /// Returns `(wx, wy, inliers, span, theta, floor_id, floor_name)`.
-    #[allow(clippy::type_complexity)]
     fn probe_underground_waypoints(
         &mut self,
         kp_m: &[KeyPoint],
@@ -4551,7 +4600,7 @@ impl HybridMinimapTracker {
         mm_sz: usize,
         map_id: i32,
         near: Option<(f64, f64)>,
-    ) -> Option<(f64, f64, usize, f64, f64, i32, String)> {
+    ) -> Option<UgWaypointFix> {
         if self.ug_provider.is_none()
             || !self.config.enable_auto_layer
             || kp_m.len() < self.config.sift_min_inliers
@@ -4563,9 +4612,18 @@ impl HybridMinimapTracker {
         if n == 0 {
             return None;
         }
-        let found = |s: &Self, idx: usize, h: (f64, f64, usize, f64, f64)| {
+        let found = |s: &Self, idx: usize, h: (f64, f64, usize, f64, f64), tier: i32| {
             let c = &s.ug_wp_candidates[idx];
-            (h.0, h.1, h.2, h.3, h.4, c.floor_id, c.floor_name.clone())
+            UgWaypointFix {
+                wx: h.0,
+                wy: h.1,
+                ninl: h.2,
+                span_w: h.3,
+                theta_map: h.4,
+                floor_id: c.floor_id,
+                floor_name: c.floor_name.clone(),
+                zoom_tier: tier,
+            }
         };
 
         // Phase 2: verify a pending hit against every candidate on the frame that produced it.
@@ -4573,7 +4631,6 @@ impl HybridMinimapTracker {
             if scan.map_id != map_id {
                 return None;
             }
-            let end = (scan.next + UG_WAYPOINT_SCAN_PER_STEP).min(n);
             // Overlay crops are cheap and need `&mut self` (decoded-overlay cache); the reference
             // SIFT + matching per candidate is the expensive part and runs in parallel.
             let (step_w, ppu, half_ext) = if scan.tier == 0 {
@@ -4582,19 +4639,55 @@ impl HybridMinimapTracker {
                 (128.0, 0.5, 280.0)
             };
             let mut jobs = Vec::new();
-            for idx in scan.next..end {
-                if idx == scan.best_idx {
-                    continue;
+            if scan.next < n {
+                let end = (scan.next + UG_WAYPOINT_SCAN_PER_STEP).min(n);
+                for idx in scan.next..end {
+                    if idx == scan.best_idx {
+                        continue;
+                    }
+                    let c = self.ug_wp_candidates[idx].clone();
+                    let cx = (c.wx / step_w).round_ties_even() * step_w;
+                    let cy = (c.wy / step_w).round_ties_even() * step_w;
+                    if let (Some(patch), meta) = self.extract_ug_patch_from_provider(
+                        map_id, c.floor_id, cx, cy, half_ext, ppu,
+                    ) {
+                        jobs.push((idx, c.wx, c.wy, patch, meta));
+                    } else {
+                        scan.pending_indices.push(idx);
+                    }
                 }
-                let c = self.ug_wp_candidates[idx].clone();
-                let cx = (c.wx / step_w).round_ties_even() * step_w;
-                let cy = (c.wy / step_w).round_ties_even() * step_w;
-                if let (Some(patch), meta) =
-                    self.extract_ug_patch_from_provider(map_id, c.floor_id, cx, cy, half_ext, ppu)
-                {
-                    jobs.push((idx, c.wx, c.wy, patch, meta));
+                scan.next = end;
+            } else if !scan.pending_indices.is_empty() {
+                // Retry candidates whose overlay PNGs were still downloading asynchronously so
+                // uncached lookalike rivals are verified instead of silently skipped.
+                let batch_len = scan.pending_indices.len().min(UG_WAYPOINT_SCAN_PER_STEP);
+                let batch: Vec<usize> = scan.pending_indices.drain(..batch_len).collect();
+                let mut still_pending = Vec::new();
+                let mut resolved_any = false;
+                for idx in batch {
+                    if idx == scan.best_idx || idx >= n {
+                        continue;
+                    }
+                    let c = self.ug_wp_candidates[idx].clone();
+                    let cx = (c.wx / step_w).round_ties_even() * step_w;
+                    let cy = (c.wy / step_w).round_ties_even() * step_w;
+                    if let (Some(patch), meta) = self.extract_ug_patch_from_provider(
+                        map_id, c.floor_id, cx, cy, half_ext, ppu,
+                    ) {
+                        jobs.push((idx, c.wx, c.wy, patch, meta));
+                        resolved_any = true;
+                    } else {
+                        still_pending.push(idx);
+                    }
+                }
+                scan.pending_indices.extend(still_pending);
+                if resolved_any {
+                    scan.stalled_rounds = 0;
+                } else {
+                    scan.stalled_rounds += 1;
                 }
             }
+
             let this = &*self;
             let hits: Vec<(usize, (f64, f64, usize, f64, f64))> = jobs
                 .par_iter()
@@ -4631,28 +4724,43 @@ impl HybridMinimapTracker {
                     scan.rival_inliers = scan.rival_inliers.max(h.2);
                 }
             }
-            scan.next = end;
-            if scan.next < n {
+            if scan.next < n
+                || (!scan.pending_indices.is_empty()
+                    && scan.stalled_rounds < UG_WAYPOINT_PENDING_MAX_STALL)
+            {
                 self.ug_wp_scan = Some(scan);
                 return None;
             }
             let best_inl = scan.best.2;
-            let unambiguous = best_inl >= UG_WAYPOINT_MIN_INLIERS
+            let min_req = if scan.pending_indices.is_empty() {
+                UG_WAYPOINT_MIN_INLIERS
+            } else {
+                UG_WAYPOINT_MIN_INLIERS.max(UG_WAYPOINT_UNVERIFIED_MIN_INLIERS)
+            };
+            let unambiguous = best_inl >= min_req
                 && best_inl as f64 >= scan.rival_inliers as f64 * UG_WAYPOINT_MIN_RATIO
                 && best_inl >= scan.rival_inliers + UG_WAYPOINT_MIN_MARGIN;
             if !unambiguous {
                 return None;
             }
             // The player may have moved during the scan: re-match the winner on this frame.
-            let h = self.match_ug_waypoint_tier(scan.best_idx, kp_m, des_m, mm_sz, map_id, scan.tier)?;
-            if h.2 >= UG_WAYPOINT_MIN_INLIERS && (h.0 - scan.best.0).hypot(h.1 - scan.best.1) <= 40.0 {
-                return Some(found(self, scan.best_idx, h));
+            let h = self.match_ug_waypoint_tier(
+                scan.best_idx,
+                kp_m,
+                des_m,
+                mm_sz,
+                map_id,
+                scan.tier,
+            )?;
+            if h.2 >= UG_WAYPOINT_MIN_INLIERS && (h.0 - scan.best.0).hypot(h.1 - scan.best.1) <= 40.0
+            {
+                return Some(found(self, scan.best_idx, h, scan.tier));
             }
             return None;
         }
 
         // Phase 1: round-robin search for a first hit.
-        let mut best: Option<(usize, (f64, f64, usize, f64, f64))> = None;
+        let mut best: Option<(usize, TieredSiftHit)> = None;
         let per_step = if near.is_some() {
             UG_WAYPOINT_PROBES_PER_STEP
         } else {
@@ -4661,39 +4769,49 @@ impl HybridMinimapTracker {
         for _ in 0..per_step.min(n) {
             let idx = self.ug_wp_cursor % n;
             self.ug_wp_cursor = (idx + 1) % n;
-            if let Some(hit) = self.match_ug_waypoint(idx, kp_m, des_m, mm_sz, map_id)
-                && best.as_ref().is_none_or(|b| hit.2 > b.1.2)
+            if let Some(th) = self.match_ug_waypoint(idx, kp_m, des_m, mm_sz, map_id)
+                && best.as_ref().is_none_or(|b| th.hit.2 > b.1.hit.2)
             {
-                best = Some((idx, hit));
+                best = Some((idx, th));
             }
         }
-        let (best_idx, hit) = best?;
+        let (best_idx, TieredSiftHit { hit, tier }) = best?;
         self.ug_wp_scan = Some(UgWaypointScan {
             kp: kp_m.to_vec(),
             des: des_m.to_vec(),
             mm_sz,
             map_id,
-            tier: if hit.3 < 195.0 { 0 } else { -1 },
+            tier,
             next: 0,
             best_idx,
             best: hit,
             rival_inliers: 0,
+            pending_indices: Vec::new(),
+            stalled_rounds: 0,
         });
         None
     }
 
     /// Commits an underground-waypoint relocation (same bookkeeping as a layer switch).
-    #[allow(clippy::too_many_arguments)]
     fn accept_underground_waypoint_fix(
         &mut self,
         map_id: i32,
-        fix: (f64, f64, usize, f64, f64, i32, String),
+        fix: UgWaypointFix,
         mm_gray: ArrayView2<'_, u8>,
         cone_excl: f64,
         ts: f64,
         p_score: f64,
     ) -> MinimapPose {
-        let (wx, wy, ninl, span_w, theta_map, floor_id, floor_name) = fix;
+        let UgWaypointFix {
+            wx,
+            wy,
+            ninl,
+            span_w,
+            theta_map,
+            floor_id,
+            floor_name,
+            zoom_tier,
+        } = fix;
         self.pending_layer_key = None;
         self.pending_layer_score = 0;
         self.ug_wp_scan = None;
@@ -4706,7 +4824,7 @@ impl HybridMinimapTracker {
         self.relocate_tier2_left = 0;
         self.global_vote_bins.clear();
         self.global_query_count = 0;
-        self.last_zoom_tier = -1;
+        self.last_zoom_tier = zoom_tier;
         self.last_sift_inliers = ninl;
         self.stationary_settled = true;
         self.update_zoom_from_span(span_w);
@@ -4737,8 +4855,8 @@ impl HybridMinimapTracker {
         anchor_y: f64,
         is_ug: bool,
         floor_id: Option<i32>,
-    ) -> Option<(f64, f64, usize, f64, f64)> {
-        let mut best: Option<(f64, f64, usize, f64, f64)> = None;
+    ) -> Option<TieredSiftHit> {
+        let mut best: Option<TieredSiftHit> = None;
         for (dx, dy) in [(380.0, 0.0), (-380.0, 0.0), (0.0, 380.0), (0.0, -380.0)] {
             let nx = anchor_x + dx;
             let ny = anchor_y + dy;
@@ -4749,9 +4867,30 @@ impl HybridMinimapTracker {
             };
             if let Some(cand) = self.match_sift_feats(kp_m, des_m, mm_sz, cell_n, nx, ny, 300.0)
                 && cand.2 >= 12
-                && best.is_none_or(|b| cand.2 > b.2)
+                && best.is_none_or(|b| cand.2 > b.hit.2)
             {
-                best = Some(cand);
+                best = Some(TieredSiftHit {
+                    hit: cand,
+                    tier: -1,
+                });
+            }
+        }
+        if best.is_none() && is_ug && self.config.enable_z0_city {
+            for (dx, dy) in [(200.0, 0.0), (-200.0, 0.0), (0.0, 200.0), (0.0, -200.0)] {
+                let nx = anchor_x + dx;
+                let ny = anchor_y + dy;
+                let Some(cell_n) =
+                    self.get_or_build_ref_cell(map_id, nx, ny, is_ug, floor_id, 0)
+                else {
+                    continue;
+                };
+                if let Some(cand) =
+                    self.match_sift_feats(kp_m, des_m, mm_sz, cell_n, nx, ny, 180.0)
+                    && cand.2 >= 12
+                    && best.is_none_or(|b| cand.2 > b.hit.2)
+                {
+                    best = Some(TieredSiftHit { hit: cand, tier: 0 });
+                }
             }
         }
         best
@@ -5484,6 +5623,8 @@ impl HybridMinimapTracker {
 
         if terrain_stationary
             && !self.long_pause_pending
+            && self.ug_wp_scan.is_none()
+            && self.pending_layer_score == 0
             && self.fsm.state == TrackerState::Tracking
             && self.fsm.x.is_some()
         {
@@ -5826,6 +5967,25 @@ impl HybridMinimapTracker {
                     }
                 }
             }
+        } else if sift_res.is_none()
+            && z_tier == -1
+            && self.config.enable_z0_city
+            && (is_ug
+                || self.zoom_regime == ZoomRegime::City
+                || !self.span_confirmed
+                || self.confirmed_span_world < 210.0
+                || self.just_resumed_from_pause)
+            && let Some(cell_z0) =
+                self.get_or_build_ref_cell(map_id, anchor_x, anchor_y, is_ug, floor_id, 0)
+            && let Some(cand) =
+                self.match_sift_feats(&kp_m, &des_m, mm_sz, cell_z0, anchor_x, anchor_y, max_dist)
+        {
+            let c_dist = (cand.0 - anchor_x).hypot(cand.1 - anchor_y);
+            if c_dist <= 85.0 || (self.just_resumed_from_pause && cand.2 >= 7) || cand.2 >= 9 {
+                sift_res = Some(cand);
+                z_tier = 0;
+                cell_opt = Some(cell_z0);
+            }
         }
 
         self.last_zoom_tier = z_tier;
@@ -5869,10 +6029,14 @@ impl HybridMinimapTracker {
         let mut tier2_reacquire = false;
         if sift_res.is_none() && self.long_pause_pending && self.relocate_tier2_left > 0 {
             self.relocate_tier2_left -= 1;
-            if let Some(cand_t2) = self.probe_tier2_neighbors(
+            if let Some(TieredSiftHit {
+                hit: cand_t2,
+                tier: t2_tier,
+            }) = self.probe_tier2_neighbors(
                 &kp_m, &des_m, mm_sz, map_id, anchor_x, anchor_y, is_ug, floor_id,
             ) {
                 sift_res = Some(cand_t2);
+                self.last_zoom_tier = t2_tier;
                 tier2_reacquire = true;
             }
         }
@@ -6201,6 +6365,82 @@ impl HybridMinimapTracker {
                     p_score,
                     0,
                 ));
+            }
+        }
+
+        // 6C. Prolonged drift / silent portal recovery without a loading pause:
+        // When `hold_on_phase_exhausted` keeps the tracker in `anchor_hold` after an unannounced
+        // portal, elevator, or uncached layer transition, run throttled, strictly-verified Tier-2,
+        // global Teyvat, and underground-waypoint recovery so the player never has to teleport out.
+        if !self.long_pause_pending
+            && self.consecutive_sift_misses >= 12
+            && (!terrain_stationary || self.ug_wp_scan.is_some())
+            && kp_m.len() >= self.config.sift_min_inliers
+        {
+            if self.consecutive_sift_misses.is_multiple_of(6)
+                && let Some(TieredSiftHit {
+                    hit: (wx, wy, ninl, span_w, theta_map),
+                    tier: t2_tier,
+                }) = self.probe_tier2_neighbors(
+                    &kp_m, &des_m, mm_sz, map_id, anchor_x, anchor_y, is_ug, floor_id,
+                )
+            {
+                self.motion_fallback_frames = 0;
+                self.consecutive_sift_misses = 0;
+                self.just_resumed_from_pause = false;
+                self.resume_frames_left = 0;
+                self.global_vote_bins.clear();
+                self.global_query_count = 0;
+                self.ug_wp_scan = None;
+                self.last_zoom_tier = t2_tier;
+                self.last_sift_inliers = ninl;
+                self.stationary_settled = true;
+                self.update_zoom_from_span(span_w);
+                self.apply_rotation_mode(theta_map, ninl);
+                let fname = self.fsm.floor_name.clone();
+                self.fsm
+                    .set_anchor(map_id, wx, wy, ts, is_ug, floor_id, &fname)?;
+                self.seed_phase_keyframe_lazy(mm_gray, cone_excl, Some((wx, wy)));
+                self.last_match_ms = t_match_start.elapsed().as_secs_f64() * 1000.0;
+                return Ok(self.build_pose(
+                    ts,
+                    false,
+                    "hd_sift_tier2",
+                    Some("anchor_hold_tier2_recovery".to_owned()),
+                    true,
+                    p_score,
+                    ninl,
+                ));
+            }
+            if self.consecutive_sift_misses >= 18 {
+                if map_id == 2
+                    && self.ug_wp_scan.is_none()
+                    && let Some(glob_pose) = self.try_global_teyvat_relocate(
+                        mm_gray,
+                        mm_bgr_opt,
+                        Some(&kp_m),
+                        Some(&des_m),
+                        mm_sz,
+                        ts,
+                        p_score,
+                        cone_excl,
+                        t_match_start,
+                    )
+                {
+                    return Ok(glob_pose);
+                }
+                if let Some(fix) = self.probe_underground_waypoints(
+                    &kp_m,
+                    &des_m,
+                    mm_sz,
+                    map_id,
+                    Some((anchor_x, anchor_y)),
+                ) {
+                    self.last_match_ms = t_match_start.elapsed().as_secs_f64() * 1000.0;
+                    return Ok(self.accept_underground_waypoint_fix(
+                        map_id, fix, mm_gray, cone_excl, ts, p_score,
+                    ));
+                }
             }
         }
 
@@ -8512,5 +8752,245 @@ mod tests {
             shortest_angle_delta(155.0, after).abs() < 8.0,
             "real camera turn must unlock immediately: got {after:.2}"
         );
+    }
+
+    #[test]
+    fn probe_candidate_layers_reaches_deep_multi_floor_and_city_z0_underground() {
+        // 5 overlapping floors; floor 805 has the largest area so ascending-area sort places it
+        // at index 4 (past the old `.take(3)` truncation), and the minimap is at city zoom (120w)
+        // which requires reference tier `z0` (1 px/unit).
+        let db_json = r#"{
+            "version": "test",
+            "maps": {"2": {
+                "id": 2, "name": "Teyvat",
+                "waypoints": [],
+                "point_groups": [{
+                    "id": 800, "map_id": 2, "name": "Five-Floor Mansion",
+                    "floors": [
+                        {"id": 801, "floor_name": "L1", "floor_short": "L1", "index": 0,
+                         "overlay": {"url": "a", "l_x": 1000.0, "l_y": 1000.0, "r_x": 3048.0, "r_y": 3048.0}},
+                        {"id": 802, "floor_name": "L2", "floor_short": "L2", "index": 1,
+                         "overlay": {"url": "b", "l_x": 990.0, "l_y": 990.0, "r_x": 3058.0, "r_y": 3058.0}},
+                        {"id": 803, "floor_name": "L3", "floor_short": "L3", "index": 2,
+                         "overlay": {"url": "c", "l_x": 980.0, "l_y": 980.0, "r_x": 3068.0, "r_y": 3068.0}},
+                        {"id": 804, "floor_name": "L4", "floor_short": "L4", "index": 3,
+                         "overlay": {"url": "d", "l_x": 970.0, "l_y": 970.0, "r_x": 3078.0, "r_y": 3078.0}},
+                        {"id": 805, "floor_name": "L5", "floor_short": "L5", "index": 4,
+                         "overlay": {"url": "e", "l_x": 960.0, "l_y": 960.0, "r_x": 3088.0, "r_y": 3088.0}}
+                    ]
+                }]
+            }}
+        }"#;
+        let db = Arc::new(MultimapDb::from_json_str(db_json).unwrap());
+        let ovs: HashMap<i32, Array2<u8>> = [
+            (801, 0x1111_2222u64),
+            (802, 0x2222_3333u64),
+            (803, 0x3333_4444u64),
+            (804, 0x4444_5555u64),
+            (805, 0x5555_6666u64),
+        ]
+        .into_iter()
+        .map(|(fid, seed)| (fid, make_cave_texture(2048, seed)))
+        .collect();
+        let ug: Arc<dyn UndergroundOverlaySource> = Arc::new(MockUgOverlays(
+            ovs.iter().map(|(&fid, img)| (fid, png_bytes(img))).collect(),
+        ));
+
+        let rec5 = db.get_floor_overlay(2, 805, None).unwrap();
+        let bounds5 = crate::tile_cache::OverlayBounds::from_floor_overlay_meta(&rec5.overlay);
+        let make_city_mm = |px: f64, py: f64| {
+            let (patch, _) = extract_underground_patch_gray(
+                ovs[&805].view(),
+                &bounds5,
+                px,
+                py,
+                60.0,
+                1.0,
+                None,
+            );
+            let sq = resize_u8(patch.unwrap().view(), 218, 218, Interpolation::Area).unwrap();
+            make_circular_minimap_from_gray(sq.view())
+        };
+
+        // 1. Walking from surface into the 5th floor at city zoom must switch via `layer_switch_sift` at z0.
+        let tmp = TempDirGuard::new("gh_mt_deep_layer_z0");
+        let mut tr =
+            HybridMinimapTracker::new(make_empty_cache(&tmp.0), MinimapTrackerConfig::default())
+                .unwrap()
+                .with_multimap_db(Arc::clone(&db))
+                .with_ug_provider(Arc::clone(&ug));
+        let mut ts = 1.0;
+        tr.set_map_m_anchor(2, 2020.0, 2080.0, false, None, "G", Some(ts))
+            .unwrap();
+        let mut switched = None;
+        for step in 0..8 {
+            ts += 0.1;
+            let mm = make_city_mm(2020.0 + step as f64 * 3.0, 2080.0);
+            let pose = tr.step_array3(Some(mm.view()), Some(ts), None).unwrap();
+            if pose.match_method == "layer_switch_sift" {
+                switched = Some(pose);
+                break;
+            }
+        }
+        let pose = switched.expect("5th-floor city-zoomed layer switch never fired");
+        assert!(pose.is_underground);
+        assert_eq!(pose.floor_id, Some(805));
+        assert_eq!(pose.zoom_tier, 0, "expected city z0 reference tier: {pose:?}");
+
+        // 2. Post-M-Map anchor & post-pause on city-zoomed underground floor must recover via -1 -> 0 fallback.
+        let tmp2 = TempDirGuard::new("gh_mt_post_pause_z0");
+        let mut tr2 =
+            HybridMinimapTracker::new(make_empty_cache(&tmp2.0), MinimapTrackerConfig::default())
+                .unwrap()
+                .with_multimap_db(Arc::clone(&db))
+                .with_ug_provider(Arc::clone(&ug));
+        let mut ts2 = 1.0;
+        tr2.set_map_m_anchor(2, 2025.0, 2085.0, true, Some(805), "L5", Some(ts2))
+            .unwrap();
+        ts2 += 0.1;
+        let p_after_anchor = tr2
+            .step_array3(Some(make_city_mm(2031.0, 2085.0).view()), Some(ts2), None)
+            .unwrap();
+        assert_eq!(p_after_anchor.match_method, "hd_sift", "{p_after_anchor:?}");
+        assert_eq!(p_after_anchor.zoom_tier, 0, "{p_after_anchor:?}");
+
+        ts2 += 0.1;
+        tr2.pause(Some(ts2), "menu", 0.0).unwrap();
+        ts2 += 0.5;
+        let p_after_pause = tr2
+            .step_array3(Some(make_city_mm(2037.0, 2085.0).view()), Some(ts2), None)
+            .unwrap();
+        assert!(
+            matches!(p_after_pause.match_method.as_str(), "hd_sift" | "hd_sift_reacquire"),
+            "post-pause city underground failed to lock via z0 fallback: {p_after_pause:?}"
+        );
+        assert_eq!(p_after_pause.zoom_tier, 0, "{p_after_pause:?}");
+    }
+
+    #[test]
+    fn underground_waypoint_scan_waits_for_async_rival_overlay_and_anchor_hold_recovers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DelayedRivalUgOverlays {
+            ready: HashMap<i32, Vec<u8>>,
+            delayed_fid: i32,
+            delayed_bytes: Vec<u8>,
+            calls: AtomicUsize,
+            release_after: usize,
+        }
+        impl UndergroundOverlaySource for DelayedRivalUgOverlays {
+            fn get_overlay_bytes(
+                &self,
+                _map_id: i32,
+                floor_id: &str,
+                _async_fetch: bool,
+            ) -> Option<Vec<u8>> {
+                let fid: i32 = floor_id.rsplit(':').next()?.parse().ok()?;
+                if fid == self.delayed_fid {
+                    let prev = self.calls.fetch_add(1, Ordering::Relaxed);
+                    if prev < self.release_after {
+                        return None;
+                    }
+                    return Some(self.delayed_bytes.clone());
+                }
+                self.ready.get(&fid).cloned()
+            }
+        }
+
+        // Part A: Lookalike rival overlay 951 is still downloading for the first 3 queries.
+        // UgWaypointScan must retry `pending_indices` and reject the ambiguous match instead of
+        // silently skipping 951 and false-locking onto 901.
+        let db_json = r#"{
+            "version": "test",
+            "maps": {"2": {
+                "id": 2, "name": "Teyvat",
+                "waypoints": [
+                    {"id": 1, "label_id": 2, "is_primary": true, "x_pos": 2000.0, "y_pos": 2100.0, "area_id": 1, "map_id": 2, "point_group": {"group_id": 900, "floor_id": 901}},
+                    {"id": 2, "label_id": 2, "is_primary": true, "x_pos": 7000.0, "y_pos": 7100.0, "area_id": 2, "map_id": 2, "point_group": {"group_id": 950, "floor_id": 951}}
+                ],
+                "point_groups": [
+                    {"id": 900, "map_id": 2, "name": "A", "floors": [
+                        {"id": 901, "floor_name": "Hall", "floor_short": "L5", "index": 0,
+                         "overlay": {"url": "a", "l_x": 1000.0, "l_y": 1000.0, "r_x": 3048.0, "r_y": 3048.0}}]},
+                    {"id": 950, "map_id": 2, "name": "B", "floors": [
+                        {"id": 951, "floor_name": "Hall", "floor_short": "L5", "index": 0,
+                         "overlay": {"url": "b", "l_x": 6000.0, "l_y": 6000.0, "r_x": 8048.0, "r_y": 8048.0}}]}
+                ]
+            }}
+        }"#;
+        let db = Arc::new(MultimapDb::from_json_str(db_json).unwrap());
+        let ov = make_cave_texture(2048, 0x1234_5678);
+        let bytes = png_bytes(&ov);
+        let delayed_ug: Arc<dyn UndergroundOverlaySource> = Arc::new(DelayedRivalUgOverlays {
+            ready: HashMap::from([(901, bytes.clone())]),
+            delayed_fid: 951,
+            delayed_bytes: bytes,
+            calls: AtomicUsize::new(0),
+            release_after: 3,
+        });
+        let rec901 = db.get_floor_overlay(2, 901, None).unwrap();
+        let bounds901 = crate::tile_cache::OverlayBounds::from_floor_overlay_meta(&rec901.overlay);
+
+        let tmp = TempDirGuard::new("gh_mt_ug_async_rival");
+        let mut tr =
+            HybridMinimapTracker::new(make_empty_cache(&tmp.0), MinimapTrackerConfig::default())
+                .unwrap()
+                .with_multimap_db(Arc::clone(&db))
+                .with_ug_provider(delayed_ug);
+        let span = tr.config.open_world_span_world;
+        let (patch, _) =
+            extract_underground_patch_gray(ov.view(), &bounds901, 2025.0, 2085.0, 0.5 * span, 1.0, None);
+        let sq = resize_u8(patch.unwrap().view(), 218, 218, Interpolation::Area).unwrap();
+        let mm = make_circular_minimap_from_gray(sq.view());
+        let mut ts = 1.0;
+        for step in 0..20 {
+            ts += 0.1;
+            let pose = tr.step_array3(Some(mm.view()), Some(ts), None).unwrap();
+            assert_ne!(
+                pose.match_method, "hd_sift_ug_waypoint",
+                "step {step}: accepted ambiguous floor while rival was still downloading: {pose:?}"
+            );
+        }
+
+        // Part B: Prolonged `anchor_hold` without any loading pause (e.g. silent portal into an
+        // underground area) must recover automatically via Section 6C without requiring a teleport.
+        let ov_decoy = make_cave_texture(2048, 0x0bad_f00d);
+        let distinct_ug: Arc<dyn UndergroundOverlaySource> = Arc::new(MockUgOverlays(HashMap::from([
+            (901, png_bytes(&ov)),
+            (951, png_bytes(&ov_decoy)),
+        ])));
+        let tmp2 = TempDirGuard::new("gh_mt_ug_anchor_escape");
+        let mut tr2 =
+            HybridMinimapTracker::new(make_empty_cache(&tmp2.0), MinimapTrackerConfig::default())
+                .unwrap()
+                .with_multimap_db(Arc::clone(&db))
+                .with_ug_provider(distinct_ug);
+        let mut ts2 = 1.0;
+        tr2.set_map_m_anchor(2, 500.0, 500.0, false, None, "G", Some(ts2))
+            .unwrap();
+        let mut recovered = None;
+        for step in 0..32 {
+            ts2 += 0.1;
+            let dx = (step % 4) as f64 * 4.0;
+            let (p_i, _) = extract_underground_patch_gray(
+                ov.view(),
+                &bounds901,
+                2025.0 + dx,
+                2085.0,
+                0.5 * span,
+                1.0,
+                None,
+            );
+            let sq_i = resize_u8(p_i.unwrap().view(), 218, 218, Interpolation::Area).unwrap();
+            let mm_i = make_circular_minimap_from_gray(sq_i.view());
+            let pose = tr2.step_array3(Some(mm_i.view()), Some(ts2), None).unwrap();
+            if pose.match_method == "hd_sift_ug_waypoint" {
+                recovered = Some(pose);
+                break;
+            }
+        }
+        let pose = recovered.expect("prolonged anchor_hold failed to escape to underground waypoint");
+        assert!(pose.is_underground);
+        assert_eq!(pose.floor_id, Some(901));
     }
 }

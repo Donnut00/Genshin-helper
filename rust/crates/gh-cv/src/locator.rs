@@ -67,9 +67,33 @@ pub const DEFAULT_AREA_NAMES: &[(i32, &str)] = &[
 ];
 
 const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
-    (9, &["khu mo ngam", "vuc da sau", "mo ngam", "chasm"]),
+    (
+        9,
+        &[
+            "khu mo ngam",
+            "vuc da sau",
+            "mo ngam",
+            "chasm",
+            "underground mines",
+            "voragine",
+            "miniere sotterranee",
+        ],
+    ),
     (7, &["enkanomiya"]),
-    (34, &["ky nguyen cu", "bien ky", "remiuria", "remuria"]),
+    (
+        34,
+        &[
+            "ky nguyen cu",
+            "bien ky",
+            "remiuria",
+            "remuria",
+            "sea of bygone",
+            "bygone eras",
+            "mare di un tempo",
+            "capitoleum",
+            "domus aurea",
+        ],
+    ),
     (
         36,
         &[
@@ -78,14 +102,33 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
             "nui thanh",
             "vien co",
             "te dan tu lua",
+            "ancient sacred mountain",
+            "sacred mountain",
+            "montagna sacra",
+            "antica montagna",
         ],
     ),
-    (37, &["bien lang vo chu", "bien lang"]),
+    (
+        37,
+        &[
+            "bien lang vo chu",
+            "bien lang",
+            "temple of space",
+            "space temple",
+            "tempio dello spazio",
+            "mare silenzioso",
+        ],
+    ),
     (
         40,
         &[
             "suong nguyet",
             "frost moon",
+            "frostmoon",
+            "luna gelata",
+            "luna di brina",
+            "lato oscuro della luna",
+            "altopiano lunare",
             "cao nguyen trang",
             "nguyen trang",
             "moon plateau",
@@ -127,6 +170,8 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "dei sanh",
             "sanh font",
             "court",
+            "corte di fontaine",
+            "istituto di ricerca",
             "merusea",
             "morte",
             "khu more",
@@ -151,6 +196,7 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "sa mac",
             "vissudha",
             "desert",
+            "deserto",
             "bien cat",
             "tru cot",
             "xoi mon",
@@ -183,6 +229,7 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "tuyet son",
             "long tich",
             "dragonspine",
+            "picco del drago",
             "phong tieu",
             "doi phong",
             "falcon",
@@ -234,6 +281,7 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "lempo",
             "hiisi",
             "paha",
+            "nashatown",
             "tro phu",
             "nodkrai",
         ],
@@ -265,6 +313,9 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "sai canh",
             "dinh sai canh",
             "xuyen sao",
+            "terre ghiacciate",
+            "foresta di betulle",
+            "giardino spensierato",
         ],
     ),
 ];
@@ -1330,9 +1381,9 @@ impl MapLocator {
         let Some(ocr) = &self.ocr else {
             return (None, None, String::new());
         };
-        let y0 = (h as f64 * 0.88) as usize;
+        let y0 = (h as f64 * 0.835) as usize;
         let y1 = (h as f64 * 0.96) as usize;
-        let x0 = (w as f64 * 0.72) as usize;
+        let x0 = (w as f64 * 0.68) as usize;
         let x1 = (w as f64 * 0.96) as usize;
         if y1 <= y0 || x1 <= x0 {
             return (None, None, String::new());
@@ -1396,6 +1447,34 @@ impl MapLocator {
                     {
                         return 800.0;
                     }
+                    return 300.0;
+                }
+            }
+        }
+        0.0
+    }
+
+    fn check_underground_alignment_for_map(
+        &self,
+        map_id: i32,
+        world_x: f64,
+        world_y: f64,
+    ) -> f64 {
+        if self.shared.underground_groups.is_empty() {
+            return 0.0;
+        }
+        for g in &self.shared.underground_groups {
+            if g.map_id != 0 && g.map_id != map_id {
+                continue;
+            }
+            for fl in &g.floors {
+                let Some(ov) = &fl.overlay else {
+                    continue;
+                };
+                let (min_lng, max_lng, min_lat, max_lat) = ov.bounds();
+                if (min_lng - 100.0..=max_lng + 100.0).contains(&world_x)
+                    && (min_lat - 100.0..=max_lat + 100.0).contains(&world_y)
+                {
                     return 300.0;
                 }
             }
@@ -1685,19 +1764,16 @@ impl MapLocator {
         Some(entry)
     }
 
-    fn detect_layers_template(&self, frame_bgr: ArrayView3<'_, u8>) -> Option<LayerInfo> {
-        let (h, w, c) = frame_bgr.dim();
-        if h == 0 || w == 0 || c < 3 {
-            return None;
-        }
-        let scale_ui = (h as f64 / 1440.0).min(w as f64 / 2560.0);
-        if scale_ui <= 0.1 {
-            return None;
-        }
-        let tpls = self.get_elev_templates(scale_ui)?;
+    fn detect_layers_template_in_strip(
+        frame_bgr: ArrayView3<'_, u8>,
+        scale_ui: f64,
+        tpls: &[Array3<u8>; 4],
+        x_col_f: f64,
+    ) -> Option<(LayerInfo, Option<f64>)> {
+        let (h, w, _) = frame_bgr.dim();
         let sz_h = tpls[0].dim().0;
         let full_sz = ((48.0 * scale_ui).round_ties_even() as isize).max(20) as usize;
-        let x_col = (w as f64 - 97.0 * scale_ui).round_ties_even() as isize;
+        let x_col = x_col_f.round_ties_even() as isize;
         let half_strip = ((full_sz / 2 + 8) as isize)
             .max((40.0 * scale_ui).round_ties_even() as isize);
         let x0 = (x_col - half_strip).max(0) as usize;
@@ -1741,7 +1817,7 @@ impl MapLocator {
         }
 
         if raw_hits.is_empty() {
-            return Some(LayerInfo::default());
+            return Some((LayerInfo::default(), None));
         }
 
         #[derive(Clone)]
@@ -1782,10 +1858,13 @@ impl MapLocator {
         }
 
         if slots.len() < 2 {
-            return Some(LayerInfo {
-                slot_types: slots.iter().map(|s| tnames[s.tidx].to_owned()).collect(),
-                ..LayerInfo::default()
-            });
+            return Some((
+                LayerInfo {
+                    slot_types: slots.iter().map(|s| tnames[s.tidx].to_owned()).collect(),
+                    ..LayerInfo::default()
+                },
+                None,
+            ));
         }
 
         let mut xs_for_med: Vec<f64> = slots.iter().map(|s| s.cx).collect();
@@ -1803,10 +1882,13 @@ impl MapLocator {
             .iter()
             .any(|s| s.tidx == 0 || s.tidx == 2 || s.active_score >= 0.74);
         if slots.len() < 2 || !has_active {
-            return Some(LayerInfo {
-                slot_types: slots.iter().map(|s| tnames[s.tidx].to_owned()).collect(),
-                ..LayerInfo::default()
-            });
+            return Some((
+                LayerInfo {
+                    slot_types: slots.iter().map(|s| tnames[s.tidx].to_owned()).collect(),
+                    ..LayerInfo::default()
+                },
+                None,
+            ));
         }
 
         let a_pos = slots
@@ -1832,10 +1914,13 @@ impl MapLocator {
         let cluster = &slots[start..end];
         let n = cluster.len();
         if n < 2 {
-            return Some(LayerInfo {
-                slot_types: cluster.iter().map(|s| tnames[s.tidx].to_owned()).collect(),
-                ..LayerInfo::default()
-            });
+            return Some((
+                LayerInfo {
+                    slot_types: cluster.iter().map(|s| tnames[s.tidx].to_owned()).collect(),
+                    ..LayerInfo::default()
+                },
+                None,
+            ));
         }
 
         let active_idx = cluster
@@ -1854,6 +1939,8 @@ impl MapLocator {
             0
         } else if is_master(cluster[n - 1].tidx) {
             n - 1
+        } else if let Some(mid_m) = cluster.iter().position(|s| is_master(s.tidx)) {
+            mid_m
         } else if active_idx > 0 {
             0
         } else {
@@ -1861,34 +1948,76 @@ impl MapLocator {
         };
 
         let is_underground = active_idx != surface_idx;
-        let floor_name = if !is_underground {
-            "G".to_owned()
-        } else if surface_idx == 0 {
-            format!("B{active_idx}")
-        } else {
-            format!("B{}", active_idx + 1)
-        };
+        let floor_name = format_elevator_floor_name(active_idx, surface_idx, n);
 
-        Some(LayerInfo {
-            has_layers: true,
-            is_underground,
-            total_floors: n,
-            active_floor_idx: active_idx,
-            surface_idx,
-            floor_name,
-            slot_types: cluster.iter().map(|s| tnames[s.tidx].to_owned()).collect(),
-        })
+        Some((
+            LayerInfo {
+                has_layers: true,
+                is_underground,
+                total_floors: n,
+                active_floor_idx: active_idx,
+                surface_idx,
+                floor_name,
+                slot_types: cluster.iter().map(|s| tnames[s.tidx].to_owned()).collect(),
+            },
+            Some(med_x),
+        ))
+    }
+
+    fn detect_layers_template_with_x(
+        &self,
+        frame_bgr: ArrayView3<'_, u8>,
+    ) -> Option<(LayerInfo, Option<f64>)> {
+        let (h, w, c) = frame_bgr.dim();
+        if h == 0 || w == 0 || c < 3 {
+            return None;
+        }
+        let scale_ui = (h as f64 / 1440.0).min(w as f64 / 2560.0);
+        if scale_ui <= 0.1 {
+            return None;
+        }
+        let tpls = self.get_elev_templates(scale_ui)?;
+        let desktop = Self::detect_layers_template_in_strip(
+            frame_bgr,
+            scale_ui,
+            &tpls,
+            w as f64 - 97.0 * scale_ui,
+        );
+        if let Some((ref info, _)) = desktop
+            && info.has_layers
+        {
+            return desktop;
+        }
+        let controller = Self::detect_layers_template_in_strip(
+            frame_bgr,
+            scale_ui,
+            &tpls,
+            w as f64 - 170.5 * scale_ui,
+        );
+        if let Some((ref info, _)) = controller
+            && info.has_layers
+        {
+            return controller;
+        }
+        desktop
+    }
+
+    pub(crate) fn detect_layers_universal_with_x(
+        &self,
+        frame_bgr: ArrayView3<'_, u8>,
+    ) -> (LayerInfo, Option<f64>) {
+        let (h, w, c) = frame_bgr.dim();
+        if h < 200 || w < 320 || c < 3 {
+            return (LayerInfo::default(), None);
+        }
+        if let Some(tpl_res) = self.detect_layers_template_with_x(frame_bgr) {
+            return tpl_res;
+        }
+        Self::detect_layers_structural_with_x(frame_bgr)
     }
 
     pub fn detect_layers_universal(&self, frame_bgr: ArrayView3<'_, u8>) -> LayerInfo {
-        let (h, w, c) = frame_bgr.dim();
-        if h < 200 || w < 320 || c < 3 {
-            return LayerInfo::default();
-        }
-        if let Some(tpl_res) = self.detect_layers_template(frame_bgr) {
-            return tpl_res;
-        }
-        Self::detect_layers_structural(frame_bgr)
+        self.detect_layers_universal_with_x(frame_bgr).0
     }
 
     /// 100% IP-clean structural detector for Genshin's right-edge Map-M layer elevator pill.
@@ -1902,7 +2031,7 @@ impl MapLocator {
     ///    centered vertically near `h / 2` (eliminates open-ocean / snow false positives).
     /// 3. Classifies surface (`M`) vs underground (`L`) on the top/bottom endpoints using radial
     ///    pure-white mass & mid-ring brightness (`MA/MI` >> `LA/LI` with zero overlap).
-    fn detect_layers_structural(frame_bgr: ArrayView3<'_, u8>) -> LayerInfo {
+    fn detect_layers_structural_with_x(frame_bgr: ArrayView3<'_, u8>) -> (LayerInfo, Option<f64>) {
         struct ElevMasks {
             c4: Vec<(isize, isize)>,
             c7: Vec<(isize, isize)>,
@@ -1975,31 +2104,31 @@ impl MapLocator {
         let (h, w, _) = frame_bgr.dim();
         let scale_ui = (h as f64 / 1440.0).min(w as f64 / 2560.0);
         if scale_ui <= 0.1 {
-            return LayerInfo::default();
+            return (LayerInfo::default(), None);
         }
 
-        let x_center = w as f64 - 97.0 * scale_ui;
-        let strip_hw = 58.0 * scale_ui;
-        let x0 = (x_center - strip_hw).round().max(0.0) as usize;
-        let x1 = (x_center + strip_hw).round().min(w as f64) as usize;
+        // Cover both keyboard/mouse (`w - 97 * scale_ui`) and controller (`w - 170.5 * scale_ui`)
+        // elevator pill columns in a single 0.5x canonical strip.
+        let x0 = (w as f64 - 230.0 * scale_ui).round().max(0.0) as usize;
+        let x1 = (w as f64 - 35.0 * scale_ui).round().min(w as f64) as usize;
         let y0 = (0.20 * h as f64).round() as usize;
         let y1 = (0.82 * h as f64).round().min(h as f64) as usize;
         if x1 <= x0 + 20 || y1 <= y0 + 80 {
-            return LayerInfo::default();
+            return (LayerInfo::default(), None);
         }
 
         let roi = frame_bgr.slice(s![y0..y1, x0..x1, 0..3]);
         let nw = (((x1 - x0) as f64) / (2.0 * scale_ui)).round().max(44.0) as usize;
         let nh = (((y1 - y0) as f64) / (2.0 * scale_ui)).round().max(60.0) as usize;
         if nw < 44 || nh < 60 {
-            return LayerInfo::default();
+            return (LayerInfo::default(), None);
         }
 
         let Ok(norm) = resize_u8_hwc(roi, nw, nh, Interpolation::Area) else {
-            return LayerInfo::default();
+            return (LayerInfo::default(), None);
         };
         let Ok(hsv) = bgr_to_hsv(norm.view()) else {
-            return LayerInfo::default();
+            return (LayerInfo::default(), None);
         };
 
         let n_px = nh * nw;
@@ -2074,7 +2203,7 @@ impl MapLocator {
             (sum2 / n - m * m).max(0.0).sqrt()
         };
 
-        let scan_column = |xc: usize| -> Option<LayerInfo> {
+        let scan_column = |xc: usize| -> Option<(LayerInfo, f64, f64)> {
             if xc < 20 || xc + 20 >= nw || nh <= 42 {
                 return None;
             }
@@ -2264,19 +2393,26 @@ impl MapLocator {
                 0.65 * pw12 + 0.35 * mid_v + bonus
             };
 
-            let surface_idx = if mountain_score(cl[0]) >= mountain_score(cl[n - 1]) {
-                0
+            let surface_idx = if cl[active_idx].is_ma {
+                active_idx
             } else {
-                n - 1
+                let top_sc = mountain_score(cl[0]);
+                let bot_sc = mountain_score(cl[n - 1]);
+                let mut best_idx = if top_sc >= bot_sc { 0 } else { n - 1 };
+                let mut best_ms = top_sc.max(bot_sc);
+                if n >= 4 {
+                    for (idx, &slot) in cl.iter().enumerate().take(n - 1).skip(1) {
+                        let ms = mountain_score(slot);
+                        if ms > best_ms + 0.12 {
+                            best_ms = ms;
+                            best_idx = idx;
+                        }
+                    }
+                }
+                best_idx
             };
             let is_underground = active_idx != surface_idx;
-            let floor_name = if !is_underground {
-                "G".to_owned()
-            } else if surface_idx == 0 {
-                format!("B{active_idx}")
-            } else {
-                format!("B{}", active_idx + 1)
-            };
+            let floor_name = format_elevator_floor_name(active_idx, surface_idx, n);
             let slot_types = cl
                 .iter()
                 .enumerate()
@@ -2288,31 +2424,54 @@ impl MapLocator {
                 })
                 .collect();
 
-            Some(LayerInfo {
-                has_layers: true,
-                is_underground,
-                total_floors: n,
-                active_floor_idx: active_idx,
-                surface_idx,
-                floor_name,
-                slot_types,
-            })
+            let full_x = x0 as f64 + (xc as f64 + 0.5) * (2.0 * scale_ui);
+            Some((
+                LayerInfo {
+                    has_layers: true,
+                    is_underground,
+                    total_floors: n,
+                    active_floor_idx: active_idx,
+                    surface_idx,
+                    floor_name,
+                    slot_types,
+                },
+                best_sc,
+                full_x,
+            ))
         };
 
-        let xc_nom = (((x_center - x0 as f64) / (2.0 * scale_ui)).round() as isize)
-            .clamp(20, nw as isize - 21) as usize;
-        if let Some(info) = scan_column(xc_nom) {
-            return info;
-        }
-        for delta in [-2isize, 2] {
-            let xc_try = (xc_nom as isize + delta).clamp(20, nw as isize - 21) as usize;
-            if xc_try != xc_nom
-                && let Some(info) = scan_column(xc_try)
-            {
-                return info;
+        let scan_around = |x_col: f64, deltas: &[isize]| -> Option<(LayerInfo, Option<f64>)> {
+            let xc_nom = (((x_col - x0 as f64) / (2.0 * scale_ui)).round() as isize)
+                .clamp(20, nw as isize - 21) as usize;
+            let mut tried = Vec::with_capacity(deltas.len());
+            let mut best: Option<(LayerInfo, f64, f64)> = None;
+            for &delta in deltas {
+                let xc_try = (xc_nom as isize + delta).clamp(20, nw as isize - 21) as usize;
+                if tried.contains(&xc_try) {
+                    continue;
+                }
+                tried.push(xc_try);
+                if let Some((info, sc, fx)) = scan_column(xc_try)
+                    && best.as_ref().is_none_or(|b| {
+                        info.total_floors > b.0.total_floors
+                            || (info.total_floors == b.0.total_floors && sc > b.1)
+                    })
+                {
+                    best = Some((info, sc, fx));
+                }
             }
+            best.map(|(info, _, fx)| (info, Some(fx)))
+        };
+
+        // 1. Desktop keyboard/mouse column (`w - 97 * scale_ui`).
+        if let Some(res) = scan_around(w as f64 - 97.0 * scale_ui, &[0, -2, 2]) {
+            return res;
         }
-        LayerInfo::default()
+        // 2. Controller/gamepad column (`w - 170.5 * scale_ui`, shifted left by the `(R)` hint).
+        if let Some(res) = scan_around(w as f64 - 170.5 * scale_ui, &[0, -2, 2, -4, 4]) {
+            return res;
+        }
+        (LayerInfo::default(), None)
     }
 
     pub fn detect_waypoint_candidates(
@@ -2330,6 +2489,17 @@ impl MapLocator {
         arrow_pos: Option<(f64, f64)>,
         hsv_opt: Option<ArrayView3<'_, u8>>,
         gray_opt: Option<ArrayView2<'_, u8>>,
+    ) -> Vec<(f64, f64, i32)> {
+        self.detect_waypoint_candidates_inner(frame_bgr, arrow_pos, hsv_opt, gray_opt, None)
+    }
+
+    pub(crate) fn detect_waypoint_candidates_inner(
+        &self,
+        frame_bgr: ArrayView3<'_, u8>,
+        arrow_pos: Option<(f64, f64)>,
+        hsv_opt: Option<ArrayView3<'_, u8>>,
+        gray_opt: Option<ArrayView2<'_, u8>>,
+        elevator_x: Option<f64>,
     ) -> Vec<(f64, f64, i32)> {
         let (h, w, c) = frame_bgr.dim();
         if h == 0 || w == 0 || c < 3 {
@@ -2401,7 +2571,7 @@ impl MapLocator {
                     0
                 };
             }
-            zero_ui_exclusion_rects(mask_buf, h, w);
+            zero_ui_exclusion_rects(mask_buf, h, w, elevator_x);
             // Blue-cyan moon terrain (e.g. Map 40) floods the permissive S>=115 mask over >15%
             // of the frame, merging real waypoint rings into background blobs. Tighten to the
             // high-saturation waypoint halo band when flooded.
@@ -2422,7 +2592,7 @@ impl MapLocator {
                         0
                     };
                 }
-                zero_ui_exclusion_rects(mask_buf, h, w);
+                zero_ui_exclusion_rects(mask_buf, h, w, elevator_x);
             }
             fast_open_rect_binary(mask_buf, tmp_buf, h, w, k_size);
             let contours = extract_filtered_contours_external_slice(
@@ -2438,8 +2608,12 @@ impl MapLocator {
         let min_white_p1 = ((120.0 * scale_factor) as usize).max(15);
         let min_white_dom = ((65.0 * scale_factor) as usize).max(10);
         let min_dark_dom = ((100.0 * scale_factor) as usize).max(12);
+        // Real glowing waypoints/statues carry vivid S>=168 cyan/blue halos, whereas pale cyan
+        // snow drifts (e.g. Snezhnaya) sit at S~116..135. Ranking high-saturation halos first
+        // prevents snow clutter from burying true landmarks past `cand_limit`.
+        let min_high_sat = ((45.0 * scale_factor) as usize).max(8);
 
-        let mut candidates: Vec<(f64, f64, i32)> = Vec::new();
+        let mut candidates: Vec<(f64, f64, i32, bool)> = Vec::new();
         for cnt in &contours {
             let area = contour_area(cnt);
             if !(min_area..=max_area).contains(&area) {
@@ -2461,13 +2635,21 @@ impl MapLocator {
             let x1 = (cx as isize + box_rad).min(w as isize).max(0) as usize;
 
             let mut white_px = 0usize;
+            let mut high_sat_px = 0usize;
             for y in y0..y1 {
                 for x in x0..x1 {
                     if gray_frame[[y, x]] > 200 {
                         white_px += 1;
                     }
+                    if (85..=126).contains(&hsv[[y, x, 0]])
+                        && hsv[[y, x, 1]] >= 168
+                        && hsv[[y, x, 2]] >= 130
+                    {
+                        high_sat_px += 1;
+                    }
                 }
             }
+            let is_high_sat = high_sat_px >= min_high_sat;
 
             if let Some((ax, ay)) = arrow_pos
                 && (cx - ax).hypot(cy - ay) < arrow_tol
@@ -2483,9 +2665,9 @@ impl MapLocator {
                 if neutral_white < min_neutral_arrow {
                     continue;
                 }
-                candidates.push((cx, cy, white_px.max(neutral_white + 40) as i32));
+                candidates.push((cx, cy, white_px.max(neutral_white + 40) as i32, is_high_sat));
             } else if white_px >= min_white_p1 {
-                candidates.push((cx, cy, white_px as i32));
+                candidates.push((cx, cy, white_px as i32, is_high_sat));
             } else if white_px >= min_white_dom {
                 let mut dark_px = 0usize;
                 for y in y0..y1 {
@@ -2496,20 +2678,20 @@ impl MapLocator {
                     }
                 }
                 if dark_px >= min_dark_dom {
-                    candidates.push((cx, cy, (white_px + dark_px) as i32));
+                    candidates.push((cx, cy, (white_px + dark_px) as i32, is_high_sat));
                 }
             }
         }
 
         let merge_dist = 34.0 * scale_ui;
-        candidates.sort_by_key(|a| std::cmp::Reverse(a.2));
+        candidates.sort_by_key(|a| (std::cmp::Reverse(a.3), std::cmp::Reverse(a.2)));
         let mut clean: Vec<(f64, f64, i32)> = Vec::new();
-        for c_item in candidates {
+        for (cx, cy, score, _) in candidates {
             if !clean
                 .iter()
-                .any(|x| (c_item.0 - x.0).hypot(c_item.1 - x.1) < merge_dist)
+                .any(|x| (cx - x.0).hypot(cy - x.1) < merge_dist)
             {
-                clean.push(c_item);
+                clean.push((cx, cy, score));
             }
         }
 
@@ -2526,7 +2708,7 @@ impl MapLocator {
                     0
                 };
             }
-            zero_ui_exclusion_rects(mask_buf, h, w);
+            zero_ui_exclusion_rects(mask_buf, h, w, elevator_x);
             let p2b_active = mask_buf.iter().filter(|&&v| v != 0).count();
             if (p2b_active as f64) <= (n_px as f64 * PASS2B_CYAN_FLOOD_FRAC) {
                 fast_open_rect_binary(mask_buf, tmp_buf, h, w, 2);
@@ -2634,7 +2816,7 @@ impl MapLocator {
                         0
                     };
                 }
-                zero_ui_exclusion_rects(mask_buf, h, w);
+                zero_ui_exclusion_rects(mask_buf, h, w, elevator_x);
                 let min_w_area = 16.0f64.max(22.0 * scale_factor);
                 let max_w_area = 120.0f64.max(650.0 * scale_factor);
                 let cnts_w = extract_filtered_contours_external_slice(
@@ -3253,9 +3435,19 @@ impl MapLocator {
                         let rmse = (sum_sq_err / n_inl as f64).sqrt();
 
                         let mut max_rmse = if n_inl >= 4 {
-                            4.5f64.max(4.5 * scale)
+                            if is_underground && strict_scale.is_some() {
+                                5.5f64.max(5.5 * scale)
+                            } else {
+                                4.5f64.max(4.5 * scale)
+                            }
                         } else if strict_scale.is_some() {
-                            3.5f64.max(4.2 * scale)
+                            if is_underground {
+                                // Underground pins carry a merged blue layer badge that slightly
+                                // shifts their contour centroid (~3-5 px).
+                                4.8f64.max(5.2 * scale)
+                            } else {
+                                3.5f64.max(4.2 * scale)
+                            }
                         } else {
                             2.8
                         };
@@ -3336,9 +3528,18 @@ impl MapLocator {
             let mut top_3p: Vec<([usize; 3], Hyp3p<'a>)> = hyps_3p.into_iter().collect();
             top_3p.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
             for (_, h3) in top_3p.into_iter().take(12) {
-                let t_bonus =
+                let t_bonus = if is_underground {
+                    arrow_pos.map_or(0.0, |(apx, apy)| {
+                        self.check_underground_alignment_for_map(
+                            map_id,
+                            h3.scale * apx + h3.tx,
+                            h3.scale * apy + h3.ty,
+                        )
+                    })
+                } else {
                     self.score_terrain_alignment(frame_gray, map_id, h3.scale, h3.tx, h3.ty, 8)
-                        * 450.0;
+                        * 450.0
+                };
                 let total_3 = h3.score + t_bonus;
                 if total_3 > best_score {
                     best_score = total_3;
@@ -3420,7 +3621,18 @@ impl MapLocator {
                     } else {
                         0.0
                     };
-                    scored_2p.push((g_sc, inl_2p, sc_2p, t_2p, t_sc));
+                    let ug_sc = if is_underground {
+                        arrow_pos.map_or(0.0, |(apx, apy)| {
+                            self.check_underground_alignment_for_map(
+                                map_id,
+                                sc_2p * apx + t_2p[0],
+                                sc_2p * apy + t_2p[1],
+                            )
+                        })
+                    } else {
+                        0.0
+                    };
+                    scored_2p.push((g_sc, inl_2p, sc_2p, t_2p, t_sc, ug_sc));
                 }
                 let best_t_sc = scored_2p
                     .iter()
@@ -3429,7 +3641,7 @@ impl MapLocator {
 
                 let mut best_2p_final: Option<MatchTuple<'a>> = None;
                 let mut best_2p_score = -999999.0f64;
-                for (g_sc, inl_2p, sc_2p, t_2p, t_sc) in scored_2p {
+                for (g_sc, inl_2p, sc_2p, t_2p, t_sc, ug_sc) in scored_2p {
                     let prev_bonus = compute_2p_prev_bonus(
                         last_pos,
                         last_map_id,
@@ -3441,7 +3653,7 @@ impl MapLocator {
                         t_sc,
                         best_t_sc,
                     );
-                    let total_sc = g_sc + t_sc * 650.0 + prev_bonus;
+                    let total_sc = g_sc + t_sc * 650.0 + ug_sc + prev_bonus;
                     if total_sc > best_2p_score {
                         best_2p_score = total_sc;
                         best_2p_final = Some((inl_2p, sc_2p, t_2p, 0.5));
@@ -3926,14 +4138,16 @@ impl MapLocator {
         let total_floors = layer_info.total_floors.max(1);
         let active_idx = layer_info.active_floor_idx;
         let surface_idx = layer_info.surface_idx;
-        let target_f_idx = if surface_idx == 0 {
-            active_idx.saturating_sub(1)
-        } else {
+        let target_f_idx = if active_idx < surface_idx {
             active_idx
+        } else {
+            active_idx.saturating_sub(1)
         };
         let target_short = layer_info.floor_name.trim().to_ascii_uppercase();
 
         let mut best_choice: Option<(f64, &PointGroupEntry, &gh_core::multimap::FloorEntry)> = None;
+        let mut best_edge_choice: Option<(f64, &PointGroupEntry, &gh_core::multimap::FloorEntry)> =
+            None;
         for g in cand_groups {
             if g.floors.is_empty() {
                 continue;
@@ -3979,11 +4193,13 @@ impl MapLocator {
                     (min_lng..=max_lng).contains(&world_x) && (min_lat..=max_lat).contains(&world_y)
                 };
 
-                if !player_in_floor {
+                let in_edge_bbox = (min_lng - 35.0..=max_lng + 35.0).contains(&world_x)
+                    && (min_lat - 35.0..=max_lat + 35.0).contains(&world_y);
+                if !player_in_floor && !in_edge_bbox {
                     continue;
                 }
 
-                let mut score = group_score + 220.0;
+                let mut score = group_score + if player_in_floor { 220.0 } else { 0.0 };
                 if f_idx == target_f_idx {
                     score += 260.0;
                 }
@@ -3991,7 +4207,10 @@ impl MapLocator {
                     score += 80.0;
                 }
                 let fs = fl.floor_name_short.trim().to_ascii_uppercase();
-                if !fs.is_empty() && !target_short.is_empty() && fs == target_short {
+                if !target_short.is_empty()
+                    && ((!fs.is_empty() && fs == target_short)
+                        || (fs.is_empty() && f_idx == 0 && target_short == "B1"))
+                {
                     score += 120.0;
                 }
 
@@ -4046,13 +4265,17 @@ impl MapLocator {
                     }
                 }
 
-                if best_choice.is_none_or(|(bs, _, _)| score > bs) {
-                    best_choice = Some((score, g, fl));
+                if player_in_floor {
+                    if best_choice.is_none_or(|(bs, _, _)| score > bs) {
+                        best_choice = Some((score, g, fl));
+                    }
+                } else if best_edge_choice.is_none_or(|(bs, _, _)| score > bs) {
+                    best_edge_choice = Some((score, g, fl));
                 }
             }
         }
 
-        let Some((_, g_best, fl_best)) = best_choice else {
+        let Some((_, g_best, fl_best)) = best_choice.or(best_edge_choice) else {
             return FloorResolveResult::default();
         };
         let fs_best = fl_best.floor_name_short.trim();
@@ -4169,7 +4392,7 @@ impl MapLocator {
             return None;
         };
 
-        let layer_info = self.detect_layers_universal(bgr3);
+        let (layer_info, elevator_x) = self.detect_layers_universal_with_x(bgr3);
         let owned_slider;
         let slider_res: Option<&ZoomSliderResult> = match slider_res_override {
             Some(s) => Some(s),
@@ -4181,11 +4404,12 @@ impl MapLocator {
         let zoom_t = slider_res.map(|s| s.ratio_t);
         let known_scale_m2 = ZoomSliderDetector::get_map_scale(slider_res, 2, w);
 
-        let candidates = self.detect_waypoint_candidates_with_gray(
+        let candidates = self.detect_waypoint_candidates_inner(
             bgr3,
             Some((px, py)),
             Some(hsv.view()),
             Some(frame_gray.view()),
+            elevator_x,
         );
         if self.db.maps.is_empty() {
             return Some(LocateResult {
@@ -4378,6 +4602,7 @@ impl MapLocator {
                 }
             }
 
+            let allow_2p_m2 = target_area_id.is_some() || (is_ug_hint && strict_m2.is_some());
             if best_candidate_match.is_none()
                 && zoom_t.is_some_and(|t| t <= 0.12)
                 && major_idx.len() >= 2
@@ -4391,7 +4616,7 @@ impl MapLocator {
                     base_m2,
                     target_area_id,
                     Some((px, py)),
-                    target_area_id.is_some(),
+                    allow_2p_m2,
                     strict_m2,
                     Some(frame_gray.view()),
                     is_ug_hint,
@@ -4413,7 +4638,7 @@ impl MapLocator {
                         base_m2,
                         target_area_id,
                         Some((px, py)),
-                        target_area_id.is_some(),
+                        allow_2p_m2,
                         strict_m2,
                         Some(frame_gray.view()),
                         is_ug_hint,
@@ -4436,7 +4661,7 @@ impl MapLocator {
                     base_m2,
                     target_area_id,
                     Some((px, py)),
-                    target_area_id.is_some(),
+                    allow_2p_m2,
                     strict_m2,
                     Some(frame_gray.view()),
                     is_ug_hint,
@@ -5040,9 +5265,30 @@ fn compress_chain_simple_local(pts: &[Point2i]) -> Vec<Point2i> {
     out
 }
 
-fn zero_ui_exclusion_rects(buf: &mut [u8], h: usize, w: usize) {
+fn format_elevator_floor_name(active_idx: usize, surface_idx: usize, total_floors: usize) -> String {
+    if active_idx == surface_idx {
+        "G".to_owned()
+    } else if active_idx < surface_idx {
+        if surface_idx + 1 == total_floors {
+            format!("L{}", active_idx + 1)
+        } else {
+            format!("L{}", surface_idx - active_idx)
+        }
+    } else {
+        format!("B{}", active_idx - surface_idx)
+    }
+}
+
+fn zero_ui_exclusion_rects(buf: &mut [u8], h: usize, w: usize, elevator_x: Option<f64>) {
     let rects = [
         (0usize, (h as f64 * 0.065) as usize, 0usize, w),
+        // Top-right Resin / Abyss / Theater status strip (sits at y~0.068..0.085*h on 16:9).
+        (
+            0usize,
+            (h as f64 * 0.095) as usize,
+            (w as f64 * 0.58) as usize,
+            w,
+        ),
         (
             0usize,
             (h as f64 * 0.42) as usize,
@@ -5085,6 +5331,19 @@ fn zero_ui_exclusion_rects(buf: &mut [u8], h: usize, w: usize) {
         let yb = y1.min(h);
         let xa = x0.min(w);
         let xb = x1.min(w);
+        if ya < yb && xa < xb {
+            for y in ya..yb {
+                buf[y * w + xa..y * w + xb].fill(0);
+            }
+        }
+    }
+    if let Some(ex) = elevator_x {
+        let scale_ui = (h as f64 / 1440.0).min(w as f64 / 2560.0);
+        let hw = 38.0 * scale_ui;
+        let ya = ((h as f64 * 0.20) as usize).min(h);
+        let yb = ((h as f64 * 0.82) as usize).min(h);
+        let xa = ((ex - hw).round().max(0.0) as usize).min(w);
+        let xb = ((ex + hw).round().min(w as f64) as usize).min(w);
         if ya < yb && xa < xb {
             for y in ya..yb {
                 buf[y * w + xa..y * w + xb].fill(0);
@@ -7419,6 +7678,270 @@ mod tests {
             !res.has_world_coords,
             "expected uncorrelated 3-inlier surface false lock to be rejected, got {res:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detect_layers_universal_supports_controller_column_and_above_ground_l_floors() {
+        let base = make_temp_dir("layers_ctrl_lfloors");
+        let loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(base.join("absent.json")),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(base.join("absent_c.npz")),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: None,
+            },
+            None,
+        );
+
+        let paint_disk = |img: &mut Array3<u8>, cx: i32, cy: i32, r: i32, bgr: [u8; 3]| {
+            let (h, w, _) = img.dim();
+            for y in (cy - r).max(0)..=(cy + r).min(h as i32 - 1) {
+                for x in (cx - r).max(0)..=(cx + r).min(w as i32 - 1) {
+                    if (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r {
+                        img[[y as usize, x as usize, 0]] = bgr[0];
+                        img[[y as usize, x as usize, 1]] = bgr[1];
+                        img[[y as usize, x as usize, 2]] = bgr[2];
+                    }
+                }
+            }
+        };
+        let paint_capsule = |img: &mut Array3<u8>, cx: i32, y_top: i32, y_bot: i32| {
+            let dark = [60u8, 52, 46];
+            for y in y_top..=y_bot {
+                for x in (cx - 38)..=(cx + 38) {
+                    img[[y as usize, x as usize, 0]] = dark[0];
+                    img[[y as usize, x as usize, 1]] = dark[1];
+                    img[[y as usize, x as usize, 2]] = dark[2];
+                }
+            }
+            paint_disk(img, cx, y_top, 38, dark);
+            paint_disk(img, cx, y_bot, 38, dark);
+        };
+
+        let mut base_img = Array3::<u8>::zeros((1440, 2560, 3));
+        for y in 0..1440 {
+            for x in 0..2560 {
+                base_img[[y, x, 0]] = 180;
+                base_img[[y, x, 1]] = 165;
+                base_img[[y, x, 2]] = 135;
+            }
+        }
+
+        // Case 1: Controller-shifted underground elevator (`x = 2560 - 171 = 2389`, `[MI, LA, LI]`)
+        let mut ctrl_img = base_img.clone();
+        let xc_ctrl = 2560 - 171;
+        paint_capsule(&mut ctrl_img, xc_ctrl, 624, 812);
+        paint_disk(&mut ctrl_img, xc_ctrl, 624, 19, [245, 245, 245]);
+        paint_disk(&mut ctrl_img, xc_ctrl, 722, 20, [245, 215, 25]);
+        paint_disk(&mut ctrl_img, xc_ctrl, 812, 10, [230, 230, 230]);
+        let (r_ctrl, ex_ctrl) = loc.detect_layers_universal_with_x(ctrl_img.view());
+        assert!(r_ctrl.has_layers, "controller elevator missed: {r_ctrl:?}");
+        assert_eq!(r_ctrl.total_floors, 3);
+        assert_eq!(r_ctrl.active_floor_idx, 1);
+        assert_eq!(r_ctrl.surface_idx, 0);
+        assert!(r_ctrl.is_underground);
+        assert_eq!(r_ctrl.floor_name, "B1");
+        assert!(
+            ex_ctrl.is_some_and(|x| (x - xc_ctrl as f64).abs() <= 10.0),
+            "unexpected controller elevator_x: {ex_ctrl:?}"
+        );
+
+        // Case 2: Above-ground L-floor elevator with surface mountain at bottom (`[LI, LA, LI, MI]`)
+        let mut tower_img = base_img;
+        let xc_desk = 2560 - 97;
+        paint_capsule(&mut tower_img, xc_desk, 580, 844);
+        paint_disk(&mut tower_img, xc_desk, 580, 10, [230, 230, 230]);
+        paint_disk(&mut tower_img, xc_desk, 668, 20, [245, 215, 25]);
+        paint_disk(&mut tower_img, xc_desk, 756, 10, [230, 230, 230]);
+        paint_disk(&mut tower_img, xc_desk, 844, 19, [245, 245, 245]);
+        let r_tower = loc.detect_layers_universal(tower_img.view());
+        assert!(r_tower.has_layers, "above-ground L-floor elevator missed: {r_tower:?}");
+        assert_eq!(r_tower.total_floors, 4);
+        assert_eq!(r_tower.active_floor_idx, 1);
+        assert_eq!(r_tower.surface_idx, 3);
+        assert!(r_tower.is_underground);
+        assert_eq!(r_tower.floor_name, "L2");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pass1_ranks_high_saturation_waypoints_ahead_of_snow_drift_clutter() {
+        let base = make_temp_dir("pass1_snow_rank");
+        let loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(base.join("absent.json")),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(base.join("absent_c.npz")),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: None,
+            },
+            None,
+        );
+        let mut frame = Array3::<u8>::from_elem((1440, 2560, 3), 75);
+        // 16 pale low-saturation snow spots (S~119) with bigger white cores than real pins.
+        for i in 0..16 {
+            let sx = 600.0 + (i % 4) as f64 * 260.0;
+            let sy = 260.0 + (i / 4) as f64 * 180.0;
+            paint_disc_bgr(&mut frame, sx, sy, 15.0, [215, 195, 115]);
+            paint_disc_bgr(&mut frame, sx, sy, 10.5, [248, 248, 248]);
+        }
+        let real_wps = [(1780.0, 420.0), (1940.0, 660.0), (1680.0, 880.0)];
+        for &(wx, wy) in &real_wps {
+            paint_cyan_white_waypoint(&mut frame, wx, wy);
+        }
+
+        let cands = loc.detect_waypoint_candidates(frame.view(), None, None);
+        assert!(cands.len() >= 3, "expected at least 3 candidates: {cands:?}");
+        for &(tx, ty) in &real_wps {
+            let found_in_top3 = cands
+                .iter()
+                .take(3)
+                .any(|c| (c.0 - tx).hypot(c.1 - ty) < 6.0);
+            assert!(
+                found_in_top3,
+                "real high-sat waypoint ({tx},{ty}) buried behind snow clutter: top6={:?}",
+                &cands[..cands.len().min(6)]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_exact_hoyolab_floor_handles_l_floors_and_cave_edge_fallback() {
+        let base = make_temp_dir("resolve_floor_l_edge");
+        let mm_path = base.join("multimap.json");
+        std::fs::write(
+            &mm_path,
+            r#"{
+                "version": "4.0.0",
+                "maps": {
+                    "2": {
+                        "id": 2,
+                        "name": "Teyvat",
+                        "waypoints": [],
+                        "point_groups": [
+                            {
+                                "id": 233,
+                                "map_id": 2,
+                                "name": "Mountain Mansion",
+                                "floors": [
+                                    {"id": 301, "floor_name": "Upper Hall", "floor_name_short": "L1", "index": 0,
+                                     "overlay": {"url": "a", "l_x": 1000.0, "l_y": 1000.0, "r_x": 1400.0, "r_y": 1400.0}},
+                                    {"id": 302, "floor_name": "Lower Hall", "floor_name_short": "L2", "index": 1,
+                                     "overlay": {"url": "b", "l_x": 1000.0, "l_y": 1000.0, "r_x": 1400.0, "r_y": 1400.0}}
+                                ]
+                            },
+                            {
+                                "id": 235,
+                                "map_id": 2,
+                                "name": "Novokitezhgrad Cellar",
+                                "floors": [
+                                    {"id": 349, "floor_name": "Cellar", "floor_name_short": "", "index": 0,
+                                     "overlay": {"url": "c", "l_x": 4000.0, "l_y": 4000.0, "r_x": 4400.0, "r_y": 4400.0}},
+                                    {"id": 350, "floor_name": "Deep Vault", "floor_name_short": "B2", "index": 1,
+                                     "overlay": {"url": "d", "l_x": 4000.0, "l_y": 4000.0, "r_x": 4400.0, "r_y": 4400.0}}
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(mm_path),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(base.join("absent_c.npz")),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: None,
+            },
+            None,
+        );
+        // Paint a cave bitmask for floor 349 covering only the center [15..85, 15..85] of 100x100.
+        let mut mask_data = vec![0u8; 100 * 100];
+        for y in 15..85 {
+            for x in 15..85 {
+                mask_data[y * 100 + x] = 255;
+            }
+        }
+        Arc::get_mut(&mut loc.shared)
+            .expect("unique shared assets in test")
+            .cave_masks
+            .insert(
+                "2_235_349".to_owned(),
+                CaveBitMask::from_u8_slice(100, 100, &mask_data),
+            );
+        Arc::get_mut(&mut loc.shared)
+            .expect("unique shared assets in test")
+            .cave_masks
+            .insert(
+                "2_235_350".to_owned(),
+                CaveBitMask::from_u8_slice(100, 100, &mask_data),
+            );
+
+        let frame = Array3::<u8>::from_elem((360, 640, 3), 100);
+        let frame_v = Array2::<u8>::from_elem((360, 640), 100);
+
+        // 1. Above-ground L1 floor (`surface_idx = 2, active_floor_idx = 0`)
+        let l_info = LayerInfo {
+            has_layers: true,
+            is_underground: true,
+            total_floors: 3,
+            active_floor_idx: 0,
+            surface_idx: 2,
+            floor_name: "L1".to_owned(),
+            slot_types: vec!["LA".to_owned(), "LI".to_owned(), "MI".to_owned()],
+        };
+        let res_l = loc.resolve_exact_hoyolab_floor(
+            frame.view(),
+            2,
+            1200.0,
+            1200.0,
+            1.0,
+            880.0,
+            1020.0,
+            &l_info,
+            &[],
+            frame_v.view(),
+        );
+        assert!(res_l.is_hoyolab_underground, "L1 floor must resolve: {res_l:?}");
+        assert_eq!(res_l.group_id, Some(233));
+        assert_eq!(res_l.floor_id, Some(301));
+
+        // 2. Player on cave threshold (4010, 4200 -> u=2.5, outside strict ±4 mask [15..85])
+        //    must still resolve via bbox-edge fallback instead of dropping to surface "G".
+        let b1_info = LayerInfo {
+            has_layers: true,
+            is_underground: true,
+            total_floors: 3,
+            active_floor_idx: 1,
+            surface_idx: 0,
+            floor_name: "B1".to_owned(),
+            slot_types: vec!["MI".to_owned(), "LA".to_owned(), "LI".to_owned()],
+        };
+        let res_edge = loc.resolve_exact_hoyolab_floor(
+            frame.view(),
+            2,
+            4010.0,
+            4200.0,
+            1.0,
+            3690.0,
+            4020.0,
+            &b1_info,
+            &[],
+            frame_v.view(),
+        );
+        assert!(
+            res_edge.is_hoyolab_underground,
+            "cave-edge player must stay underground via fallback: {res_edge:?}"
+        );
+        assert_eq!(res_edge.group_id, Some(235));
+        assert_eq!(res_edge.floor_id, Some(349));
 
         let _ = std::fs::remove_dir_all(&base);
     }

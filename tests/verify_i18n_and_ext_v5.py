@@ -93,7 +93,7 @@ def verify_extension_i18n_and_manifest() -> None:
 
     manifest = _read_json("extension/manifest.json")
     assert manifest["manifest_version"] == 3
-    assert manifest["version"] == "5.8.1"
+    assert manifest["version"] == "5.8.2"
     assert "nativeMessaging" in manifest.get("permissions", [])
     assert "scripting" in manifest.get("permissions", [])
     assert manifest.get("key"), "Missing pinned RSA key in extension/manifest.json"
@@ -568,6 +568,14 @@ runTimers(3000);
 harness.handleContinuousMinimapUpdate({ map_id: 2, area_id: 11, area_name: 'Natlan', lat: 2518, lng: -4000, is_underground: true, group_id: 99, floor_id: 501 });
 assert.strictEqual(layeredCalls.length, 2, 'Unfollowed map must not re-force the same layer');
 harness.setFlags({ autoPanEnabled: true });
+
+// 3c. Switching underground group (group 99 -> group 100) and floor with null activeFloorId triggers layer switch
+storeState.layeredExplorationInfo = { id: 99, activeFloorId: null };
+harness.handleContinuousMinimapUpdate({ map_id: 2, area_id: 11, area_name: 'Natlan', lat: 2520, lng: -4000, is_underground: true, group_id: 100, floor_id: 601 });
+assert.strictEqual(layeredCalls.length, 3, 'Switching underground point_group must trigger handleLayeredExploration even when activeFloorId is null');
+storeState.layeredExplorationInfo = { id: 100, activeFloorId: null };
+harness.handleContinuousMinimapUpdate({ map_id: 2, area_id: 11, area_name: 'Natlan', lat: 2522, lng: -4000, is_underground: true, group_id: 100, floor_id: 602 });
+assert.strictEqual(layeredCalls.length, 4, 'Switching underground floor_id while activeFloorId is null must trigger handleLayeredExploration');
 
 // 4. Route hook v3 (URL objects, routesById cache) + page_main.js live Vue/cache route switching & retry
 const routeHookSrc = fs.readFileSync(path.join(root, 'extension', 'route_hook.js'), 'utf8');

@@ -244,6 +244,8 @@ pub struct LoopRuntimeState {
     hud_gamepad_layout: bool,
     /// Last confident live-minimap fix; cleared when the tracker loses or re-acquires position.
     live_fix: Option<LiveMinimapFix>,
+    /// Last observed `AppState::anchor_seq`; external manual anchors invalidate any stale `live_fix`.
+    last_anchor_seq: u64,
 }
 
 impl LoopRuntimeState {
@@ -842,6 +844,71 @@ pub fn prepare_tick_locate(
     None
 }
 
+/// Classifies a live minimap pose for the M-Map conflict guard (`rt.live_fix`):
+/// - Confident visual locks (`hd_sift*`, `hd_sobel*`, `layer_switch_sift`, `global_teyvat_relocate`,
+///   `annulus_template*`, `follow_view_*`, `global`) create/refresh `live_fix`.
+/// - Stationary ticks (`stationary_skip`, `heading_fast`) keep an existing `live_fix` alive without
+///   manufacturing one from an unconfirmed anchor.
+/// - Held / paused / odometry states (`anchor_hold`, `underground_hold`, `motion`, `paused`, etc.)
+///   never refresh `live_fix` and expire it past `LIVE_FIX_MAX_PAUSE_S` so M-Map can recover.
+/// - `Lost` / `Relocating` clear `live_fix` immediately.
+fn update_live_fix_from_pose(
+    live_fix: &mut Option<LiveMinimapFix>,
+    pose: &MinimapPose,
+    tick_ts: f64,
+) {
+    let is_confident_visual = matches!(
+        pose.match_method.as_str(),
+        "hd_sift"
+            | "hd_sift_reacquire"
+            | "hd_sift_tier2"
+            | "hd_sift_ug_waypoint"
+            | "layer_switch_sift"
+            | "global_teyvat_relocate"
+            | "hd_sobel"
+            | "hd_sobel_fast"
+            | "hd_sobel_resume"
+            | "annulus_template"
+            | "annulus_template_zoom_switch"
+            | "follow_view_annulus"
+            | "follow_view_orb"
+            | "global"
+    );
+    let is_stationary_keepalive = matches!(
+        pose.match_method.as_str(),
+        "stationary_skip" | "heading_fast"
+    );
+    match pose.state {
+        TrackerState::Lost | TrackerState::Relocating => {
+            *live_fix = None;
+        }
+        TrackerState::Tracking if is_confident_visual => {
+            if let (Some(map_id), Some(world_x), Some(world_y)) =
+                (pose.map_id, pose.world_x, pose.world_y)
+            {
+                *live_fix = Some(LiveMinimapFix {
+                    ts: tick_ts,
+                    map_id,
+                    world_x,
+                    world_y,
+                    is_underground: pose.is_underground,
+                    floor_id: pose.floor_id,
+                });
+            }
+        }
+        TrackerState::Tracking if is_stationary_keepalive => {
+            if let Some(ref mut fix) = *live_fix {
+                fix.ts = tick_ts;
+            }
+        }
+        _ => {
+            if live_fix.is_some_and(|f| tick_ts - f.ts > LIVE_FIX_MAX_PAUSE_S) {
+                *live_fix = None;
+            }
+        }
+    }
+}
+
 /// Shared post-tick state machine executed identically by both live `run_tracking_loop` and
 /// deterministic `gh-sim` replay.
 pub fn apply_tick_output(
@@ -858,6 +925,12 @@ pub fn apply_tick_output(
     let width = game_rect.width;
     let height = game_rect.height;
     let emit_ui = ctx.enable_ui_side_effects;
+
+    let cur_anchor_seq = state.anchor_seq.load(Ordering::Acquire);
+    if cur_anchor_seq != rt.last_anchor_seq {
+        rt.last_anchor_seq = cur_anchor_seq;
+        rt.live_fix = None;
+    }
 
     match tick_out.mode {
         TickMode::Minimap | TickMode::MinimapFast => {
@@ -949,6 +1022,8 @@ pub fn apply_tick_output(
                                     });
                                 }
                                 state.apply_map_m_anchor_at(&res, tick_out.tick_ts);
+                                rt.last_anchor_seq = state.anchor_seq.load(Ordering::Acquire);
+                                rt.live_fix = None;
                                 summary.map_m_synced = true;
                                 summary.map_m_sync_payload = Some(payload);
                                 if let (Some(wx), Some(wy)) = (res.world_x, res.world_y) {
@@ -1013,6 +1088,8 @@ pub fn apply_tick_output(
                                         });
                                     }
                                     state.apply_map_m_anchor_at(&v_res, tick_out.tick_ts);
+                                    rt.last_anchor_seq = state.anchor_seq.load(Ordering::Acquire);
+                                    rt.live_fix = None;
                                     summary.map_m_synced = true;
                                     summary.pending_verify_corrected = true;
                                     summary.map_m_anchor =
@@ -1094,41 +1171,7 @@ pub fn apply_tick_output(
         TickMode::Minimap | TickMode::MinimapFast => {
             on_hide_mmap_overlay();
             if let Some(ref pose) = tick_out.pose {
-                let paused_or_held = matches!(
-                    pose.match_method.as_str(),
-                    "paused" | "paimon_pause" | "loading_pause" | "relocating_hold" | "gate_hold"
-                        | "gate_rejected"
-                );
-                match pose.state {
-                    // HUD hidden / held: no new measurement. Past a short menu blip (e.g. a
-                    // teleport loading screen) the player may have moved, so drop the fix.
-                    _ if paused_or_held => {
-                        if rt
-                            .live_fix
-                            .is_some_and(|f| tick_out.tick_ts - f.ts > LIVE_FIX_MAX_PAUSE_S)
-                        {
-                            rt.live_fix = None;
-                        }
-                    }
-                    TrackerState::Tracking => {
-                        if let (Some(map_id), Some(world_x), Some(world_y)) =
-                            (pose.map_id, pose.world_x, pose.world_y)
-                        {
-                            rt.live_fix = Some(LiveMinimapFix {
-                                ts: tick_out.tick_ts,
-                                map_id,
-                                world_x,
-                                world_y,
-                                is_underground: pose.is_underground,
-                                floor_id: pose.floor_id,
-                            });
-                        }
-                    }
-                    // Lost / relocating (e.g. after a teleport): the old fix no longer describes
-                    // where the player is, so the next M-Map locate must not be second-guessed.
-                    TrackerState::Lost | TrackerState::Relocating => rt.live_fix = None,
-                    TrackerState::Acquiring => {}
-                }
+                update_live_fix_from_pose(&mut rt.live_fix, pose, tick_out.tick_ts);
                 if pose.hdr_clipped {
                     rt.hdr_clip_streak += 1;
                     if rt.hdr_clip_streak >= HDR_CLIP_STREAK_WARN && !rt.hdr_warned {
@@ -3224,5 +3267,102 @@ mod tests {
         assert_eq!(cap.region_calls.load(Ordering::Relaxed), 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_fix_expires_during_anchor_hold_and_preserves_stationary_keepalive() {
+        use gh_cv::minimap_tracker::{MinimapMode, ZoomRegime};
+
+        let mk_pose = |state: TrackerState,
+                       method: &str,
+                       wx: f64,
+                       wy: f64,
+                       is_ug: bool,
+                       fid: Option<i32>| MinimapPose {
+            state,
+            map_id: Some(2),
+            world_x: Some(wx),
+            world_y: Some(wy),
+            lat: Some(wy),
+            lng: Some(wx),
+            camera_heading: None,
+            body_heading: None,
+            view_heading: None,
+            minimap_mode: MinimapMode::LockDirection,
+            zoom_regime: ZoomRegime::OpenWorld,
+            is_underground: is_ug,
+            floor_id: fid,
+            confidence: 0.9,
+            timestamp: 0.0,
+            hdr_clipped: false,
+            floor_name: if is_ug { "B1" } else { "G" }.to_owned(),
+            stationary: matches!(method, "stationary_skip" | "heading_fast"),
+            match_method: method.to_owned(),
+            map_rotation_deg: 0.0,
+            reason: None,
+            should_broadcast_web: true,
+            span_world: 320.0,
+            paimon_score: 0.9,
+            sift_inliers: 18,
+            zoom_tier: -1,
+            cal_dx_px: 0,
+            cal_dy_px: 0,
+        };
+
+        let mut live_fix: Option<LiveMinimapFix> = None;
+
+        // 1. Stationary skip without an existing visual fix must never manufacture a live_fix.
+        update_live_fix_from_pose(
+            &mut live_fix,
+            &mk_pose(TrackerState::Tracking, "stationary_skip", 100.0, 200.0, false, None),
+            5.0,
+        );
+        assert!(live_fix.is_none());
+
+        // 2. Confident SIFT lock establishes live_fix; stationary_skip keeps its timestamp fresh.
+        update_live_fix_from_pose(
+            &mut live_fix,
+            &mk_pose(TrackerState::Tracking, "hd_sift", 100.0, 200.0, false, None),
+            10.0,
+        );
+        assert_eq!(live_fix.map(|f| (f.ts, f.world_x)), Some((10.0, 100.0)));
+        update_live_fix_from_pose(
+            &mut live_fix,
+            &mk_pose(TrackerState::Tracking, "stationary_skip", 100.0, 200.0, false, None),
+            15.0,
+        );
+        assert_eq!(live_fix.map(|f| f.ts), Some(15.0));
+
+        // 3. anchor_hold tolerates a brief blip (< LIVE_FIX_MAX_PAUSE_S) then expires live_fix so
+        //    M-Map locate is no longer blocked by a stuck minimap anchor.
+        update_live_fix_from_pose(
+            &mut live_fix,
+            &mk_pose(TrackerState::Tracking, "anchor_hold", 100.0, 200.0, false, None),
+            15.5,
+        );
+        assert!(live_fix.is_some());
+        update_live_fix_from_pose(
+            &mut live_fix,
+            &mk_pose(TrackerState::Tracking, "anchor_hold", 100.0, 200.0, false, None),
+            15.0 + LIVE_FIX_MAX_PAUSE_S + 0.25,
+        );
+        assert!(
+            live_fix.is_none(),
+            "stale anchor_hold must expire live_fix: {live_fix:?}"
+        );
+
+        // 4. Underground layer switch establishes live_fix; Lost clears it immediately.
+        update_live_fix_from_pose(
+            &mut live_fix,
+            &mk_pose(TrackerState::Tracking, "layer_switch_sift", 2000.0, 2100.0, true, Some(349)),
+            20.0,
+        );
+        assert_eq!(live_fix.map(|f| (f.is_underground, f.floor_id)), Some((true, Some(349))));
+        update_live_fix_from_pose(
+            &mut live_fix,
+            &mk_pose(TrackerState::Lost, "none", 2000.0, 2100.0, true, Some(349)),
+            20.1,
+        );
+        assert!(live_fix.is_none());
     }
 }
