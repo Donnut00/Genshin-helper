@@ -8783,11 +8783,11 @@ mod tests {
         }"#;
         let db = Arc::new(MultimapDb::from_json_str(db_json).unwrap());
         let ovs: HashMap<i32, Array2<u8>> = [
-            (801, 0x1111_2222u64),
-            (802, 0x2222_3333u64),
-            (803, 0x3333_4444u64),
-            (804, 0x4444_5555u64),
-            (805, 0x5555_6666u64),
+            (801, 0x1111_2222u32),
+            (802, 0x2222_3333u32),
+            (803, 0x3333_4444u32),
+            (804, 0x4444_5555u32),
+            (805, 0x5555_6666u32),
         ]
         .into_iter()
         .map(|(fid, seed)| (fid, make_cave_texture(2048, seed)))
