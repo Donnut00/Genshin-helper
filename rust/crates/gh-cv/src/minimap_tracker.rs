@@ -5967,9 +5967,9 @@ impl HybridMinimapTracker {
                     }
                 }
             }
-        } else if sift_res.is_none()
-            && z_tier == -1
+        } else if z_tier == -1
             && self.config.enable_z0_city
+            && sift_res.is_none_or(|r| r.3 < 195.0 && r.2 < 14)
             && (is_ug
                 || self.zoom_regime == ZoomRegime::City
                 || !self.span_confirmed
@@ -5981,7 +5981,9 @@ impl HybridMinimapTracker {
                 self.match_sift_feats(&kp_m, &des_m, mm_sz, cell_z0, anchor_x, anchor_y, max_dist)
         {
             let c_dist = (cand.0 - anchor_x).hypot(cand.1 - anchor_y);
-            if c_dist <= 85.0 || (self.just_resumed_from_pause && cand.2 >= 7) || cand.2 >= 9 {
+            if (c_dist <= 85.0 || (self.just_resumed_from_pause && cand.2 >= 7) || cand.2 >= 9)
+                && sift_res.is_none_or(|prev| cand.2 > prev.2)
+            {
                 sift_res = Some(cand);
                 z_tier = 0;
                 cell_opt = Some(cell_z0);
