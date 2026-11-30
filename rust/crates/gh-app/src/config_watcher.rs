@@ -53,6 +53,12 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
             .set_suppress_triggers(new_cfg.hotkey_suppress_conflicts);
     }
 
+    if new_cfg.steam_controller != old_cfg.steam_controller
+        && let Some(ref sc) = state.steam_controller
+    {
+        sc.update_config(new_cfg.steam_controller.clone());
+    }
+
     let mut nav_labels_changed = false;
     for act in HOTKEY_ACTIONS {
         let old_hk = get_hotkey_field(&old_cfg, act);

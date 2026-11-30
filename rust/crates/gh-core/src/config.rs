@@ -40,7 +40,129 @@ pub const DEFAULT_HOYOLAB_RPC_MAP_VERSION: &str = "4.5";
 pub const DEFAULT_HOYOLAB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
 pub const DEFAULT_PROBE_ID_RANGE: [i32; 2] = [1, 80];
 
+pub const DEFAULT_STEAM_CONTROLLER_HOLD_MS: u64 = 350;
+pub const STEAM_CONTROLLER_HOLD_MS_MIN: u64 = 120;
+pub const STEAM_CONTROLLER_HOLD_MS_MAX: u64 = 2000;
+pub const DEFAULT_STEAM_CONTROLLER_DOUBLE_TAP_MS: u64 = 300;
+pub const STEAM_CONTROLLER_DOUBLE_TAP_MS_MIN: u64 = 100;
+pub const STEAM_CONTROLLER_DOUBLE_TAP_MS_MAX: u64 = 1000;
+
 pub const DEFAULT_INSTRUCTIONS_VI: &str = "Cấu hình phím tắt cho Genshin Helper. Hỗ trợ: mouse4, mouse5, middle, alt+f11, alt+f12, alt+q, f10, alt+mouse4, ctrl+q, v.v. Bạn có thể sửa trực tiếp tại đây hoặc click vào biểu tượng bánh răng trên Web Map.";
+
+/// Native read-only Steam Controller (Triton, 4 back buttons: `L4`, `R4`, `L5`, `R5`) HID
+/// back-button mapping.
+///
+/// Opens vendor HID reports (`VID 0x28DE`, `PID 0x1302..=0x1305`) in shared read-only mode
+/// alongside Steam Input (zero exclusive lock, zero `SendInput`). By default only `L5` and `R5`
+/// are bound so `L4`/`R4` stay 100% free for in-game Steam Input commands:
+/// - `L5` tap  -> `nav_mark` (mark collected)
+/// - `L5` hold -> `nav_next` (next target)
+/// - `R5` tap  -> `nav_guide` (open/expand guide tooltip)
+/// - `R5` hold -> `nav_prev` (previous target)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SteamControllerConfig {
+    pub enabled: bool,
+    pub hold_ms: u64,
+    pub double_tap_ms: u64,
+    pub l5_tap: String,
+    pub l5_hold: String,
+    pub l5_double_tap: String,
+    pub r5_tap: String,
+    pub r5_hold: String,
+    pub r5_double_tap: String,
+    pub l4_tap: String,
+    pub l4_hold: String,
+    pub l4_double_tap: String,
+    pub r4_tap: String,
+    pub r4_hold: String,
+    pub r4_double_tap: String,
+}
+
+impl Default for SteamControllerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hold_ms: DEFAULT_STEAM_CONTROLLER_HOLD_MS,
+            double_tap_ms: DEFAULT_STEAM_CONTROLLER_DOUBLE_TAP_MS,
+            l5_tap: "nav_mark".to_owned(),
+            l5_hold: "nav_next".to_owned(),
+            l5_double_tap: String::new(),
+            r5_tap: "nav_guide".to_owned(),
+            r5_hold: "nav_prev".to_owned(),
+            r5_double_tap: String::new(),
+            l4_tap: String::new(),
+            l4_hold: String::new(),
+            l4_double_tap: String::new(),
+            r4_tap: String::new(),
+            r4_hold: String::new(),
+            r4_double_tap: String::new(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SteamControllerConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let val = Value::deserialize(deserializer)?;
+        let Some(map) = val.as_object() else {
+            return Err(serde::de::Error::custom(
+                "steam_controller config must be a JSON object",
+            ));
+        };
+        Ok(Self::from_json_map(map))
+    }
+}
+
+impl SteamControllerConfig {
+    pub fn from_json_map(map: &Map<String, Value>) -> Self {
+        let mut cfg = Self::default();
+        cfg.enabled = parse_bool_or(map.get("enabled"), cfg.enabled);
+        cfg.hold_ms = parse_u64_or(map.get("hold_ms"), cfg.hold_ms);
+        cfg.double_tap_ms = parse_u64_or(map.get("double_tap_ms"), cfg.double_tap_ms);
+        cfg.l5_tap = parse_string_or(map.get("l5_tap"), &cfg.l5_tap);
+        cfg.l5_hold = parse_string_or(map.get("l5_hold"), &cfg.l5_hold);
+        cfg.l5_double_tap = parse_string_or(map.get("l5_double_tap"), &cfg.l5_double_tap);
+        cfg.r5_tap = parse_string_or(map.get("r5_tap"), &cfg.r5_tap);
+        cfg.r5_hold = parse_string_or(map.get("r5_hold"), &cfg.r5_hold);
+        cfg.r5_double_tap = parse_string_or(map.get("r5_double_tap"), &cfg.r5_double_tap);
+        cfg.l4_tap = parse_string_or(map.get("l4_tap"), &cfg.l4_tap);
+        cfg.l4_hold = parse_string_or(map.get("l4_hold"), &cfg.l4_hold);
+        cfg.l4_double_tap = parse_string_or(map.get("l4_double_tap"), &cfg.l4_double_tap);
+        cfg.r4_tap = parse_string_or(map.get("r4_tap"), &cfg.r4_tap);
+        cfg.r4_hold = parse_string_or(map.get("r4_hold"), &cfg.r4_hold);
+        cfg.r4_double_tap = parse_string_or(map.get("r4_double_tap"), &cfg.r4_double_tap);
+        cfg.normalize();
+        cfg
+    }
+
+    pub fn normalize(&mut self) {
+        self.hold_ms = self
+            .hold_ms
+            .clamp(STEAM_CONTROLLER_HOLD_MS_MIN, STEAM_CONTROLLER_HOLD_MS_MAX);
+        self.double_tap_ms = self.double_tap_ms.clamp(
+            STEAM_CONTROLLER_DOUBLE_TAP_MS_MIN,
+            STEAM_CONTROLLER_DOUBLE_TAP_MS_MAX,
+        );
+        for slot in [
+            &mut self.l5_tap,
+            &mut self.l5_hold,
+            &mut self.l5_double_tap,
+            &mut self.r5_tap,
+            &mut self.r5_hold,
+            &mut self.r5_double_tap,
+            &mut self.l4_tap,
+            &mut self.l4_hold,
+            &mut self.l4_double_tap,
+            &mut self.r4_tap,
+            &mut self.r4_hold,
+            &mut self.r4_double_tap,
+        ] {
+            *slot = slot.trim().to_ascii_lowercase();
+        }
+    }
+}
 
 /// Overridable HoYoLAB map dataset sync & startup version-check settings (`src/hoyolab_sync.py`).
 ///
@@ -243,6 +365,7 @@ pub struct AppConfig {
     /// Legacy/mirror boolean kept in sync with `app_update_mode != "off"`.
     pub auto_check_app_updates: bool,
     pub hoyolab_sync: HoyolabSyncConfig,
+    pub steam_controller: SteamControllerConfig,
     pub instructions: String,
 }
 
@@ -289,6 +412,7 @@ impl Default for AppConfig {
             app_update_mode: "auto".to_owned(),
             auto_check_app_updates: true,
             hoyolab_sync: HoyolabSyncConfig::default(),
+            steam_controller: SteamControllerConfig::default(),
             instructions: DEFAULT_INSTRUCTIONS_VI.to_owned(),
         }
     }
@@ -414,6 +538,9 @@ impl AppConfig {
 
         if let Some(sync_obj) = map.get("hoyolab_sync").and_then(Value::as_object) {
             cfg.hoyolab_sync = HoyolabSyncConfig::from_json_map(sync_obj);
+        }
+        if let Some(sc_obj) = map.get("steam_controller").and_then(Value::as_object) {
+            cfg.steam_controller = SteamControllerConfig::from_json_map(sc_obj);
         }
 
         cfg.instructions = parse_string_or(map.get("instructions"), &cfg.instructions);
@@ -556,6 +683,7 @@ impl AppConfig {
         self.auto_check_app_updates = self.app_update_mode != "off";
 
         self.hoyolab_sync.normalize();
+        self.steam_controller.normalize();
     }
 
     pub fn from_json_str(raw: &str) -> CoreResult<Self> {
@@ -641,6 +769,17 @@ fn parse_string_or(val: Option<&Value>, default: &str) -> String {
 fn parse_bool_or(val: Option<&Value>, default: bool) -> bool {
     match val {
         Some(Value::Bool(b)) => *b,
+        _ => default,
+    }
+}
+
+fn parse_u64_or(val: Option<&Value>, default: u64) -> u64 {
+    match val {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_i64().and_then(|i| u64::try_from(i).ok()))
+            .unwrap_or(default),
+        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(default),
         _ => default,
     }
 }
@@ -979,5 +1118,46 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn steam_controller_defaults_and_partial_override() {
+        let def = AppConfig::default();
+        assert!(def.steam_controller.enabled);
+        assert_eq!(def.steam_controller.hold_ms, DEFAULT_STEAM_CONTROLLER_HOLD_MS);
+        assert_eq!(
+            def.steam_controller.double_tap_ms,
+            DEFAULT_STEAM_CONTROLLER_DOUBLE_TAP_MS
+        );
+        assert_eq!(def.steam_controller.l5_tap, "nav_mark");
+        assert_eq!(def.steam_controller.l5_hold, "nav_next");
+        assert_eq!(def.steam_controller.l5_double_tap, "");
+        assert_eq!(def.steam_controller.r5_tap, "nav_guide");
+        assert_eq!(def.steam_controller.r5_hold, "nav_prev");
+        assert_eq!(def.steam_controller.r5_double_tap, "");
+        assert_eq!(def.steam_controller.l4_tap, "");
+        assert_eq!(def.steam_controller.r4_tap, "");
+
+        let raw = r#"{
+            "steam_controller": {
+                "enabled": false,
+                "hold_ms": 50,
+                "double_tap_ms": 9999,
+                "l5_tap": " NAV_UNDO ",
+                "l4_double_tap": "nav_reset"
+            }
+        }"#;
+        let cfg = AppConfig::from_json_str(raw).expect("valid steam_controller json");
+        assert!(!cfg.steam_controller.enabled);
+        assert_eq!(cfg.steam_controller.hold_ms, STEAM_CONTROLLER_HOLD_MS_MIN);
+        assert_eq!(
+            cfg.steam_controller.double_tap_ms,
+            STEAM_CONTROLLER_DOUBLE_TAP_MS_MAX
+        );
+        assert_eq!(cfg.steam_controller.l5_tap, "nav_undo");
+        assert_eq!(cfg.steam_controller.l5_hold, "nav_next");
+        assert_eq!(cfg.steam_controller.r5_tap, "nav_guide");
+        assert_eq!(cfg.steam_controller.r5_hold, "nav_prev");
+        assert_eq!(cfg.steam_controller.l4_double_tap, "nav_reset");
     }
 }

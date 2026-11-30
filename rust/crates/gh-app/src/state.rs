@@ -49,6 +49,7 @@ use gh_win32::game_settings::UipiStatus;
 use gh_win32::hotkey::UnifiedHotkeyManager;
 use gh_win32::hotkey_conflicts::HotkeyConflictAdvisor;
 use gh_win32::locale::Win32LocaleProvider;
+use gh_win32::steam_controller::SteamControllerListener;
 use gh_win32::switcher::WindowSwitcher;
 use gh_win32::tray::{SystemTrayApp, TrayState};
 use serde::{Deserialize, Serialize};
@@ -339,6 +340,7 @@ pub struct AppState {
     pub audio: Arc<AudioFeedback>,
     pub tray: Mutex<Option<Arc<SystemTrayApp>>>,
     pub hotkey_mgr: Arc<UnifiedHotkeyManager>,
+    pub steam_controller: Option<Arc<SteamControllerListener>>,
     pub conflict_advisor: Arc<HotkeyConflictAdvisor>,
     pub guide_fetcher: PinGuideFetcher,
     pub label_catalog: HoYoLABLabelCatalog,
@@ -1556,6 +1558,9 @@ impl AppState {
             "radar_toggle",
         ] {
             self.hotkey_mgr.set_enabled(act, active);
+        }
+        if let Some(ref sc) = self.steam_controller {
+            sc.set_active(active);
         }
 
         if !active {
@@ -3180,6 +3185,7 @@ fn make_test_state_full(
         audio: Arc::new(AudioFeedback::new(false, 50)),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::new(UnifiedHotkeyManager::new(false, None)),
+        steam_controller: None,
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher: custom_guide_fetcher
             .unwrap_or_else(|| PinGuideFetcher::new(Arc::new(get_language))),

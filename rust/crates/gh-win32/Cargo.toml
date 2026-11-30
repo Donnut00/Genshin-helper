@@ -33,7 +33,10 @@ features = [
     "Graphics_DirectX_Direct3D11",
     # M2a: hotkey.rs, hotkey_conflicts.rs, game_settings.rs, switcher.rs, tray.rs
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Diagnostics_ToolHelp",
     # M2a: game_settings.rs (UIPI token & HoYoPlay registry) & runtime.rs (mutex, OpenProcess, AttachThreadInput)

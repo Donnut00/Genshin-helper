@@ -814,6 +814,7 @@ fn build_offline_replay_state(
         audio: Arc::new(AudioFeedback::new(false, 0)),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::new(UnifiedHotkeyManager::new(false, None)),
+        steam_controller: None,
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher: PinGuideFetcher::new_offline(Arc::new(get_language)),
         label_catalog: offline_catalog,

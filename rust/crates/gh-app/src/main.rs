@@ -46,6 +46,7 @@ use gh_win32::hotkey::UnifiedHotkeyManager;
 use gh_win32::hotkey_conflicts::HotkeyConflictAdvisor;
 use gh_win32::locale::Win32LocaleProvider;
 use gh_win32::runtime::SingleInstanceMutex;
+use gh_win32::steam_controller::SteamControllerListener;
 use gh_win32::tray::{SystemTrayApp, TrayCallbacks};
 use gh_win32::win_ocr::WindowsOcrService;
 use std::collections::BTreeMap;
@@ -458,6 +459,57 @@ async fn main() {
     let mmap_view = Arc::new(mmap_view::MMapViewEngine::new(Arc::new(
         mmap_view::LocatorRegistrar::new(Arc::clone(&locator)),
     )));
+    let state_slot_steam_fg = Arc::clone(&state_slot);
+    let state_slot_steam_act = Arc::clone(&state_slot);
+    let steam_controller = Arc::new(SteamControllerListener::start(
+        cfg.steam_controller.clone(),
+        !args.standby,
+        Arc::new(move || {
+            let Some(st) = state_slot_steam_fg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            else {
+                return false;
+            };
+            let hwnd = st
+                .game_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .hwnd;
+            if let Some(hw) = hwnd
+                && WindowFinder::is_window_foreground(hw)
+            {
+                return true;
+            }
+            if let Some(hud_hw) = st.nav_hud.hwnd()
+                && WindowFinder::is_window_foreground(hud_hw)
+            {
+                return true;
+            }
+            false
+        }),
+        Arc::new(move |act: &str| {
+            let Some(st) = state_slot_steam_act
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            else {
+                return;
+            };
+            if let Some(srec) = st
+                .session_recorder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                && srec.active()
+            {
+                srec.record_hotkey_event(st.start_instant.elapsed().as_secs_f64(), act);
+            }
+            gh_app::dispatch_hotkey_action(&st, act);
+        }),
+    ));
+
     let state = Arc::new(AppState {
         paths: paths.clone(),
         config_path: config_path.clone(),
@@ -496,6 +548,7 @@ async fn main() {
         audio: Arc::clone(&audio),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::clone(&hotkey_mgr),
+        steam_controller: Some(Arc::clone(&steam_controller)),
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher,
         label_catalog,
@@ -1007,6 +1060,9 @@ async fn main() {
     *label_hud_holder.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
     state.hotkey_mgr.stop();
+    if let Some(ref sc) = state.steam_controller {
+        sc.stop();
+    }
     state.audio.close();
     state.hud_toast.close();
     state.capturer.close();
