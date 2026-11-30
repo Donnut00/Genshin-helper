@@ -251,7 +251,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
         }));
     }
 
-    *state.config.write().expect("config lock poisoned") = new_cfg.clone();
+    *state.write_config() = new_cfg.clone();
     state.server.update_config(new_cfg);
 
     for msg in &broadcasts {

@@ -4036,8 +4036,26 @@ struct NavHudShared {
     hide_ack_seq: u64,
 }
 
+/// Heavy (`String`/`NavGuidance`) fields of [`NavHudShared`] that `render_tick` needs. They are cloned
+/// only when `state_version` changes (every writer of these fields bumps it), then shared via `Arc`,
+/// so the 30 Hz tick does no allocation while nothing changed.
+struct NavTickSnapshot {
+    version: u64,
+    guidance: Option<NavGuidance>,
+    lang: Option<String>,
+    hotkey_label: String,
+    guide_label: String,
+    layout_label: String,
+    spot_image: Option<Arc<Vec<u8>>>,
+    flash: Option<FlashState>,
+    guide_status: String,
+    guide_suggestion_raw: Option<(String, usize, usize)>,
+    guide_next_label: String,
+}
+
 struct NavHandler {
     shared: Arc<Mutex<NavHudShared>>,
+    snapshot: Option<Arc<NavTickSnapshot>>,
     render_cv: Arc<Condvar>,
     renderer: NavHudRenderer,
     smoother: SpringAngleSmoother,
@@ -4181,30 +4199,21 @@ impl NavHandler {
 
         let (
             want_visible,
-            guidance_opt,
             win_rect,
             work_area,
             pos_mode,
             custom_pos,
             gp_mode,
-            lang,
-            hotkey_label,
-            guide_label,
-            layout_label,
             hold_progress,
-            spot_image,
             mut state_ver,
-            flash,
             guide_open,
             mut guide_zoomed,
             guide_zoom_mode,
-            guide_status,
-            guide_suggestion_raw,
-            guide_next_label,
             edit_mode,
             auto_fade_enabled,
             force_inv,
             resolver_update,
+            snap,
         ) = {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
             if let Some(fl) = &g.flash
@@ -4224,34 +4233,48 @@ impl NavHandler {
             } else {
                 None
             };
+            // Heavy clones only when `state_version` moved since the cached snapshot was taken.
+            let snap = match &self.snapshot {
+                Some(s) if s.version == g.state_version => Arc::clone(s),
+                _ => {
+                    let fresh = Arc::new(NavTickSnapshot {
+                        version: g.state_version,
+                        guidance: g.guidance.clone(),
+                        lang: g.lang.clone(),
+                        hotkey_label: g.hotkey_label.clone(),
+                        guide_label: g.guide_hotkey_label.clone(),
+                        layout_label: g.layout_hotkey_label.clone(),
+                        spot_image: g.spot_image.clone(),
+                        flash: g.flash.clone(),
+                        guide_status: g.guide_status.clone(),
+                        guide_suggestion_raw: g.guide_suggestion.clone(),
+                        guide_next_label: g.guide_next_hotkey_label.clone(),
+                    });
+                    self.snapshot = Some(Arc::clone(&fresh));
+                    fresh
+                }
+            };
             (
                 g.want_visible,
-                g.guidance.clone(),
                 g.window_rect,
                 g.work_area,
                 g.position_mode,
                 g.custom_pos,
                 g.gamepad_mode,
-                g.lang.clone(),
-                g.hotkey_label.clone(),
-                g.guide_hotkey_label.clone(),
-                g.layout_hotkey_label.clone(),
                 g.hold_progress,
-                g.spot_image.clone(),
                 g.state_version,
-                g.flash.clone(),
                 g.guide_open,
                 g.guide_zoomed,
                 g.guide_zoom_mode,
-                g.guide_status.clone(),
-                g.guide_suggestion.clone(),
-                g.guide_next_hotkey_label.clone(),
                 g.edit_mode,
                 g.auto_fade_enabled,
                 force_inv,
                 res_upd,
+                snap,
             )
         };
+        let lang = snap.lang.as_deref();
+        let flash = snap.flash.as_ref();
 
         self.hover_fade.set_enabled(auto_fade_enabled);
 
@@ -4264,7 +4287,7 @@ impl NavHandler {
             ctx.set_edit_mode(edit_mode);
         }
 
-        if !edit_mode && (!want_visible || guidance_opt.is_none()) {
+        if !edit_mode && (!want_visible || snap.guidance.is_none()) {
             if ctx.is_visible() {
                 ctx.hide();
                 self.last_uploaded_sig = None;
@@ -4279,9 +4302,13 @@ impl NavHandler {
             return;
         }
 
-        let guidance = match guidance_opt {
+        let default_guidance;
+        let guidance: &NavGuidance = match snap.guidance.as_ref() {
             Some(g) if want_visible || !edit_mode => g,
-            _ => NavGuidance::default(),
+            _ => {
+                default_guidance = NavGuidance::default();
+                &default_guidance
+            }
         };
 
         if !self.render_timer_active {
@@ -4289,10 +4316,10 @@ impl NavHandler {
             self.render_timer_active = true;
         }
 
-        let target_id = guidance.target.as_ref().map(|t| t.id.clone());
-        if target_id != self.last_target_id {
+        let target_id = guidance.target.as_ref().map(|t| t.id.as_str());
+        if target_id != self.last_target_id.as_deref() {
             self.distance_smoother.reset();
-            self.last_target_id = target_id;
+            self.last_target_id = target_id.map(str::to_owned);
             self.stop_guide_anim(ctx);
             if guide_zoomed {
                 let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
@@ -4348,7 +4375,7 @@ impl NavHandler {
         let max_guide_w = ((win_w as f64 * 0.70) as u32).max(340);
         let max_guide_h = ((win_h as f64 * 0.60) as u32).max(240);
 
-        let guide_frame_index = self.sync_guide_anim(ctx, now, guide_open, &guidance);
+        let guide_frame_index = self.sync_guide_anim(ctx, now, guide_open, guidance);
 
         let sig = UploadedSig {
             state_version: state_ver,
@@ -4379,8 +4406,8 @@ impl NavHandler {
         let edit_hint = if edit_mode {
             t_lang(
                 "hud.edit.hint",
-                lang.as_deref(),
-                &[("hotkey", layout_label.as_str())],
+                lang,
+                &[("hotkey", snap.layout_label.as_str())],
             )
         } else {
             String::new()
@@ -4388,31 +4415,31 @@ impl NavHandler {
 
         let opts = NavRenderOptions {
             delta_deg: smoothed_delta,
-            lang: lang.as_deref(),
+            lang,
             scale,
-            hotkey_label: &hotkey_label,
+            hotkey_label: &snap.hotkey_label,
             hold_progress,
-            spot_image: spot_image.as_deref().map(|v| v.as_slice()),
+            spot_image: snap.spot_image.as_deref().map(|v| v.as_slice()),
             distance_m: smoothed_dist,
-            guide_hotkey_label: &guide_label,
+            guide_hotkey_label: &snap.guide_label,
             guide_open,
             guide_zoomed,
             guide_zoom_mode,
             max_guide_w: Some(max_guide_w),
             max_guide_h: Some(max_guide_h),
-            guide_status: &guide_status,
+            guide_status: &snap.guide_status,
             guide_frame_index,
-            guide_suggestion: guide_suggestion_for_target(guide_suggestion_raw.as_ref(), &guidance),
-            guide_next_hotkey_label: &guide_next_label,
-            flash_text: flash.as_ref().map(|f| f.text.as_str()).unwrap_or(""),
-            flash_kind: flash.as_ref().map(|f| f.kind).unwrap_or(HudPalette::Info),
+            guide_suggestion: guide_suggestion_for_target(snap.guide_suggestion_raw.as_ref(), guidance),
+            guide_next_hotkey_label: &snap.guide_next_label,
+            flash_text: flash.map(|f| f.text.as_str()).unwrap_or(""),
+            flash_kind: flash.map(|f| f.kind).unwrap_or(HudPalette::Info),
             edit_mode,
             edit_hint: &edit_hint,
         };
 
         let Ok((w, h)) = self
             .renderer
-            .render_into(&guidance, &opts, &mut self.frame_pm_rgba)
+            .render_into(guidance, &opts, &mut self.frame_pm_rgba)
         else {
             return;
         };
@@ -4704,6 +4731,7 @@ impl NavMiniHud {
         let image_cache = Arc::clone(&self.image_cache);
         self.host.ensure_started(move || NavHandler {
             shared,
+            snapshot: None,
             render_cv,
             renderer: NavHudRenderer::with_image_cache(image_cache),
             smoother: SpringAngleSmoother::default(),

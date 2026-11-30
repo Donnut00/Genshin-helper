@@ -2,7 +2,9 @@
 
 use crate::mmap_view::ViewFrame;
 use crate::session_recorder::SessionFrameMeta;
-use crate::state::{AppState, WINDOW_TITLES, json_f64, json_i64, json_truthy};
+use crate::state::{
+    AppState, WINDOW_TITLES, config_generation, json_f64, json_i64, json_truthy,
+};
 use gh_core::config::AppConfig;
 use gh_core::frame::{FrameBuf, PixelFormat, RectI32};
 use gh_core::i18n::{get_language, t};
@@ -109,6 +111,43 @@ struct HudSig {
     image_url: String,
 }
 
+impl HudSig {
+    /// Borrowed comparison against what [`update_nav_hud_if_changed`] would build, so the
+    /// (common) unchanged tick never allocates an owned signature.
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        guidance: &gh_core::nav_controller::NavGuidance,
+        game_rect: RectI32,
+        position: &str,
+        cur_lang: &str,
+        sync_label: &str,
+        guide_label: &str,
+    ) -> bool {
+        let target = guidance.target.as_ref();
+        self.state == guidance.state
+            && self.target_id.as_deref() == target.map(|t| t.id.as_str())
+            && self.dist_tenth == Some((guidance.distance_m * 10.0).round() as i64)
+            && self.delta_tenth == guidance.delta_deg.map(|d| (d * 10.0).round() as i64)
+            && self.floor_mismatch == guidance.floor_mismatch
+            && self.route_target_name == guidance.route_target_name
+            && self.route_step == guidance.route_step
+            && self.route_total == guidance.route_total
+            && self.route_target_map_id == guidance.route_target_map_id
+            && self.route_section_label == guidance.route_section_label
+            && self.route_stop_kind == guidance.route_stop_kind
+            && self.remaining_count == guidance.remaining_count
+            && self.show_spot_card == guidance.show_spot_card
+            && self.rect == (game_rect.x, game_rect.y, game_rect.width, game_rect.height)
+            && self.position == position
+            && self.lang == cur_lang
+            && self.sync_label == sync_label
+            && self.guide_label == guide_label
+            && self.desc == target.map_or("", |t| t.description.as_str())
+            && self.image_url == target.map_or("", |t| t.image_url.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TickMode {
     MinimapFast,
@@ -210,6 +249,9 @@ pub struct TickOutput {
     pub session_frame: Option<Arc<FrameBuf>>,
     /// Capture path (`"gdi"`, `"wgc_hdr"`, `"wgc_window"`) of `session_frame`.
     pub session_capture_path: Option<&'static str>,
+    /// Tracker's auto-detected gamepad minimap layout, read under the lock already held for the
+    /// pose step (`None` when no minimap pose was produced this tick).
+    pub gamepad_layout: Option<bool>,
 }
 
 struct PendingVerify {
@@ -456,6 +498,7 @@ fn step_map_frame(
         tick_ts,
         session_frame,
         session_capture_path,
+        gamepad_layout: None,
     }
 }
 
@@ -496,9 +539,10 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                     let ts = if now < *last_ts { *last_ts } else { now };
                     *last_ts = ts;
                     tr.step_headings_only(mm_fast.as_ref().map(|f| f.as_view()), Some(ts))
+                        .map(|pose| (pose, tr.gamepad_layout()))
                 })
             };
-            if let Some(pose) = fast_pose {
+            if let Some((pose, gp_layout)) = fast_pose {
                 return TickOutput {
                     mode: TickMode::MinimapFast,
                     full_frame: None,
@@ -510,6 +554,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                     tick_ts: now,
                     session_frame: None,
                     session_capture_path: None,
+                    gamepad_layout: Some(gp_layout),
                 };
             }
         }
@@ -585,6 +630,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                         tick_ts: pause_ts,
                         session_frame: None,
                         session_capture_path: None,
+                        gamepad_layout: None,
                     };
                 };
                 return step_map_frame(state, frame, &p, overlay_capture_safe);
@@ -613,6 +659,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                 tick_ts: pause_ts,
                 session_frame,
                 session_capture_path,
+                gamepad_layout: None,
             };
         }
 
@@ -675,30 +722,33 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                             None,
                         )
                         .ok()?;
-                    if let Some(ref rec) = rec_opt
-                        && rec.active()
-                    {
-                        let mut meta = Map::new();
-                        meta.insert("state".to_owned(), json!(pose.state.as_str()));
-                        meta.insert("match".to_owned(), json!(pose.match_method));
-                        meta.insert("map_id".to_owned(), json!(pose.map_id));
-                        meta.insert("world_x".to_owned(), json!(pose.world_x));
-                        meta.insert("world_y".to_owned(), json!(pose.world_y));
-                        meta.insert("span_world".to_owned(), json!(pose.span_world));
-                        meta.insert("map_rotation_deg".to_owned(), json!(pose.map_rotation_deg));
-                        meta.insert("underground".to_owned(), json!(pose.is_underground));
-                        meta.insert("camera".to_owned(), json!(pose.camera_heading));
-                        meta.insert("body".to_owned(), json!(pose.body_heading));
-                        meta.insert("view".to_owned(), json!(pose.view_heading));
-                        meta.insert("cal_dx_px".to_owned(), json!(pose.cal_dx_px));
-                        meta.insert("cal_dy_px".to_owned(), json!(pose.cal_dy_px));
-                        rec.add(hud_bgra.as_ref(), cw, ch, ts, Some(meta));
-                    }
-                    Some((pose, ts))
+                    let gp_layout = tr.gamepad_layout();
+                    Some((pose, ts, gp_layout))
                 })
             };
 
-            if let Some((pose, ts)) = pose_opt {
+            // Recorder IO/JSON happens after the tracker guard is released.
+            if let (Some(rec), Some((pose, ts, _))) = (rec_opt.as_ref(), pose_opt.as_ref())
+                && rec.active()
+            {
+                let mut meta = Map::new();
+                meta.insert("state".to_owned(), json!(pose.state.as_str()));
+                meta.insert("match".to_owned(), json!(pose.match_method));
+                meta.insert("map_id".to_owned(), json!(pose.map_id));
+                meta.insert("world_x".to_owned(), json!(pose.world_x));
+                meta.insert("world_y".to_owned(), json!(pose.world_y));
+                meta.insert("span_world".to_owned(), json!(pose.span_world));
+                meta.insert("map_rotation_deg".to_owned(), json!(pose.map_rotation_deg));
+                meta.insert("underground".to_owned(), json!(pose.is_underground));
+                meta.insert("camera".to_owned(), json!(pose.camera_heading));
+                meta.insert("body".to_owned(), json!(pose.body_heading));
+                meta.insert("view".to_owned(), json!(pose.view_heading));
+                meta.insert("cal_dx_px".to_owned(), json!(pose.cal_dx_px));
+                meta.insert("cal_dy_px".to_owned(), json!(pose.cal_dy_px));
+                rec.add(hud_bgra.as_ref(), cw, ch, *ts, Some(meta));
+            }
+
+            if let Some((pose, ts, gp_layout)) = pose_opt {
                 // Keep a 4 Hz (or immediate non-tracking) RAM ring of minimap crops for Alt+F12.
                 if let Some(hud_frame) = hud_bgra
                     && (pose.state != TrackerState::Tracking
@@ -731,6 +781,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                     tick_ts: ts,
                     session_frame,
                     session_capture_path,
+                    gamepad_layout: Some(gp_layout),
                 };
             }
         }
@@ -760,6 +811,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
             tick_ts: idle_ts,
             session_frame,
             session_capture_path,
+            gamepad_layout: None,
         };
     }
 
@@ -801,6 +853,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
             tick_ts: open_ts,
             session_frame: None,
             session_capture_path: None,
+            gamepad_layout: None,
         };
     };
     step_map_frame(state, frame, &p, overlay_capture_safe)
@@ -921,6 +974,7 @@ pub fn apply_tick_output(
     on_hide_mmap_overlay: &mut dyn FnMut(),
 ) -> TickPostSummary {
     let mut summary = TickPostSummary::default();
+    let tick_out_gamepad_layout = tick_out.gamepad_layout;
     let game_rect = ctx.game_rect;
     let width = game_rect.width;
     let height = game_rect.height;
@@ -1203,12 +1257,17 @@ pub fn apply_tick_output(
                     );
 
                 if pose_valid && (should_bc_pos || allow_heading_only) {
-                    let prev_last = state
-                        .game_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .last_pos
-                        .clone();
+                    // Only the heading-only reuse branches below read the previous position.
+                    let prev_last = if !should_bc_pos && allow_heading_only {
+                        state
+                            .game_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .last_pos
+                            .clone()
+                    } else {
+                        None
+                    };
 
                     let heading_val = pose.body_heading.or(pose.view_heading);
                     let cam_val = pose.camera_heading.or(pose.view_heading);
@@ -1415,18 +1474,20 @@ pub fn apply_tick_output(
                     }
 
                     if emit_ui {
-                        state.push_lan_snapshot(false);
+                        state.push_lan_snapshot_tick();
                     }
                 }
 
                 // Genshin moves the minimap when a controller is the active input device; keep the
                 // Mini-HUD anchor in sync with the layout the tracker auto-detected.
-                let gp_layout = state
-                    .tracker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .is_some_and(|(tr, _)| tr.gamepad_layout());
+                let gp_layout = tick_out_gamepad_layout.unwrap_or_else(|| {
+                    state
+                        .tracker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_some_and(|(tr, _)| tr.gamepad_layout())
+                });
                 if gp_layout != rt.hud_gamepad_layout {
                     rt.hud_gamepad_layout = gp_layout;
                     state.nav_hud.set_gamepad_mode(gp_layout);
@@ -1449,12 +1510,20 @@ pub fn apply_tick_output(
                     }
                 } else {
                     rt.gate_reject_streak = 0;
-                    let fallback_pos = state
-                        .game_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .last_pos
-                        .clone();
+                    // The last known position is only consulted when the pose lacks map/lat/lng.
+                    let fallback_pos = if pose.map_id.is_none()
+                        || pose.lat.is_none()
+                        || pose.lng.is_none()
+                    {
+                        state
+                            .game_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .last_pos
+                            .clone()
+                    } else {
+                        None
+                    };
                     let use_fallback = pose.lat.is_none()
                         && fallback_pos
                             .as_ref()
@@ -1618,9 +1687,9 @@ pub fn apply_tick_output(
                                 guidance,
                                 game_rect,
                                 &cfg_snap.nav_hud_position,
-                                cur_lang,
-                                sync_label,
-                                guide_label,
+                                &cur_lang,
+                                &sync_label,
+                                &guide_label,
                             );
                         }
                     } else {
@@ -1674,9 +1743,9 @@ pub fn apply_tick_output(
                         guidance,
                         game_rect,
                         &cfg_snap.nav_hud_position,
-                        cur_lang,
-                        sync_label,
-                        guide_label,
+                        &cur_lang,
+                        &sync_label,
+                        &guide_label,
                     );
                 }
             } else {
@@ -1712,10 +1781,23 @@ fn update_nav_hud_if_changed(
     guidance: gh_core::nav_controller::NavGuidance,
     game_rect: RectI32,
     position: &str,
-    cur_lang: String,
-    sync_label: String,
-    guide_label: String,
+    cur_lang: &str,
+    sync_label: &str,
+    guide_label: &str,
 ) {
+    if last_hud_sig.as_ref().is_some_and(|prev| {
+        prev.matches(
+            &guidance,
+            game_rect,
+            position,
+            cur_lang,
+            sync_label,
+            guide_label,
+        )
+    }) {
+        return;
+    }
+
     let sig = HudSig {
         state: guidance.state,
         target_id: guidance.target.as_ref().map(|t| t.id.clone()),
@@ -1732,9 +1814,9 @@ fn update_nav_hud_if_changed(
         show_spot_card: guidance.show_spot_card,
         rect: (game_rect.x, game_rect.y, game_rect.width, game_rect.height),
         position: position.to_owned(),
-        lang: cur_lang.clone(),
-        sync_label: sync_label.clone(),
-        guide_label: guide_label.clone(),
+        lang: cur_lang.to_owned(),
+        sync_label: sync_label.to_owned(),
+        guide_label: guide_label.to_owned(),
         desc: guidance
             .target
             .as_ref()
@@ -1747,26 +1829,24 @@ fn update_nav_hud_if_changed(
             .unwrap_or_default(),
     };
 
-    if last_hud_sig.as_ref() != Some(&sig) {
-        let wa = query_monitor_work_area(
-            game_rect.x + game_rect.width / 2,
-            game_rect.y + game_rect.height / 2,
-        );
-        state.nav_hud.update(
-            guidance,
-            Some(game_rect),
-            Some(wa),
-            None,
-            Some(position),
-            Some(&cur_lang),
-            Some(&sync_label),
-            0.0,
-            None,
-            Some(&guide_label),
-        );
-        *nav_hud_visible = true;
-        *last_hud_sig = Some(sig);
-    }
+    let wa = query_monitor_work_area(
+        game_rect.x + game_rect.width / 2,
+        game_rect.y + game_rect.height / 2,
+    );
+    state.nav_hud.update(
+        guidance,
+        Some(game_rect),
+        Some(wa),
+        None,
+        Some(position),
+        Some(cur_lang),
+        Some(sync_label),
+        0.0,
+        None,
+        Some(guide_label),
+    );
+    *nav_hud_visible = true;
+    *last_hud_sig = Some(sig);
 }
 
 enum TrackCmd {
@@ -1899,6 +1979,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     let mut uipi_checked_hwnd: Option<isize> = None;
     let mut last_full_step_mono: Option<Instant> = None;
     let mut cached_win_info: Option<(isize, i32, i32, i32, i32)> = None;
+    // Snapshot of `state.config`, re-cloned only when `config_generation()` moves.
+    let mut cfg_cache: Option<(u64, AppConfig)> = None;
     let mut cached_win_mono: Option<Instant> = None;
     let mut rt = LoopRuntimeState::new();
 
@@ -1930,6 +2012,9 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     };
 
     while state.server.is_running() && !*shutdown_rx.borrow() {
+        // Trailing-edge LAN snapshot owed after a rate-limited per-tick skip. Runs before any
+        // branch so standby / window-lost iterations still deliver it.
+        state.flush_deferred_lan_snapshot();
         if !state.engine_active.load(Ordering::Acquire) {
             if window_attached {
                 window_attached = false;
@@ -1953,6 +2038,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 &mut rate_minimap_fast,
                 &mut rate_work_ms,
             );
+            // Leaving the active state: don't let a pending trailing LAN snapshot wait out the sleep.
+            state.flush_deferred_lan_snapshot_now();
             if sleep_or_shutdown(Duration::from_millis(350), &mut shutdown_rx).await {
                 break;
             }
@@ -2010,6 +2097,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 &mut rate_minimap_fast,
                 &mut rate_work_ms,
             );
+            // Leaving the active state: don't let a pending trailing LAN snapshot wait out the sleep.
+            state.flush_deferred_lan_snapshot_now();
             if sleep_or_shutdown(Duration::from_millis(800), &mut shutdown_rx).await {
                 break;
             }
@@ -2045,6 +2134,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 &mut rate_minimap_fast,
                 &mut rate_work_ms,
             );
+            // Leaving the active state: don't let a pending trailing LAN snapshot wait out the sleep.
+            state.flush_deferred_lan_snapshot_now();
             if sleep_or_shutdown(Duration::from_millis(500), &mut shutdown_rx).await {
                 break;
             }
@@ -2087,7 +2178,14 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             }
         }
 
-        let cfg_snap = state.config.read().expect("config lock poisoned").clone();
+        let cfg_gen = config_generation();
+        if cfg_cache.as_ref().is_none_or(|(g, _)| *g != cfg_gen) {
+            cfg_cache = Some((
+                cfg_gen,
+                state.config.read().expect("config lock poisoned").clone(),
+            ));
+        }
+        let cfg_snap = &cfg_cache.as_ref().expect("config snapshot cached").1;
         let has_tracker = state
             .tracker
             .lock()
@@ -2114,6 +2212,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 &mut rate_minimap_fast,
                 &mut rate_work_ms,
             );
+            // Leaving the active state: don't let a pending trailing LAN snapshot wait out the sleep.
+            state.flush_deferred_lan_snapshot_now();
             if sleep_or_shutdown(Duration::from_millis(500), &mut shutdown_rx).await {
                 break;
             }
@@ -2156,6 +2256,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 rt.hide_nav_hud(&state, true);
                 state.hide_radar();
             }
+            // Leaving the active state: don't let a pending trailing LAN snapshot wait out the sleep.
+            state.flush_deferred_lan_snapshot_now();
             if sleep_or_shutdown(Duration::from_millis(250), &mut shutdown_rx).await {
                 break;
             }
@@ -2354,7 +2456,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             }
         }
 
-        let locate_res = if let Some(kind) = prepare_tick_locate(&mut rt, &cfg_snap, &tick_out)
+        let locate_res = if let Some(kind) = prepare_tick_locate(&mut rt, cfg_snap, &tick_out)
             && let Some(ref loc) = state.locator
             && let Some(ref frame_arc) = tick_out.full_frame
         {
@@ -2396,7 +2498,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
         let _ = apply_tick_output(
             &state,
             &mut rt,
-            &cfg_snap,
+            cfg_snap,
             &post_ctx,
             tick_out,
             locate_res,

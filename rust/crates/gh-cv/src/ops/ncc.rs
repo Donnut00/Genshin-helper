@@ -996,6 +996,18 @@ pub fn match_template_masked_f32(
     mask: ArrayView2<'_, u8>,
     mode: TemplateMatchMode,
 ) -> CvResult<Array2<f32>> {
+    match_template_masked_impl(img, tpl, mask, mode)
+}
+
+/// Shared masked-NCC core, generic over the pixel type. Every pixel is widened with
+/// `Into<f64>`; for `u8` this equals the former `u8 as f32 as f64` round trip exactly
+/// (all `u8` values are exactly representable in `f32`), so results are bit-identical.
+fn match_template_masked_impl<T: Copy + Into<f64>>(
+    img: ArrayView2<'_, T>,
+    tpl: ArrayView2<'_, T>,
+    mask: ArrayView2<'_, u8>,
+    mode: TemplateMatchMode,
+) -> CvResult<Array2<f32>> {
     let (ih, iw) = img.dim();
     let (kh, kw) = tpl.dim();
     if ih == 0 || iw == 0 || kh == 0 || kw == 0 {
@@ -1017,7 +1029,7 @@ pub fn match_template_masked_f32(
     for ky in 0..kh {
         for kx in 0..kw {
             if mask[[ky, kx]] > 0 {
-                let tv = tpl[[ky, kx]] as f64;
+                let tv: f64 = tpl[[ky, kx]].into();
                 active_pts.push((ky, kx, tv));
                 sum_mt += tv;
             }
@@ -1051,29 +1063,28 @@ pub fn match_template_masked_f32(
 
     // Spatial SIMD-friendly sparse mask path for small ROIs / Paimon refine (<= 256 cells)
     if out_cells <= 256 || (out_cells * active_pts.len()) <= 180_000 {
-        let active_zm: Vec<(usize, usize, f64)> = active_pts
+        // Flat offsets into the contiguous image (copy only if the view is not standard layout).
+        let img_std = img.as_standard_layout();
+        let img_s = img_std.as_slice().expect("standard layout is contiguous");
+        let active_off: Vec<(usize, f64)> = active_pts
             .iter()
-            .map(|&(ky, kx, tv)| (ky, kx, tv - t_mean))
+            .map(|&(ky, kx, tv)| (ky * iw + kx, tv - t_mean))
             .collect();
         let mut out = Array2::<f32>::zeros((oh, ow));
         for oy in 0..oh {
             for ox in 0..ow {
-                let mut s_i = 0.0f64;
-                let mut s_i2 = 0.0f64;
-                let mut dot = 0.0f64;
-                let mut sqdiff = 0.0f64;
-                for &(ky, kx, tv) in &active_zm {
-                    let iv = img[[oy + ky, ox + kx]] as f64;
-                    s_i += iv;
-                    s_i2 += iv * iv;
-                    dot += iv * tv;
-                    if matches!(mode, TemplateMatchMode::SqdiffNormed) {
-                        let d = iv - tv;
-                        sqdiff += d * d;
-                    }
-                }
+                let base = oy * iw + ox;
                 let val = match mode {
                     TemplateMatchMode::CcoeffNormed => {
+                        let mut s_i = 0.0f64;
+                        let mut s_i2 = 0.0f64;
+                        let mut dot = 0.0f64;
+                        for &(off, tv) in &active_off {
+                            let iv: f64 = img_s[base + off].into();
+                            s_i += iv;
+                            s_i2 += iv * iv;
+                            dot += iv * tv;
+                        }
                         let var_i = (s_i2 - (s_i * s_i) / n_m).max(0.0);
                         let denom = (var_i * t_var).sqrt();
                         if denom <= 1e-12 || var_i <= 1e-12 * n_m {
@@ -1083,6 +1094,13 @@ pub fn match_template_masked_f32(
                         }
                     }
                     TemplateMatchMode::CcorrNormed => {
+                        let mut s_i2 = 0.0f64;
+                        let mut dot = 0.0f64;
+                        for &(off, tv) in &active_off {
+                            let iv: f64 = img_s[base + off].into();
+                            s_i2 += iv * iv;
+                            dot += iv * tv;
+                        }
                         let denom = (s_i2.max(0.0) * t_var).sqrt();
                         if denom <= 1e-12 {
                             0.0
@@ -1091,6 +1109,14 @@ pub fn match_template_masked_f32(
                         }
                     }
                     TemplateMatchMode::SqdiffNormed => {
+                        let mut s_i2 = 0.0f64;
+                        let mut sqdiff = 0.0f64;
+                        for &(off, tv) in &active_off {
+                            let iv: f64 = img_s[base + off].into();
+                            s_i2 += iv * iv;
+                            let d = iv - tv;
+                            sqdiff += d * d;
+                        }
                         let denom = (s_i2.max(0.0) * t_var).sqrt();
                         if denom <= 1e-12 {
                             0.0
@@ -1108,7 +1134,8 @@ pub fn match_template_masked_f32(
     // Padmanabhan (2012) masked NCC via 2D FFT
     let mut sum_i_all = 0.0f64;
     for &v in img.iter() {
-        sum_i_all += v as f64;
+        let v: f64 = v.into();
+        sum_i_all += v;
     }
     let shift = if matches!(mode, TemplateMatchMode::CcoeffNormed) {
         sum_i_all / ((ih * iw) as f64)
@@ -1126,7 +1153,8 @@ pub fn match_template_masked_f32(
         img_contig.as_slice().unwrap()
     };
     for &raw in img_s {
-        let v = raw as f64 - shift;
+        let raw: f64 = raw.into();
+        let v = raw - shift;
         i_arr.push(v);
         i2_arr.push(v * v);
     }
@@ -1176,14 +1204,98 @@ pub fn match_template_masked_u8(
     mask: ArrayView2<'_, u8>,
     mode: TemplateMatchMode,
 ) -> CvResult<Array2<f32>> {
-    let img_f = img.mapv(|v| v as f32);
-    let tpl_f = tpl.mapv(|v| v as f32);
-    match_template_masked_f32(img_f.view(), tpl_f.view(), mask, mode)
+    match_template_masked_impl(img, tpl, mask, mode)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Straightforward per-cell reference of the sparse masked NCC (same f64 accumulation order).
+    fn masked_sparse_reference(
+        img: &Array2<f32>,
+        tpl: &Array2<f32>,
+        mask: &Array2<u8>,
+        mode: TemplateMatchMode,
+    ) -> Array2<f32> {
+        let (ih, iw) = img.dim();
+        let (kh, kw) = tpl.dim();
+        let mut pts = Vec::new();
+        let mut sum_mt = 0.0f64;
+        for ky in 0..kh {
+            for kx in 0..kw {
+                if mask[[ky, kx]] > 0 {
+                    let tv = tpl[[ky, kx]] as f64;
+                    pts.push((ky, kx, tv));
+                    sum_mt += tv;
+                }
+            }
+        }
+        let n_m = pts.len() as f64;
+        let t_mean = if matches!(mode, TemplateMatchMode::CcoeffNormed) { sum_mt / n_m } else { 0.0 };
+        let t_var: f64 = pts.iter().map(|&(_, _, tv)| (tv - t_mean) * (tv - t_mean)).fold(0.0, |a, b| a + b);
+        let mut out = Array2::<f32>::zeros((ih - kh + 1, iw - kw + 1));
+        for oy in 0..=(ih - kh) {
+            for ox in 0..=(iw - kw) {
+                let (mut s_i, mut s_i2, mut dot, mut sqdiff) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                for &(ky, kx, tv) in &pts {
+                    let tv = tv - t_mean;
+                    let iv = img[[oy + ky, ox + kx]] as f64;
+                    s_i += iv;
+                    s_i2 += iv * iv;
+                    dot += iv * tv;
+                    let d = iv - tv;
+                    sqdiff += d * d;
+                }
+                let val = match mode {
+                    TemplateMatchMode::CcoeffNormed => {
+                        let var_i = (s_i2 - (s_i * s_i) / n_m).max(0.0);
+                        let denom = (var_i * t_var).sqrt();
+                        if denom <= 1e-12 || var_i <= 1e-12 * n_m { 0.0 } else { (dot / denom).clamp(-1.0, 1.0) }
+                    }
+                    TemplateMatchMode::CcorrNormed => {
+                        let denom = (s_i2.max(0.0) * t_var).sqrt();
+                        if denom <= 1e-12 { 0.0 } else { (dot / denom).clamp(-1.0, 1.0) }
+                    }
+                    TemplateMatchMode::SqdiffNormed => {
+                        let denom = (s_i2.max(0.0) * t_var).sqrt();
+                        if denom <= 1e-12 { 0.0 } else { (sqdiff / denom).max(0.0) }
+                    }
+                };
+                out[[oy, ox]] = if val.is_finite() { val as f32 } else { 0.0 };
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn sparse_masked_ncc_matches_reference_bitwise_all_modes_and_layouts() {
+        let (ih, iw, kh, kw) = (40usize, 44usize, 12usize, 10usize);
+        let img_u8 = Array2::from_shape_fn((ih, iw), |(y, x)| ((y * 31 + x * 17 + (y * x) % 23) % 251) as u8);
+        let tpl_u8 = Array2::from_shape_fn((kh, kw), |(y, x)| ((y * 53 + x * 29 + 7) % 241) as u8);
+        let mask = Array2::from_shape_fn((kh, kw), |(y, x)| if (y + 2 * x) % 5 == 0 { 0u8 } else { 255 });
+        let img_f = img_u8.mapv(|v| v as f32);
+        let tpl_f = tpl_u8.mapv(|v| v as f32);
+        // Non-standard layout: same logical pixels through a transposed view.
+        let img_tt = Array2::from_shape_fn((iw, ih), |(x, y)| img_f[[y, x]]);
+        let img_nc = img_tt.t();
+        assert!(img_nc.as_slice().is_none());
+        for mode in [
+            TemplateMatchMode::CcoeffNormed,
+            TemplateMatchMode::CcorrNormed,
+            TemplateMatchMode::SqdiffNormed,
+        ] {
+            let expect = masked_sparse_reference(&img_f, &tpl_f, &mask, mode);
+            let got_f = match_template_masked_f32(img_f.view(), tpl_f.view(), mask.view(), mode).unwrap();
+            let got_u = match_template_masked_u8(img_u8.view(), tpl_u8.view(), mask.view(), mode).unwrap();
+            let got_nc = match_template_masked_f32(img_nc, tpl_f.view(), mask.view(), mode).unwrap();
+            for ((a, b), (c, d)) in expect.iter().zip(got_f.iter()).zip(got_u.iter().zip(got_nc.iter())) {
+                assert_eq!(a.to_bits(), b.to_bits(), "{mode:?} f32");
+                assert_eq!(a.to_bits(), c.to_bits(), "{mode:?} u8");
+                assert_eq!(a.to_bits(), d.to_bits(), "{mode:?} non-contiguous");
+            }
+        }
+    }
 
     #[test]
     fn unmasked_and_masked_ncc_find_exact_peak() {

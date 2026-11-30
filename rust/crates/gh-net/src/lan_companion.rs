@@ -946,6 +946,10 @@ struct CoalescerState {
     pending_payload: Option<Value>,
     last_flush_mono: Instant,
     flush_task: Option<tokio::task::JoinHandle<()>>,
+    /// Set by [`LanCompanionServer::wants_state`] when a non-forced snapshot was skipped
+    /// because of the rate limit; the owner must send one more snapshot once the interval
+    /// elapses (see [`LanCompanionServer::take_deferred_due`]) so the trailing state is never lost.
+    deferred: bool,
 }
 
 struct AuthCreds {
@@ -1036,6 +1040,7 @@ impl LanCompanionServer {
                     pending_payload: None,
                     last_flush_mono: init_last_flush,
                     flush_task: None,
+                    deferred: false,
                 }),
                 on_client_message: RwLock::new(None),
                 lifecycle: Mutex::new(ServerLifecycle {
@@ -1312,6 +1317,7 @@ impl LanCompanionServer {
                 handle.abort();
             }
             coal.pending_payload = None;
+            coal.deferred = false;
         }
 
         // Disconnect all WS clients immediately
@@ -1397,6 +1403,12 @@ impl LanCompanionServer {
     }
 
     pub fn stop_background(&self) {
+        // A skipped tick snapshot must not be "owed" to a later session.
+        self.inner
+            .coalescer
+            .lock()
+            .expect("coalescer lock poisoned")
+            .deferred = false;
         let (bg_stop_tx, bg_thread) = {
             let mut lc = self.inner.lifecycle.lock().expect("lifecycle lock poisoned");
             (lc.bg_stop_tx.take(), lc.bg_thread.take())
@@ -1436,6 +1448,60 @@ impl LanCompanionServer {
             .expect("coalescer lock poisoned")
             .latest_state
             .clone()
+    }
+
+    /// Cheap pre-check for per-tick producers: returns `true` when a snapshot built now would be
+    /// flushed immediately (running AND (`force` OR the min interval since the last flush elapsed)).
+    ///
+    /// When a non-forced call is skipped by the rate limit the server remembers it (`deferred`),
+    /// and [`Self::take_deferred_due`] later reports when the owner must emit a catch-up snapshot,
+    /// preserving trailing-edge delivery without building payloads that would be coalesced away.
+    pub fn wants_state(&self, force: bool) -> bool {
+        if !self.is_running() {
+            return false;
+        }
+        if force {
+            return true;
+        }
+        let mut coal = self.inner.coalescer.lock().expect("coalescer lock poisoned");
+        let elapsed = Instant::now().saturating_duration_since(coal.last_flush_mono);
+        if elapsed >= self.inner.min_broadcast_interval {
+            true
+        } else {
+            coal.deferred = true;
+            false
+        }
+    }
+
+    /// Returns `true` (and clears the flag) if a snapshot was skipped by [`Self::wants_state`]
+    /// and is still owed, regardless of the rate-limit window. Used when tracking is leaving the
+    /// active state (long sleeps) so the trailing snapshot is not delayed; sending slightly early
+    /// is acceptable there.
+    pub fn take_deferred_now(&self) -> bool {
+        if !self.is_running() {
+            return false;
+        }
+        let mut coal = self.inner.coalescer.lock().expect("coalescer lock poisoned");
+        std::mem::take(&mut coal.deferred)
+    }
+
+    /// Returns `true` (and clears the flag) when a snapshot was skipped by [`Self::wants_state`]
+    /// and the rate-limit window has since elapsed, i.e. the caller should now push the latest state.
+    pub fn take_deferred_due(&self) -> bool {
+        if !self.is_running() {
+            return false;
+        }
+        let mut coal = self.inner.coalescer.lock().expect("coalescer lock poisoned");
+        if !coal.deferred {
+            return false;
+        }
+        let elapsed = Instant::now().saturating_duration_since(coal.last_flush_mono);
+        if elapsed >= self.inner.min_broadcast_interval {
+            coal.deferred = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Thread-safely broadcasts live telemetry to all connected LAN companion clients
@@ -1481,6 +1547,7 @@ impl LanCompanionServer {
         let mut coal = self.inner.coalescer.lock().expect("coalescer lock poisoned");
         let elapsed = now.saturating_duration_since(coal.last_flush_mono);
         coal.latest_state = Some(stamped_val.clone());
+        coal.deferred = false;
 
         if force || elapsed >= min_interval {
             if let Some(handle) = coal.flush_task.take() {
@@ -3052,6 +3119,76 @@ mod tests {
 
         srv.stop_background();
         assert!(!srv.is_running());
+    }
+
+    #[test]
+    fn wants_state_gates_throttled_builds_and_reports_trailing_catch_up() {
+        let srv = LanCompanionServer::new(LanCompanionConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            advertised_host: Some("127.0.0.1".to_owned()),
+            max_hz: 20.0, // 50 ms window
+            ..Default::default()
+        });
+        // Not running: never build, never owe a catch-up.
+        assert!(!srv.wants_state(true));
+        assert!(!srv.wants_state(false));
+        assert!(!srv.take_deferred_due());
+
+        srv.start_in_background().expect("bg start");
+        // Fresh server: window already elapsed -> leading edge allowed.
+        assert!(srv.wants_state(false));
+        assert!(!srv.take_deferred_due());
+        assert!(srv.broadcast_state(json!({"lat": 1.0}), false));
+
+        // Inside the window: non-forced is gated, forced is not.
+        assert!(!srv.wants_state(false));
+        assert!(srv.wants_state(true));
+        // Skip was recorded, but not due yet.
+        assert!(!srv.take_deferred_due());
+
+        std::thread::sleep(Duration::from_millis(80));
+        // Window elapsed: trailing catch-up is owed exactly once.
+        assert!(srv.take_deferred_due());
+        assert!(!srv.take_deferred_due());
+        assert!(srv.wants_state(false));
+
+        // A real broadcast clears a pending deferral.
+        assert!(srv.broadcast_state(json!({"lat": 2.0}), true));
+        assert!(!srv.wants_state(false));
+        assert!(srv.broadcast_state(json!({"lat": 3.0}), true));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!srv.take_deferred_due());
+
+        srv.stop_background();
+        assert!(!srv.wants_state(false));
+    }
+
+    #[test]
+    fn deferred_now_ignores_window_and_stop_resets_deferral() {
+        let srv = LanCompanionServer::new(LanCompanionConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            advertised_host: Some("127.0.0.1".to_owned()),
+            max_hz: 1.0, // 1 s window: never elapses during the test
+            ..Default::default()
+        });
+        assert!(!srv.take_deferred_now());
+        srv.start_in_background().expect("bg start");
+        assert!(!srv.take_deferred_now());
+        assert!(srv.broadcast_state(json!({"lat": 1.0}), false));
+        assert!(!srv.wants_state(false));
+        // Window not elapsed: the timed flush is not due, the forced one is.
+        assert!(!srv.take_deferred_due());
+        assert!(srv.take_deferred_now());
+        assert!(!srv.take_deferred_now());
+
+        // stop_background clears a pending deferral.
+        assert!(!srv.wants_state(false));
+        srv.stop_background();
+        srv.start_in_background().expect("bg restart");
+        assert!(!srv.take_deferred_now());
+        srv.stop_background();
     }
 
     #[tokio::test]

@@ -338,6 +338,10 @@ impl<K: Eq + std::hash::Hash + Copy, V: Clone> LruMap<K, V> {
 
     fn get(&mut self, key: &K) -> Option<V> {
         let val = self.entries.get(key)?.clone();
+        // Already most-recently-used: remove + push_back would be a no-op (skips the O(n) scan).
+        if self.order.back() == Some(key) {
+            return Some(val);
+        }
         if let Some(pos) = self.order.iter().position(|k| k == key) {
             self.order.remove(pos);
         }
@@ -540,7 +544,8 @@ pub(crate) fn step_critically_damped_axis(
 // ---------------------------------------------------------------------------
 
 struct RadarShared {
-    scene: Option<RadarScene>,
+    /// Shared as `Arc` so the 60 Hz UI thread snapshots it with a refcount bump (no deep clone).
+    scene: Option<Arc<RadarScene>>,
     last_scene_at: Option<Instant>,
     edit_mode: bool,
     rel_rect: Option<[f64; 4]>,
@@ -549,6 +554,31 @@ struct RadarShared {
     capture_visible: bool,
     last_tile_gen: u64,
     last_icon_gen: u64,
+}
+
+/// Cached `query_monitor_bounds` result keyed on the game-rect center point (re-queried after
+/// [`MONITOR_BOUNDS_TTL`] or whenever the key changes).
+const MONITOR_BOUNDS_TTL: Duration = Duration::from_millis(250);
+
+/// `(game_center, queried_at, (left, top, right, bottom))`.
+type MonitorBoundsCache = ((i32, i32), Instant, (i32, i32, i32, i32));
+
+/// Per-frame working buffers kept in the UI state so the 60 Hz redraw does not re-allocate them.
+/// Lists store indices (not references) so they can outlive a single frame.
+#[derive(Default)]
+struct FrameScratch {
+    /// Visible non-highlighted primary waypoints: `(index into mdata.waypoints, sx, sy)`.
+    wps: Vec<(usize, f32, f32)>,
+    /// Visible target/anchor waypoints: `(index into mdata.waypoints, sx, sy, accent)`.
+    deferred_wps: Vec<(usize, f32, f32, [u8; 4])>,
+    /// Visible pins: `(index into scene.pins, sx, sy, same_floor, is_target)`.
+    pins: Vec<(usize, f32, f32, bool, bool)>,
+    /// Icons resolved under a single bank lock, laid out as `wps ++ deferred_wps ++ pins`.
+    icons: Vec<Option<Arc<Pixmap>>>,
+    /// Per-frame snapshot of the marker UI sprites (Arc clones only).
+    ui_sprites: HashMap<MarkerUiKind, Arc<Pixmap>>,
+    /// Card-sized scratch mask for parent-tile crops. Invariant between uses: all bytes zero.
+    sub_mask: Option<Mask>,
 }
 
 struct RadarUiState {
@@ -584,6 +614,8 @@ struct RadarUiState {
     /// background threads and zero Win32 HWND. Live `RadarMapController` keeps this `false`.
     sync_decode: bool,
     sync_decoded_any: AtomicBool,
+    scratch: FrameScratch,
+    monitor_bounds_cache: Option<MonitorBoundsCache>,
 }
 
 impl RadarUiState {
@@ -671,6 +703,13 @@ impl RadarUiState {
     }
 
     fn ensure_ui_sprites_queued(&self, icon_gen: u64) {
+        // Steady state: every sprite is already decoded -> one lock instead of one per sprite kind.
+        {
+            let b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
+            if MarkerUiKind::ALL.iter().all(|k| b.ui_sprites.contains_key(k)) {
+                return;
+            }
+        }
         for &kind in MarkerUiKind::ALL {
             if self.sync_decode {
                 let skip = {
@@ -815,10 +854,18 @@ impl RadarUiState {
         // Resolve target window rect (live direct drag/resize ALWAYS overrides persisted rel_rect).
         // Use full monitor bounds (`rcMonitor`) rather than `rcWork` so Borderless Fullscreen
         // players can drag/size the Radar all the way to the bottom edge over the UID watermark.
-        let bounds = query_monitor_bounds(
+        let bounds_key = (
             scene.game_rect.x + scene.game_rect.width / 2,
             scene.game_rect.y + scene.game_rect.height / 2,
         );
+        let bounds = match self.monitor_bounds_cache {
+            Some((key, at, cached)) if key == bounds_key && at.elapsed() < MONITOR_BOUNDS_TTL => cached,
+            _ => {
+                let fresh = query_monitor_bounds(bounds_key.0, bounds_key.1);
+                self.monitor_bounds_cache = Some((bounds_key, Instant::now(), fresh));
+                fresh
+            }
+        };
         let rect = if let Some(live) = self.live_interaction_rect {
             live
         } else {
@@ -1066,6 +1113,8 @@ impl RadarUiState {
         // 3. Draw North-Up HoYoLAB Color Tiles with zero-blank parent fallback.
         let maps_db = self.assets.maps_db();
         let mut tiles_to_prefetch: Vec<(i32, i32, i32)> = Vec::new();
+        // Reused card-sized crop mask (all-zero between uses); taken out so `&self` helpers still work.
+        let mut sub_mask_scratch = self.scratch.sub_mask.take();
         if let Some(mdata) = maps_db.map(scene.map_id)
             && let Some(ref d2) = mdata.detail_v2
             && !d2.map_version.trim().is_empty()
@@ -1129,28 +1178,29 @@ impl RadarUiState {
                                 let sx_scale = dst_tile_px / sub_w.max(1.0);
                                 let sy_scale = dst_tile_px / sub_h.max(1.0);
                                 // Crop sub-tile by clipping to the destination tile rect (tiny-skia).
-                                let mut sub_mask = Mask::new(w, h);
-                                if let Some(ref mut sm) = sub_mask
-                                    && let Some(tile_rect_path) =
-                                        build_rounded_rect_path(sx, sy, dst_tile_px + 0.6, dst_tile_px + 0.6, 0.0)
+                                // Reuses a scratch mask that is all-zero between uses; only the dirty
+                                // region of the tile rect is filled, multiplied by the card clip, and re-zeroed.
+                                if let Some(tile_rect_path) =
+                                    build_rounded_rect_path(sx, sy, dst_tile_px + 0.6, dst_tile_px + 0.6, 0.0)
                                 {
-                                    sm.fill_path(
-                                        &tile_rect_path,
-                                        FillRule::Winding,
-                                        false,
-                                        Transform::identity(),
-                                    );
-                                    if let Some(ref outer) = self.clip_mask {
-                                        for (m_px, o_px) in sm.data_mut().iter_mut().zip(outer.data().iter()) {
-                                            *m_px = ((*m_px as u16 * *o_px as u16) / 255) as u8;
-                                        }
+                                    if sub_mask_scratch
+                                        .as_ref()
+                                        .is_none_or(|m| m.width() != w || m.height() != h)
+                                    {
+                                        sub_mask_scratch = Mask::new(w, h);
                                     }
-                                    let tf = Transform::from_translate(-sub_x, -sub_y)
-                                        .post_scale(sx_scale, sy_scale)
-                                        .post_translate(sx, sy);
-                                    pm.draw_pixmap(0, 0, (*parent_pm).as_ref(), &paint, tf, Some(sm));
-                                    drew_parent = true;
+                                    if let Some(ref mut sm) = sub_mask_scratch {
+                                        let region =
+                                            fill_crop_mask(sm, &tile_rect_path, self.clip_mask.as_ref());
+                                        let tf = Transform::from_translate(-sub_x, -sub_y)
+                                            .post_scale(sx_scale, sy_scale)
+                                            .post_translate(sx, sy);
+                                        pm.draw_pixmap(0, 0, (*parent_pm).as_ref(), &paint, tf, Some(sm));
+                                        clear_mask_region(sm, region);
+                                        drew_parent = true;
+                                    }
                                 }
+
                                 break;
                             } else if pz == d2.min_zoom {
                                 self.queue_tile_decode(scene.map_id, pz, ptx, pty);
@@ -1183,6 +1233,7 @@ impl RadarUiState {
                 }
             }
         }
+        self.scratch.sub_mask = sub_mask_scratch;
         if !tiles_to_prefetch.is_empty() {
             self.assets
                 .prefetch_color_tiles_async(scene.map_id, &tiles_to_prefetch);
@@ -1347,18 +1398,22 @@ impl RadarUiState {
 
         // 6. Primary Teleports / Statues / Domains rendered with official HoYoLAB assets (subpixel, floor-aware).
         //    Highlights any waypoint targeted by the active Route (stop or suggested anchor teleport).
+        //    Pass 1 collects the visible draw lists (cheap screen cull first), pass 2 resolves every icon
+        //    under ONE bank lock, pass 3 draws in the original order (waypoints, highlighted waypoints, pins).
         let cur_icon_gen = self.assets.icon_generation();
         self.ensure_ui_sprites_queued(cur_icon_gen);
-        let ui_sprites = {
-            let b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
-            b.ui_sprites.clone()
-        };
+        let mut fs = std::mem::take(&mut self.scratch);
+        fs.wps.clear();
+        fs.deferred_wps.clear();
+        fs.pins.clear();
+        fs.icons.clear();
         let mut target_rendered = false;
         let mut anchor_rendered = false;
-        if let Some(mdata) = maps_db.map(scene.map_id) {
-            let mut deferred_wps: Vec<(&gh_core::multimap::WaypointEntry, f32, f32, bool, [u8; 4])> =
-                Vec::new();
-            for wp in &mdata.waypoints {
+        let target_wp_id = scene.target.as_ref().and_then(hint_waypoint_id);
+        let anchor_wp_id = scene.route_anchor.as_ref().and_then(hint_waypoint_id);
+        let mdata_opt = maps_db.map(scene.map_id);
+        if let Some(mdata) = mdata_opt {
+            for (wi, wp) in mdata.waypoints.iter().enumerate() {
                 if !wp.is_primary || wp.label_id <= 0 {
                     continue;
                 }
@@ -1366,13 +1421,19 @@ impl RadarUiState {
                 if sx < -28.0 || sx > wf + 28.0 || sy < -28.0 || sy > hf + 40.0 {
                     continue;
                 }
-                let matches_hint = |h: &RadarTargetHint| {
-                    h.id == wp.id.to_string()
+                let matches_hint = |h: &RadarTargetHint, hint_wp_id: Option<i64>| {
+                    hint_wp_id == Some(wp.id)
                         || ((wp.x_pos - h.lng).hypot(wp.y_pos - h.lat) <= 14.0
                             && (h.is_route_stop || h.is_locked))
                 };
-                let hit_target = scene.target.as_ref().is_some_and(matches_hint);
-                let hit_anchor = scene.route_anchor.as_ref().is_some_and(matches_hint);
+                let hit_target = scene
+                    .target
+                    .as_ref()
+                    .is_some_and(|h| matches_hint(h, target_wp_id));
+                let hit_anchor = scene
+                    .route_anchor
+                    .as_ref()
+                    .is_some_and(|h| matches_hint(h, anchor_wp_id));
                 if hit_target {
                     target_rendered = true;
                 }
@@ -1387,10 +1448,75 @@ impl RadarUiState {
                         .and_then(|t| t.accent)
                         .or_else(|| scene.route_anchor.as_ref().and_then(|a| a.accent))
                         .unwrap_or(DEFAULT_RADAR_ROUTE_COLOR);
-                    deferred_wps.push((wp, sx, sy, true, accent));
+                    fs.deferred_wps.push((wi, sx, sy, accent));
                     continue;
                 }
+                fs.wps.push((wi, sx, sy));
+            }
+        }
 
+        // 7. Pins from `/lan_pins` + active Route stops (Phương án A), filtered live by `excluded_ids`.
+        let player_fid_str = scene.floor_id.map(|f| f.to_string());
+        let target_id = scene.target.as_ref().map(|t| t.id.as_str());
+        let target_accent = scene
+            .target
+            .as_ref()
+            .and_then(|t| t.accent)
+            .unwrap_or(DEFAULT_RADAR_ROUTE_COLOR);
+        for (pi, pin) in scene.pins.iter().enumerate() {
+            if pin.marked {
+                continue;
+            }
+            // Cheap screen cull first; the `excluded_ids` hash lookup only runs for on-screen pins.
+            let (sx, sy) = world_to_radar_px(pin.lng, pin.lat, rx, ry, zoom, cx, cy);
+            if sx < -26.0 || sx > wf + 26.0 || sy < -26.0 || sy > hf + 42.0 {
+                continue;
+            }
+            if scene.excluded_ids.contains(&pin.id) {
+                continue;
+            }
+            let same_floor = is_pin_same_floor(pin, scene.is_underground, player_fid_str.as_deref());
+            let is_target = target_id == Some(pin.id.as_str());
+            if is_target {
+                target_rendered = true;
+            }
+            fs.pins.push((pi, sx, sy, same_floor, is_target));
+        }
+        // Back-to-front ordering: off-floor first, same-floor middle, active target last.
+        fs.pins
+            .sort_by_key(|&(_, _, _, same_floor, is_target)| (is_target as u8) * 2 + (same_floor as u8));
+
+        // Resolve every icon + snapshot UI sprites with a single bank lock (Arc clones only).
+        // Lookup order (waypoints, highlighted waypoints, pins) matches the old per-item order.
+        {
+            let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
+            fs.ui_sprites.clear();
+            fs.ui_sprites
+                .extend(b.ui_sprites.iter().map(|(k, v)| (*k, Arc::clone(v))));
+            if let Some(mdata) = mdata_opt {
+                for &(wi, ..) in &fs.wps {
+                    let icon = b.icons.get(&(scene.map_id, mdata.waypoints[wi].label_id));
+                    fs.icons.push(icon);
+                }
+                for &(wi, ..) in &fs.deferred_wps {
+                    let icon = b.icons.get(&(scene.map_id, mdata.waypoints[wi].label_id));
+                    fs.icons.push(icon);
+                }
+            }
+            for &(pi, ..) in &fs.pins {
+                let label_id = scene.pins[pi].label_id;
+                let icon = if label_id > 0 {
+                    b.icons.get(&(scene.map_id, label_id))
+                } else {
+                    None
+                };
+                fs.icons.push(icon);
+            }
+        }
+
+        if let Some(mdata) = mdata_opt {
+            for (k, &(wi, sx, sy)) in fs.wps.iter().enumerate() {
+                let wp = &mdata.waypoints[wi];
                 let wp_fid = wp.point_group.as_ref().and_then(|pg| pg.floor_id).filter(|&f| f != 0);
                 let wp_is_ug = wp.z_level != 0 || wp.icon_sign != 0 || wp_fid.is_some();
                 let wp_same_floor = if !scene.is_underground && !wp_is_ug {
@@ -1403,10 +1529,7 @@ impl RadarUiState {
                         _ => true,
                     }
                 };
-                let wp_icon = {
-                    let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
-                    b.icons.get(&(scene.map_id, wp.label_id))
-                };
+                let wp_icon = fs.icons[k].as_ref();
                 if wp_icon.is_none() {
                     self.queue_icon_decode(scene.map_id, wp.label_id, cur_icon_gen);
                 }
@@ -1423,8 +1546,8 @@ impl RadarUiState {
                     sx,
                     sy,
                     RADAR_WAYPOINT_SCALE,
-                    wp_icon.as_deref(),
-                    &ui_sprites,
+                    wp_icon.map(|a| a.as_ref()),
+                    &fs.ui_sprites,
                     false,
                     false,
                     eff_sign,
@@ -1433,13 +1556,12 @@ impl RadarUiState {
                     self.clip_mask.as_ref(),
                 );
             }
-            for (wp, sx, sy, _, accent) in deferred_wps {
+            let deferred_base = fs.wps.len();
+            for (j, &(wi, sx, sy, accent)) in fs.deferred_wps.iter().enumerate() {
+                let wp = &mdata.waypoints[wi];
                 let wp_fid = wp.point_group.as_ref().and_then(|pg| pg.floor_id).filter(|&f| f != 0);
                 let wp_is_ug = wp.z_level != 0 || wp.icon_sign != 0 || wp_fid.is_some();
-                let wp_icon = {
-                    let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
-                    b.icons.get(&(scene.map_id, wp.label_id))
-                };
+                let wp_icon = fs.icons[deferred_base + j].as_ref();
                 if wp_icon.is_none() {
                     self.queue_icon_decode(scene.map_id, wp.label_id, cur_icon_gen);
                 }
@@ -1464,8 +1586,8 @@ impl RadarUiState {
                     sx,
                     sy,
                     hi_scale,
-                    wp_icon.as_deref(),
-                    &ui_sprites,
+                    wp_icon.map(|a| a.as_ref()),
+                    &fs.ui_sprites,
                     true,
                     true,
                     eff_sign,
@@ -1476,52 +1598,18 @@ impl RadarUiState {
             }
         }
 
-        // 7. Pins from `/lan_pins` + active Route stops (Phương án A), filtered live by `excluded_ids`.
-        let player_fid_str = scene.floor_id.map(|f| f.to_string());
-        let target_id = scene.target.as_ref().map(|t| t.id.as_str());
-        let target_accent = scene
-            .target
-            .as_ref()
-            .and_then(|t| t.accent)
-            .unwrap_or(DEFAULT_RADAR_ROUTE_COLOR);
-        let mut visible_pins: Vec<(&RadarPin, f32, f32, bool, bool)> = Vec::new();
-
-        for pin in scene.pins.iter() {
-            if pin.marked || scene.excluded_ids.contains(&pin.id) {
-                continue;
-            }
-            let (sx, sy) = world_to_radar_px(pin.lng, pin.lat, rx, ry, zoom, cx, cy);
-            if sx < -26.0 || sx > wf + 26.0 || sy < -26.0 || sy > hf + 42.0 {
-                continue;
-            }
-            let same_floor = is_pin_same_floor(pin, scene.is_underground, player_fid_str.as_deref());
-            let is_target = target_id == Some(pin.id.as_str());
-            if is_target {
-                target_rendered = true;
-            }
-            visible_pins.push((pin, sx, sy, same_floor, is_target));
-        }
-        // Back-to-front ordering: off-floor first, same-floor middle, active target last.
-        visible_pins.sort_by_key(|(_, _, _, same_floor, is_target)| (*is_target as u8) * 2 + (*same_floor as u8));
-
-        for (pin, sx, sy, same_floor, is_target) in visible_pins {
+        let pins_base = fs.wps.len() + fs.deferred_wps.len();
+        for (k, &(pi, sx, sy, same_floor, is_target)) in fs.pins.iter().enumerate() {
+            let pin = &scene.pins[pi];
             let is_locked = is_target
                 && scene
                     .target
                     .as_ref()
                     .is_some_and(|t| t.is_locked || t.is_route_stop);
-            let icon_pm = if pin.label_id > 0 {
-                let cached = {
-                    let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
-                    b.icons.get(&(scene.map_id, pin.label_id))
-                };
-                if cached.is_none() {
-                    self.queue_icon_decode(scene.map_id, pin.label_id, cur_icon_gen);
-                }
-                cached
-            } else {
-                None
-            };
+            let icon_pm = fs.icons[pins_base + k].as_ref();
+            if pin.label_id > 0 && icon_pm.is_none() {
+                self.queue_icon_decode(scene.map_id, pin.label_id, cur_icon_gen);
+            }
             let eff_sign = if pin.icon_sign != 0 {
                 pin.icon_sign
             } else if pin.is_underground && pin.z_level == 0 {
@@ -1550,8 +1638,8 @@ impl RadarUiState {
                 sx,
                 sy,
                 scale,
-                icon_pm.as_deref(),
-                &ui_sprites,
+                icon_pm.map(|a| a.as_ref()),
+                &fs.ui_sprites,
                 is_target,
                 is_locked,
                 eff_sign,
@@ -1573,6 +1661,7 @@ impl RadarUiState {
                 pm.fill_path(&dot, &dp, FillRule::Winding, Transform::identity(), self.clip_mask.as_ref());
             }
         }
+        self.scratch = fs;
 
         // 7b. On-screen glowing beacon for non-pin route targets/anchors (e.g. walking waypoints or custom teleports).
         let draw_hint_beacon = |pm: &mut Pixmap, hint: &RadarTargetHint, radius: f32| {
@@ -2070,6 +2159,8 @@ impl RadarMapController {
             last_prefetch_ts: None,
             sync_decode: false,
             sync_decoded_any: AtomicBool::new(false),
+            scratch: FrameScratch::default(),
+            monitor_bounds_cache: None,
         };
         let _ = host.ensure_started(move || ui_state);
 
@@ -2090,7 +2181,7 @@ impl RadarMapController {
         {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             g.capture_visible = scene.capture_visible;
-            g.scene = Some(scene);
+            g.scene = Some(Arc::new(scene));
             g.last_scene_at = Some(Instant::now());
         }
         let _ = self.host.post_message(WM_APP_RADAR_UPDATE, 0, 0);
@@ -2261,6 +2352,8 @@ impl HeadlessRadarRenderer {
             last_prefetch_ts: None,
             sync_decode: true,
             sync_decoded_any: AtomicBool::new(false),
+            scratch: FrameScratch::default(),
+            monitor_bounds_cache: None,
         };
         Self { ui }
     }
@@ -2325,6 +2418,67 @@ impl HeadlessRadarRenderer {
 // ---------------------------------------------------------------------------
 // Pure Drawing & Matching Helpers
 // ---------------------------------------------------------------------------
+
+/// Waypoint id a hint refers to, but only when `h.id` is the canonical decimal form of that
+/// `i64` (exactly the strings for which the old `h.id == wp.id.to_string()` could be true).
+fn hint_waypoint_id(h: &RadarTargetHint) -> Option<i64> {
+    h.id.parse::<i64>().ok().filter(|v| v.to_string() == h.id)
+}
+
+/// Pixel region `(x0, y0, x1, y1)` (end-exclusive, clamped to `w × h`) that a non-AA fill of a
+/// path with `bounds` can possibly touch (padded by one pixel on every side).
+fn mask_dirty_region(bounds: tiny_skia::Rect, w: u32, h: u32) -> (usize, usize, usize, usize) {
+    let clamp = |v: f32, max: u32| (v as i64).clamp(0, i64::from(max)) as usize;
+    (
+        clamp(bounds.left().floor() - 1.0, w),
+        clamp(bounds.top().floor() - 1.0, h),
+        clamp(bounds.right().ceil() + 1.0, w),
+        clamp(bounds.bottom().ceil() + 1.0, h),
+    )
+}
+
+/// Fills `path` (non-AA) into the all-zero `scratch` mask and multiplies it by `outer`, touching only
+/// the dirty region. Result is byte-identical to `Mask::new` + `fill_path` + full-card multiply.
+/// Returns the dirty region that [`clear_mask_region`] must re-zero afterwards.
+fn fill_crop_mask(
+    scratch: &mut Mask,
+    path: &tiny_skia::Path,
+    outer: Option<&Mask>,
+) -> (usize, usize, usize, usize) {
+    scratch.fill_path(path, FillRule::Winding, false, Transform::identity());
+    let (mw, mh) = (scratch.width(), scratch.height());
+    let region = mask_dirty_region(path.bounds(), mw, mh);
+    if let Some(outer) = outer {
+        if outer.width() == mw && outer.height() == mh {
+            let (x0, y0, x1, y1) = region;
+            let stride = mw as usize;
+            let od = outer.data();
+            let sd = scratch.data_mut();
+            for row in y0..y1 {
+                let (a, b) = (row * stride + x0, row * stride + x1);
+                for (m_px, o_px) in sd[a..b].iter_mut().zip(od[a..b].iter()) {
+                    *m_px = ((*m_px as u16 * *o_px as u16) / 255) as u8;
+                }
+            }
+        } else {
+            for (m_px, o_px) in scratch.data_mut().iter_mut().zip(outer.data().iter()) {
+                *m_px = ((*m_px as u16 * *o_px as u16) / 255) as u8;
+            }
+            return (0, 0, mw as usize, mh as usize);
+        }
+    }
+    region
+}
+
+/// Re-zeroes `region` (see [`fill_crop_mask`]) so the scratch mask satisfies its all-zero invariant.
+fn clear_mask_region(mask: &mut Mask, region: (usize, usize, usize, usize)) {
+    let (x0, y0, x1, y1) = region;
+    let stride = mask.width() as usize;
+    let data = mask.data_mut();
+    for row in y0..y1 {
+        data[row * stride + x0..row * stride + x1].fill(0);
+    }
+}
 
 fn is_pin_same_floor(pin: &RadarPin, player_ug: bool, player_fid: Option<&str>) -> bool {
     if !player_ug && !pin.is_underground {
@@ -3206,5 +3360,77 @@ mod tests {
             opaque_pixels > (w * h / 2) as usize,
             "expected solid radar card interior, got only {opaque_pixels} opaque pixels"
         );
+    }
+
+    #[test]
+    fn hint_waypoint_id_matches_legacy_string_equality() {
+        let cases: [(&str, i64); 11] = [
+            ("123", 123),
+            ("-5", -5),
+            ("0", 0),
+            ("+5", 5),
+            ("007", 7),
+            ("-0", 0),
+            ("5 ", 5),
+            ("", 0),
+            ("abc", 1),
+            ("9223372036854775807", i64::MAX),
+            ("9223372036854775808", 0),
+        ];
+        for (id, wp_id) in cases {
+            let hint = RadarTargetHint {
+                id: id.to_owned(),
+                lat: 0.0,
+                lng: 0.0,
+                is_locked: false,
+                is_underground: false,
+                floor_id: None,
+                is_route_stop: false,
+                accent: None,
+            };
+            assert_eq!(
+                hint_waypoint_id(&hint) == Some(wp_id),
+                id == wp_id.to_string(),
+                "id {id:?} vs wp {wp_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn scratch_crop_mask_is_byte_identical_to_full_card_reference() {
+        let (w, h) = (97u32, 61u32);
+        let mut outer = Mask::new(w, h).unwrap();
+        let card = build_rounded_rect_path(2.0, 2.0, 93.0, 57.0, 12.0).unwrap();
+        outer.fill_path(&card, FillRule::Winding, true, Transform::identity());
+        let mut scratch = Mask::new(w, h).unwrap();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for i in 0..600 {
+            let x = (next() * 420.0 - 170.0) as f32;
+            let y = (next() * 360.0 - 170.0) as f32;
+            let size = (next() * 300.0) as f32 + 0.5;
+            let Some(path) = build_rounded_rect_path(x, y, size + 0.6, size + 0.6, 0.0) else {
+                continue;
+            };
+            let outer_opt = if i % 5 == 0 { None } else { Some(&outer) };
+
+            let mut reference = Mask::new(w, h).unwrap();
+            reference.fill_path(&path, FillRule::Winding, false, Transform::identity());
+            if let Some(o) = outer_opt {
+                for (m, o) in reference.data_mut().iter_mut().zip(o.data().iter()) {
+                    *m = ((*m as u16 * *o as u16) / 255) as u8;
+                }
+            }
+
+            let region = fill_crop_mask(&mut scratch, &path, outer_opt);
+            assert_eq!(scratch.data(), reference.data(), "rect #{i} ({x},{y},{size})");
+            clear_mask_region(&mut scratch, region);
+            assert!(scratch.data().iter().all(|&b| b == 0), "scratch not re-zeroed #{i}");
+        }
     }
 }

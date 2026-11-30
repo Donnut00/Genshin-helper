@@ -237,7 +237,16 @@ pub fn inner_cone_sector_profile(minimap_img: ArrayView3<'_, u8>) -> Option<Inne
     }
 
     let mut out = [[0u8; CONE_SECTOR_RAD_SAMPLES]; CONE_SECTOR_BINS];
-    let k_angle = (2.0 * std::f64::consts::PI) / CONE_SECTOR_BINS as f64;
+    // (sin, cos) per sector only depends on the sector index: compute once, same expressions.
+    static SECTOR_SIN_COS: OnceLock<[(f64, f64); CONE_SECTOR_BINS]> = OnceLock::new();
+    let sin_cos_tab = SECTOR_SIN_COS.get_or_init(|| {
+        let k_angle = (2.0 * std::f64::consts::PI) / CONE_SECTOR_BINS as f64;
+        let mut tab = [(0.0f64, 1.0f64); CONE_SECTOR_BINS];
+        for (sec, slot) in tab.iter_mut().enumerate() {
+            *slot = (sec as f64 * k_angle).sin_cos();
+        }
+        tab
+    });
     let contig;
     let s = if let Some(sl) = minimap_img.as_slice() {
         sl
@@ -247,8 +256,7 @@ pub fn inner_cone_sector_profile(minimap_img: ArrayView3<'_, u8>) -> Option<Inne
     };
     let row_stride = w * c;
 
-    for (sec, dst_ray) in out.iter_mut().enumerate() {
-        let (sin_p, cos_p) = (sec as f64 * k_angle).sin_cos();
+    for (dst_ray, &(sin_p, cos_p)) in out.iter_mut().zip(sin_cos_tab.iter()) {
         for (k, &rho) in rhos.iter().enumerate() {
             let ix = (cx + rho * cos_p).round().clamp(0.0, w_max) as usize;
             let iy = (cy + rho * sin_p).round().clamp(0.0, h_max) as usize;
@@ -1475,23 +1483,55 @@ fn extract_tail_jewel_prior(
     Some((nose_deg, strength))
 }
 
+/// Number of circular shifts accumulated simultaneously by [`arrow_polar_circular_correlate`].
+const ARROW_CORR_LANES: usize = 8;
+const _: () = assert!(ARROW_POLAR_BINS.is_multiple_of(ARROW_CORR_LANES));
+const _: () = assert!(ARROW_POLAR_BINS.is_power_of_two());
+
+/// `corr[shift] = sum_t sum_r obs[(t + shift) mod BINS][r] * tmpl[t][r]`.
+///
+/// Every shift keeps its own strictly sequential f32 accumulator (`t` outer, `r` inner), so the
+/// result is bit-identical to the naive per-shift loop; `ARROW_CORR_LANES` independent shifts are
+/// advanced together so the multiply-adds vectorize across shifts. `obs` is transposed to
+/// `[r][bin]` and wrapped once (`2 * BINS` entries) so the lanes of one `(t, r)` step are a
+/// contiguous slice with no modular indexing.
+fn arrow_polar_circular_correlate(
+    obs: &ArrowPolarTemplate,
+    tmpl: &ArrowPolarTemplate,
+) -> [f32; ARROW_POLAR_BINS] {
+    let mut ext = [[0.0f32; 2 * ARROW_POLAR_BINS]; ARROW_RAD_LEN];
+    for (i, o_row) in obs.iter().enumerate() {
+        for (r, &v) in o_row.iter().enumerate() {
+            ext[r][i] = v;
+            ext[r][i + ARROW_POLAR_BINS] = v;
+        }
+    }
+
+    let mut corr = [0.0f32; ARROW_POLAR_BINS];
+    for (block, out) in corr.as_chunks_mut::<ARROW_CORR_LANES>().0.iter_mut().enumerate() {
+        let base = block * ARROW_CORR_LANES;
+        let mut acc = [0.0f32; ARROW_CORR_LANES];
+        for (t, t_row) in tmpl.iter().enumerate() {
+            let start = t + base;
+            for (ext_r, &tv) in ext.iter().zip(t_row.iter()) {
+                let src = &ext_r[start..start + ARROW_CORR_LANES];
+                for (a, &o) in acc.iter_mut().zip(src.iter()) {
+                    *a += o * tv;
+                }
+            }
+        }
+        *out = acc;
+    }
+    corr
+}
+
 fn score_arrow_polar_template(
     obs: &ArrowPolarTemplate,
     tmpl: &ArrowPolarTemplate,
     conf_scale: f64,
     jewel_prior: Option<(f64, f64)>,
 ) -> Option<(f64, f64, f64)> {
-    let mut corr = [0.0f32; ARROW_POLAR_BINS];
-    for (shift, slot) in corr.iter_mut().enumerate() {
-        let mut acc = 0.0f32;
-        for (t, t_row) in tmpl.iter().enumerate() {
-            let o_row = &obs[(t + shift) & (ARROW_POLAR_BINS - 1)];
-            for r in 0..ARROW_RAD_LEN {
-                acc += o_row[r] * t_row[r];
-            }
-        }
-        *slot = acc;
-    }
+    let corr = arrow_polar_circular_correlate(obs, tmpl);
 
     let mut scored = [0.0f64; ARROW_POLAR_BINS];
     for (i, (&c, slot)) in corr.iter().zip(scored.iter_mut()).enumerate() {
@@ -2230,6 +2270,53 @@ mod tests {
     use crate::ops::morph::{
         draw_filled_circle_u8, draw_filled_convex_poly_u8, draw_filled_ellipse_sector_u8,
     };
+
+    fn arrow_corr_reference(
+        obs: &ArrowPolarTemplate,
+        tmpl: &ArrowPolarTemplate,
+    ) -> [f32; ARROW_POLAR_BINS] {
+        let mut corr = [0.0f32; ARROW_POLAR_BINS];
+        for (shift, slot) in corr.iter_mut().enumerate() {
+            let mut acc = 0.0f32;
+            for (t, t_row) in tmpl.iter().enumerate() {
+                let o_row = &obs[(t + shift) & (ARROW_POLAR_BINS - 1)];
+                for r in 0..ARROW_RAD_LEN {
+                    acc += o_row[r] * t_row[r];
+                }
+            }
+            *slot = acc;
+        }
+        corr
+    }
+
+    fn lcg_template(seed: u64) -> ArrowPolarTemplate {
+        let mut state = seed;
+        let mut t = [[0.0f32; ARROW_RAD_LEN]; ARROW_POLAR_BINS];
+        for row in t.iter_mut() {
+            for v in row.iter_mut() {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                // Mixed magnitudes/signs so f32 rounding differs under any reassociation.
+                let u = ((state >> 40) as f32) / (1u64 << 24) as f32;
+                *v = (u - 0.5) * if (state >> 33) & 7 == 0 { 400.0 } else { 1.7 };
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn arrow_polar_circular_correlate_matches_reference_bitwise() {
+        for seed in [1u64, 7, 0xdead_beef, 123_456_789] {
+            let obs = lcg_template(seed);
+            let tmpl = lcg_template(seed ^ 0x9e37_79b9);
+            let fast = arrow_polar_circular_correlate(&obs, &tmpl);
+            let slow = arrow_corr_reference(&obs, &tmpl);
+            for (i, (a, b)) in fast.iter().zip(slow.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "seed {seed} shift {i}: {a} vs {b}");
+            }
+        }
+    }
 
     fn make_synthetic_cone_bgr(size: usize, heading_cw_deg: f64, alpha_blend: f64) -> Array3<u8> {
         let mut base = Array3::<u8>::zeros((size, size, 3));

@@ -302,6 +302,41 @@ pub fn read_config_file_stamp(path: &std::path::Path) -> Option<(SystemTime, u64
     Some((mtime, meta.len()))
 }
 
+/// Process-wide generation of the live [`AppConfig`]; bumped by every [`ConfigWriteGuard`] drop so
+/// hot loops can cache a cloned snapshot and re-clone only after a write. Any bump (even from
+/// another `AppState`, e.g. in tests) merely forces a spurious re-clone, never a stale read.
+static CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Current config generation (see [`ConfigWriteGuard`]). Load this *before* cloning the config.
+pub fn config_generation() -> u64 {
+    CONFIG_GENERATION.load(Ordering::Acquire)
+}
+
+/// Write guard for `AppState::config` that bumps [`config_generation`] on drop while the write lock
+/// is still held. All in-tree config writers must go through [`AppState::write_config`].
+pub struct ConfigWriteGuard<'a>(std::sync::RwLockWriteGuard<'a, AppConfig>);
+
+impl std::ops::Deref for ConfigWriteGuard<'_> {
+    type Target = AppConfig;
+    fn deref(&self) -> &AppConfig {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ConfigWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut AppConfig {
+        &mut self.0
+    }
+}
+
+impl Drop for ConfigWriteGuard<'_> {
+    fn drop(&mut self) {
+        // Runs before the inner guard (field) is released, so readers that observe the new
+        // generation are guaranteed to see the mutated config.
+        CONFIG_GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     pub config_path: PathBuf,
@@ -358,6 +393,12 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Acquires the config write lock; dropping the guard bumps [`config_generation`].
+    /// Do not write `self.config` directly: cached snapshots (tracking loop) would go stale.
+    pub fn write_config(&self) -> ConfigWriteGuard<'_> {
+        ConfigWriteGuard(self.config.write().expect("config lock poisoned"))
+    }
+
     pub fn record_session_event_with<F>(&self, kind: &str, build_fields: F)
     where
         F: FnOnce() -> Value,
@@ -467,7 +508,7 @@ impl AppState {
             return false;
         };
         if let Some(enabled) = obj.get("nav_hud_enabled").and_then(Value::as_bool) {
-            let mut cfg = self.config.write().expect("config lock poisoned");
+            let mut cfg = self.write_config();
             cfg.nav_hud_enabled = enabled;
         }
         let mut applied_nav = false;
@@ -583,7 +624,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (cfg_clone, out) = {
-            let mut cfg = self.config.write().expect("config lock poisoned");
+            let mut cfg = self.write_config();
             let out = mutator(&mut cfg);
             (cfg.clone(), out)
         };
@@ -704,6 +745,35 @@ impl AppState {
         }
         let payload = self.build_lan_state_payload();
         self.lan_companion.broadcast_state(payload, force);
+    }
+
+    /// Per-tick (60 Hz) variant of `push_lan_snapshot(false)`: skips building the payload when the
+    /// LAN coalescer would only park it for the trailing flush. Skipped snapshots are remembered and
+    /// delivered by [`Self::flush_deferred_lan_snapshot`].
+    pub fn push_lan_snapshot_tick(&self) {
+        if !self.lan_companion.wants_state(false) {
+            return;
+        }
+        let payload = self.build_lan_state_payload();
+        self.lan_companion.broadcast_state(payload, false);
+    }
+
+    /// Emits the trailing-edge snapshot owed by [`Self::push_lan_snapshot_tick`] once the LAN
+    /// rate-limit window has elapsed (cheap no-op otherwise).
+    pub fn flush_deferred_lan_snapshot(&self) {
+        if self.lan_companion.take_deferred_due() {
+            let payload = self.build_lan_state_payload();
+            self.lan_companion.broadcast_state(payload, true);
+        }
+    }
+
+    /// Like [`Self::flush_deferred_lan_snapshot`] but ignores the rate-limit window. Call before
+    /// the tracking loop enters a long sleep / standby so the trailing snapshot isn't delayed.
+    pub fn flush_deferred_lan_snapshot_now(&self) {
+        if self.lan_companion.take_deferred_now() {
+            let payload = self.build_lan_state_payload();
+            self.lan_companion.broadcast_state(payload, true);
+        }
     }
 
     pub fn handle_lan_client_message(&self, msg: Value) {
@@ -1745,7 +1815,7 @@ impl AppState {
 
         if !applied.is_empty() {
             let cfg_clone = {
-                let mut cfg = self.config.write().expect("config lock poisoned");
+                let mut cfg = self.write_config();
                 for (act, norm) in &applied {
                     set_hotkey_field(&mut cfg, act, norm);
                 }
@@ -2980,6 +3050,7 @@ impl AppState {
                 Arc::new(legs_out)
             }
         };
+
         let layout_hk = self.hotkey_mgr.get_display_name("nav_layout");
         let edit_hint = t("radar.edit.hint", &[("hotkey", &layout_hk)]);
 

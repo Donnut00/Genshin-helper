@@ -214,19 +214,15 @@ fn tonemap_finite_scrgb_to_srgb_u8(
     lut[idx.min(SRGB_LUT_LAST)]
 }
 
-/// Convert a row-strided `RGBA16F` scRGB buffer into tightly packed `Bgra8` (`A = 255`).
+/// Validates geometry/source length shared by the `Vec` and slice tonemap entry points.
 ///
-/// Validates `row_pitch_bytes >= width * 8` and ensures `rgba16f_bytes` contains all rows
-/// (`(height - 1) * row_pitch_bytes + width * 8` bytes when `height > 0`). Reuses `out_bgra`
-/// capacity across frames to avoid per-frame allocations.
-pub fn tonemap_rgba16f_to_bgra8(
+/// Returns `Ok(None)` for empty frames, otherwise `Ok(Some(dst_total_bytes))` (`width * height * 4`).
+fn validate_tonemap_input(
     rgba16f_bytes: &[u8],
     width: u32,
     height: u32,
     row_pitch_bytes: usize,
-    sdr_white_nits: f32,
-    out_bgra: &mut Vec<u8>,
-) -> Result<(), String> {
+) -> Result<Option<usize>, String> {
     let width_usize = width as usize;
     let height_usize = height as usize;
 
@@ -247,8 +243,7 @@ pub fn tonemap_rgba16f_to_bgra8(
         .ok_or_else(|| format!("BGRA8 buffer size overflow for {width}x{height}"))?;
 
     if width_usize == 0 || height_usize == 0 {
-        out_bgra.clear();
-        return Ok(());
+        return Ok(None);
     }
 
     let required_src_bytes = (height_usize - 1)
@@ -267,12 +262,26 @@ pub fn tonemap_rgba16f_to_bgra8(
             row_pitch_bytes
         ));
     }
+    Ok(Some(dst_total_bytes))
+}
+
+/// Inner tonemap loop; `out_bgra.len()` must equal `width * height * 4` (pre-validated).
+fn tonemap_rows_into(
+    rgba16f_bytes: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch_bytes: usize,
+    sdr_white_nits: f32,
+    out_bgra: &mut [u8],
+) {
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let min_row_bytes = width_usize * 8;
+    let dst_row_bytes = width_usize * 4;
 
     let inv_sdr_scale = DEFAULT_SDR_WHITE_LEVEL_NITS / sanitize_sdr_white_nits(sdr_white_nits);
     let f16 = f16_lut();
     let srgb = srgb_lut();
-
-    out_bgra.resize(dst_total_bytes, 0);
 
     for y in 0..height_usize {
         let src_offset = y * row_pitch_bytes;
@@ -297,7 +306,68 @@ pub fn tonemap_rgba16f_to_bgra8(
             *dst_px = [b, g, r, 255];
         }
     }
+}
 
+/// Convert a row-strided `RGBA16F` scRGB buffer into tightly packed `Bgra8` (`A = 255`).
+///
+/// Validates `row_pitch_bytes >= width * 8` and ensures `rgba16f_bytes` contains all rows
+/// (`(height - 1) * row_pitch_bytes + width * 8` bytes when `height > 0`). Reuses `out_bgra`
+/// capacity across frames to avoid per-frame allocations.
+pub fn tonemap_rgba16f_to_bgra8(
+    rgba16f_bytes: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch_bytes: usize,
+    sdr_white_nits: f32,
+    out_bgra: &mut Vec<u8>,
+) -> Result<(), String> {
+    let Some(dst_total_bytes) =
+        validate_tonemap_input(rgba16f_bytes, width, height, row_pitch_bytes)?
+    else {
+        out_bgra.clear();
+        return Ok(());
+    };
+    out_bgra.resize(dst_total_bytes, 0);
+    tonemap_rows_into(
+        rgba16f_bytes,
+        width,
+        height,
+        row_pitch_bytes,
+        sdr_white_nits,
+        out_bgra,
+    );
+    Ok(())
+}
+
+/// Slice-target variant of [`tonemap_rgba16f_to_bgra8`]: writes tightly packed `Bgra8` directly
+/// into `out_bgra`, which must be exactly `width * height * 4` bytes (no resize / extra copy).
+pub fn tonemap_rgba16f_to_bgra8_into(
+    rgba16f_bytes: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch_bytes: usize,
+    sdr_white_nits: f32,
+    out_bgra: &mut [u8],
+) -> Result<(), String> {
+    let expected = validate_tonemap_input(rgba16f_bytes, width, height, row_pitch_bytes)?
+        .unwrap_or(0);
+    if out_bgra.len() != expected {
+        return Err(format!(
+            "BGRA8 output slice length {} != expected {expected} for {width}x{height}",
+            out_bgra.len()
+        ));
+    }
+    if expected == 0 {
+        return Ok(());
+    }
+    tonemap_rows_into(
+        rgba16f_bytes,
+        width,
+        height,
+        row_pitch_bytes,
+        sdr_white_nits,
+        out_bgra,
+    );
     Ok(())
 }
 
@@ -680,5 +750,22 @@ mod tests {
 
         // Error: completely empty buffer for non-empty dimensions
         assert!(tonemap_rgba16f_frame(&[], 2, 2, 16, 80.0).is_err());
+    }
+
+    #[test]
+    fn slice_variant_matches_vec_variant_bit_exact() {
+        let (w, h) = (5u32, 3u32);
+        let row_pitch = (w as usize) * 8 + 16;
+        let mut src = vec![0u8; row_pitch * h as usize];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37) ^ (i >> 3)) as u8;
+        }
+        let mut via_vec = Vec::new();
+        tonemap_rgba16f_to_bgra8(&src, w, h, row_pitch, 203.0, &mut via_vec).unwrap();
+        let mut via_slice = vec![0xEEu8; (w * h * 4) as usize];
+        tonemap_rgba16f_to_bgra8_into(&src, w, h, row_pitch, 203.0, &mut via_slice).unwrap();
+        assert_eq!(via_vec, via_slice);
+        let mut wrong = vec![0u8; 3];
+        assert!(tonemap_rgba16f_to_bgra8_into(&src, w, h, row_pitch, 203.0, &mut wrong).is_err());
     }
 }

@@ -11,13 +11,14 @@
 
 use crate::hdr_tonemap::{
     DEFAULT_SDR_WHITE_LEVEL_NITS, sdr_white_level_from_windows_raw, tonemap_rgba16f_to_bgra8,
+    tonemap_rgba16f_to_bgra8_into,
 };
 use gh_core::frame::{FrameBuf, PixelFormat};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -720,22 +721,31 @@ impl WgcHdrMonitorSession {
         let src_bytes =
             unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_src_bytes) };
 
-        tonemap_rgba16f_to_bgra8(
-            src_bytes,
-            rw,
-            rh,
-            row_pitch,
-            sdr_white_nits,
-            &mut self.tonemap_bgra,
-        )
-        .ok()?;
-        drop(_unmap_guard);
-
         if bgra {
+            // Tonemap straight into the output buffer (no scratch + memcpy).
             let mut out = FrameBuf::new_zeroed(rw, rh, PixelFormat::Bgra8);
-            out.data.copy_from_slice(&self.tonemap_bgra);
+            tonemap_rgba16f_to_bgra8_into(
+                src_bytes,
+                rw,
+                rh,
+                row_pitch,
+                sdr_white_nits,
+                &mut out.data,
+            )
+            .ok()?;
+            drop(_unmap_guard);
             Some(out)
         } else {
+            tonemap_rgba16f_to_bgra8(
+                src_bytes,
+                rw,
+                rh,
+                row_pitch,
+                sdr_white_nits,
+                &mut self.tonemap_bgra,
+            )
+            .ok()?;
+            drop(_unmap_guard);
             let mut out = FrameBuf::new_zeroed(rw, rh, PixelFormat::Bgr8);
             for (src_px, dst_px) in self
                 .tonemap_bgra
@@ -773,11 +783,16 @@ impl Drop for WgcHdrMonitorSession {
 struct WgcMonitorEntry {
     session: Option<WgcHdrMonitorSession>,
     retry_after: Option<Instant>,
+    /// Set by [`WgcHdrManager::close`] so a capture racing with `close()` never reopens a session
+    /// on an entry that has already been removed from the manager map.
+    retired: bool,
 }
 
 /// Manages lazy per-monitor WGC HDR capture sessions with automatic GDI fallback cooldown.
 pub struct WgcHdrManager {
-    entries: Mutex<HashMap<isize, WgcMonitorEntry>>,
+    /// Map lock is held only to fetch/insert the per-monitor entry; each capture serializes on
+    /// its own entry mutex so different monitors never block each other.
+    entries: Mutex<HashMap<isize, Arc<Mutex<WgcMonitorEntry>>>>,
 }
 
 impl Default for WgcHdrManager {
@@ -809,13 +824,20 @@ impl WgcHdrManager {
         let rw = u32::try_from(width).ok()?;
         let rh = u32::try_from(height).ok()?;
 
-        let mut map = self.entries.lock().ok()?;
-        let entry = map
-            .entry(info.hmonitor)
-            .or_insert_with(|| WgcMonitorEntry {
-                session: None,
-                retry_after: None,
-            });
+        let entry_arc = {
+            let mut map = self.entries.lock().ok()?;
+            Arc::clone(map.entry(info.hmonitor).or_insert_with(|| {
+                Arc::new(Mutex::new(WgcMonitorEntry {
+                    session: None,
+                    retry_after: None,
+                    retired: false,
+                }))
+            }))
+        };
+        let mut entry = entry_arc.lock().ok()?;
+        if entry.retired {
+            return None;
+        }
         if entry.session.is_none() {
             if entry
                 .retry_after
@@ -851,13 +873,33 @@ impl WgcHdrManager {
         None
     }
 
+    /// Tears down every monitor session. The manager stays reusable: a capture issued *after*
+    /// `close()` returns may lazily reopen a fresh session (callers such as
+    /// `ScreenCapturer::close` / `release_*` rely on this).
+    ///
+    /// Race safety: entries are retired while the map lock is still held (lock order is always
+    /// map -> entry; `try_capture_hdr_region` releases the map lock before taking an entry lock,
+    /// so this cannot deadlock). A capture that already fetched an entry `Arc` before the drain
+    /// observes `retired` and bails out instead of reopening a session no one would tear down;
+    /// a capture arriving after the drain inserts a fresh entry owned by the live map.
+    /// Session teardown itself happens after the map lock is released.
     pub fn close(&self) {
-        if let Ok(mut map) = self.entries.lock() {
-            for (_, mut entry) in map.drain() {
-                if let Some(mut sess) = entry.session.take() {
-                    sess.close();
+        let mut sessions: Vec<WgcHdrMonitorSession> = Vec::new();
+        {
+            let Ok(mut map) = self.entries.lock() else {
+                return;
+            };
+            for (_, entry_arc) in map.drain() {
+                if let Ok(mut entry) = entry_arc.lock() {
+                    entry.retired = true;
+                    if let Some(sess) = entry.session.take() {
+                        sessions.push(sess);
+                    }
                 }
             }
+        }
+        for mut sess in sessions {
+            sess.close();
         }
     }
 }

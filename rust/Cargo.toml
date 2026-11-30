@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "5.8.4"
+version = "5.8.5"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -85,8 +85,10 @@ panic = "unwind"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 16
+# Shipped binaries: whole-program LTO + single codegen unit for maximum inlining/vectorization
+# across the per-frame CV/HUD kernels (build-time cost only; float semantics unchanged).
+lto = "fat"
+codegen-units = 1
 strip = "symbols"
 debug = false
 panic = "abort"

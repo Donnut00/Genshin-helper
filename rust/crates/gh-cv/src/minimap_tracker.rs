@@ -719,6 +719,50 @@ fn std_f64_u8(vals: &[u8]) -> f64 {
     (s2 as f64 / n - m * m).max(0.0).sqrt()
 }
 
+/// Integer `(sum, sum_of_squares, count)` over the first `take` channels of every `step`-th pixel
+/// of every `step`-th row. Integer sums are order independent, so the result equals what
+/// `mean_f64_u8` / `std_f64_u8` would see on the collected sample vector.
+fn strided_u8_sums(
+    data: &[u8],
+    stride: usize,
+    w: usize,
+    h: usize,
+    ch: usize,
+    take: usize,
+    step: usize,
+) -> (u64, u64, usize) {
+    let (mut s, mut s2, mut n) = (0u64, 0u64, 0usize);
+    for y in (0..h).step_by(step) {
+        let row = &data[y * stride..];
+        for x in (0..w).step_by(step) {
+            for &v in &row[x * ch..x * ch + take] {
+                let x = v as u64;
+                s += x;
+                s2 += x * x;
+            }
+            n += take;
+        }
+    }
+    (s, s2, n)
+}
+
+/// `(mean, std)` from integer sums with exactly the expressions of `mean_f64_u8` / `std_f64_u8`.
+fn mean_std_from_sums(s: u64, s2: u64, n: usize) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let nf = n as f64;
+    let mean = s as f64 / nf;
+    let std = (s2 as f64 / nf - mean * mean).max(0.0).sqrt();
+    (mean, std)
+}
+
+/// `true` when the heading-only fast path should proceed (not blank / not a flash).
+fn headings_gate_passes(s: u64, s2: u64, n: usize) -> bool {
+    let (mean, std) = mean_std_from_sums(s, s2, n);
+    !(std < 8.0 || !(20.0..=240.0).contains(&mean))
+}
+
 fn std_f64_f32(vals: &[f32]) -> f64 {
     if vals.is_empty() {
         return 0.0;
@@ -5476,8 +5520,20 @@ impl HybridMinimapTracker {
         {
             return None;
         }
+        // Cheap blank/flash gate straight from the source bytes (same samples as the BGR array
+        // would give: the first three channels of every 6th pixel of every 6th row) so rejected
+        // frames never pay for the full frame copy.
+        let (w, h) = (view.width as usize, view.height as usize);
+        let ch = view.format.channels();
+        if view.stride < w * ch || view.data.len() < (h - 1) * view.stride + w * ch {
+            return None;
+        }
+        let (s, s2, n) = strided_u8_sums(view.data, view.stride, w, h, ch, 3, 6);
+        if !headings_gate_passes(s, s2, n) {
+            return None;
+        }
         let arr = frame_view_to_bgr_preserving_alpha(view)?;
-        self.step_headings_only_array3(Some(arr.view()), now)
+        self.step_headings_only_gated(arr.view(), now)
     }
 
     pub fn step_headings_only_array3(
@@ -5496,19 +5552,34 @@ impl HybridMinimapTracker {
         {
             return None;
         }
-        let mut samples = Vec::with_capacity(((h / 6) + 1) * ((w / 6) + 1) * 3);
-        for y in (0..h).step_by(6) {
-            for x in (0..w).step_by(6) {
-                samples.push(arr[[y, x, 0]]);
-                samples.push(arr[[y, x, 1]]);
-                samples.push(arr[[y, x, 2]]);
+        let (s, s2, n) = if let Some(sl) = arr.as_slice() {
+            strided_u8_sums(sl, w * c, w, h, c, 3, 6)
+        } else {
+            let (mut s, mut s2, mut n) = (0u64, 0u64, 0usize);
+            for y in (0..h).step_by(6) {
+                for x in (0..w).step_by(6) {
+                    for k in 0..3 {
+                        let v = arr[[y, x, k]] as u64;
+                        s += v;
+                        s2 += v * v;
+                        n += 1;
+                    }
+                }
             }
-        }
-        let mean = mean_f64_u8(&samples);
-        let std = std_f64_u8(&samples);
-        if std < 8.0 || !(20.0..=240.0).contains(&mean) {
+            (s, s2, n)
+        };
+        if !headings_gate_passes(s, s2, n) {
             return None;
         }
+        self.step_headings_only_gated(arr, now)
+    }
+
+    /// Post-gate part of the heading-only fast path (`arr` is BGR/BGRA, `h, w > 0`).
+    fn step_headings_only_gated(
+        &mut self,
+        arr: ArrayView3<'_, u8>,
+        now: Option<f64>,
+    ) -> Option<MinimapPose> {
         let ts = self.resolve_timestamp(now);
         self.last_timestamp = ts;
         self.update_headings_from_color(Some(arr), f64::INFINITY, f64::INFINITY, f64::INFINITY, ts);
@@ -6648,25 +6719,24 @@ fn crop_frame_view_gray(
     let cw = x1 - x0;
     let ch_h = y1 - y0;
     let mut out = Array2::<u8>::zeros((ch_h, cw));
-    for dy in 0..ch_h {
-        let row = &view.data[(y0 + dy) * view.stride..];
-        match view.format {
+    let dst = out.as_slice_mut()?;
+    let fmt = view.format;
+    for (dy, dst_row) in dst.chunks_exact_mut(cw).enumerate() {
+        let base = (y0 + dy) * view.stride;
+        match fmt {
             PixelFormat::Gray8 => {
-                out.row_mut(dy)
-                    .as_slice_mut()
-                    .unwrap()
-                    .copy_from_slice(&row[x0..x1]);
+                dst_row.copy_from_slice(&view.data[base + x0..base + x1]);
             }
             PixelFormat::Bgr8 | PixelFormat::Bgra8 => {
-                for dx in 0..cw {
-                    let off = (x0 + dx) * ch;
-                    out[[dy, dx]] = bgr_px_to_gray(row[off], row[off + 1], row[off + 2]);
+                let src = &view.data[base + x0 * ch..base + x1 * ch];
+                for (d, px) in dst_row.iter_mut().zip(src.chunks_exact(ch)) {
+                    *d = bgr_px_to_gray(px[0], px[1], px[2]);
                 }
             }
             PixelFormat::Rgba8 => {
-                for dx in 0..cw {
-                    let off = (x0 + dx) * 4;
-                    out[[dy, dx]] = bgr_px_to_gray(row[off + 2], row[off + 1], row[off]);
+                let src = &view.data[base + x0 * 4..base + x1 * 4];
+                for (d, px) in dst_row.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
+                    *d = bgr_px_to_gray(px[2], px[1], px[0]);
                 }
             }
         }
@@ -6700,23 +6770,53 @@ fn crop_frame_view_gray_and_bgr(
     let out_c = if ch == 4 { 4 } else { 3 };
     let mut bgr = Array3::<u8>::zeros((ch_h, cw, out_c));
     let mut gray = Array2::<u8>::zeros((ch_h, cw));
+    let (Some(bgr_s), Some(gray_s)) = (bgr.as_slice_mut(), gray.as_slice_mut()) else {
+        return (None, None);
+    };
+    let fmt = view.format;
     for dy in 0..ch_h {
-        let row = &view.data[(y0 + dy) * view.stride..];
-        for dx in 0..cw {
-            let off = (x0 + dx) * ch;
-            let (b, g, r, a) = match view.format {
-                PixelFormat::Bgr8 => (row[off], row[off + 1], row[off + 2], 255),
-                PixelFormat::Bgra8 => (row[off], row[off + 1], row[off + 2], row[off + 3]),
-                PixelFormat::Rgba8 => (row[off + 2], row[off + 1], row[off], row[off + 3]),
-                PixelFormat::Gray8 => unreachable!(),
-            };
-            bgr[[dy, dx, 0]] = b;
-            bgr[[dy, dx, 1]] = g;
-            bgr[[dy, dx, 2]] = r;
-            if out_c == 4 {
-                bgr[[dy, dx, 3]] = a;
+        let base = (y0 + dy) * view.stride + x0 * ch;
+        let src = &view.data[base..base + cw * ch];
+        let bgr_row = &mut bgr_s[dy * cw * out_c..(dy + 1) * cw * out_c];
+        let gray_row = &mut gray_s[dy * cw..(dy + 1) * cw];
+        match fmt {
+            PixelFormat::Bgr8 => {
+                for ((px, d), g) in src
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(bgr_row.as_chunks_mut::<3>().0.iter_mut())
+                    .zip(gray_row.iter_mut())
+                {
+                    *d = *px;
+                    *g = bgr_px_to_gray(px[0], px[1], px[2]);
+                }
             }
-            gray[[dy, dx]] = bgr_px_to_gray(b, g, r);
+            PixelFormat::Bgra8 => {
+                for ((px, d), g) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(bgr_row.as_chunks_mut::<4>().0.iter_mut())
+                    .zip(gray_row.iter_mut())
+                {
+                    *d = *px;
+                    *g = bgr_px_to_gray(px[0], px[1], px[2]);
+                }
+            }
+            PixelFormat::Rgba8 => {
+                for ((px, d), g) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(bgr_row.as_chunks_mut::<4>().0.iter_mut())
+                    .zip(gray_row.iter_mut())
+                {
+                    *d = [px[2], px[1], px[0], px[3]];
+                    *g = bgr_px_to_gray(px[2], px[1], px[0]);
+                }
+            }
+            PixelFormat::Gray8 => unreachable!(),
         }
     }
     (Some(gray), Some(bgr))
@@ -6724,14 +6824,16 @@ fn crop_frame_view_gray_and_bgr(
 
 fn is_strided_blank_or_flash_gray(gray: ArrayView2<'_, u8>) -> bool {
     let (h, w) = gray.dim();
-    let mut vals = Vec::with_capacity(((h / 4) + 1) * ((w / 4) + 1));
+    let (mut s, mut s2, mut n) = (0u64, 0u64, 0usize);
     for y in (0..h).step_by(4) {
         for x in (0..w).step_by(4) {
-            vals.push(gray[[y, x]]);
+            let v = gray[[y, x]] as u64;
+            s += v;
+            s2 += v * v;
+            n += 1;
         }
     }
-    let std = std_f64_u8(&vals);
-    let mean = mean_f64_u8(&vals);
+    let (mean, std) = mean_std_from_sums(s, s2, n);
     std < 12.0 || !(22.0..=238.0).contains(&mean)
 }
 
@@ -6743,17 +6845,8 @@ fn is_strided_blank_or_flash_frame(view: FrameView<'_>) -> bool {
     {
         return false;
     }
-    let mut vals = Vec::with_capacity(((h / 4) + 1) * ((w / 4) + 1) * ch);
-    for y in (0..h).step_by(4) {
-        let row = &view.data[y * view.stride..];
-        for x in (0..w).step_by(4) {
-            for c in 0..ch {
-                vals.push(row[x * ch + c]);
-            }
-        }
-    }
-    let std = std_f64_u8(&vals);
-    let mean = mean_f64_u8(&vals);
+    let (s, s2, n) = strided_u8_sums(view.data, view.stride, w, h, ch, ch, 4);
+    let (mean, std) = mean_std_from_sums(s, s2, n);
     std < 12.0 || !(22.0..=238.0).contains(&mean)
 }
 
@@ -7148,6 +7241,123 @@ mod tests {
     use gh_core::frame::FrameBuf;
     use std::collections::BTreeMap;
     use std::path::Path;
+
+    fn lcg_bytes(n: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (s >> 56) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn crop_and_blank_gate_helpers_match_per_pixel_reference() {
+        for fmt in [
+            PixelFormat::Gray8,
+            PixelFormat::Bgr8,
+            PixelFormat::Bgra8,
+            PixelFormat::Rgba8,
+        ] {
+            let ch = fmt.channels();
+            let (w, h) = (37usize, 29usize);
+            let stride = w * ch + 5;
+            let data = lcg_bytes(h * stride, 17 + ch as u64);
+            let view = FrameView {
+                width: w as u32,
+                height: h as u32,
+                stride,
+                format: fmt,
+                data: &data,
+            };
+            let px = |x: usize, y: usize| -> (u8, u8, u8, u8) {
+                let o = y * stride + x * ch;
+                match fmt {
+                    PixelFormat::Gray8 => (data[o], data[o], data[o], 255),
+                    PixelFormat::Bgr8 => (data[o], data[o + 1], data[o + 2], 255),
+                    PixelFormat::Bgra8 => (data[o], data[o + 1], data[o + 2], data[o + 3]),
+                    PixelFormat::Rgba8 => (data[o + 2], data[o + 1], data[o], data[o + 3]),
+                }
+            };
+            // Second rect is clamped by the frame edge.
+            for &(x0, y0, cw, chh) in &[(3usize, 2usize, 20usize, 15usize), (30, 20, 20, 15)] {
+                let gray = crop_frame_view_gray(view, x0, y0, cw, chh).unwrap();
+                let (g2, b2) = crop_frame_view_gray_and_bgr(view, x0, y0, cw, chh);
+                let g2 = g2.unwrap();
+                assert_eq!(gray.dim(), (h.min(y0 + chh) - y0, w.min(x0 + cw) - x0));
+                assert_eq!(gray, g2);
+                for ((dy, dx), &g) in gray.indexed_iter() {
+                    let (b, gg, r, a) = px(x0 + dx, y0 + dy);
+                    let exp = if fmt == PixelFormat::Gray8 { b } else { bgr_px_to_gray(b, gg, r) };
+                    assert_eq!(g, exp, "{fmt:?} gray ({dy},{dx})");
+                    if let Some(bgr) = b2.as_ref() {
+                        assert_eq!(bgr[[dy, dx, 0]], b);
+                        assert_eq!(bgr[[dy, dx, 1]], gg);
+                        assert_eq!(bgr[[dy, dx, 2]], r);
+                        if ch == 4 {
+                            assert_eq!(bgr[[dy, dx, 3]], a);
+                        }
+                    }
+                }
+                assert_eq!(b2.is_some(), fmt != PixelFormat::Gray8);
+                if let Some(bgr) = b2.as_ref() {
+                    assert_eq!(bgr.dim().2, if ch == 4 { 4 } else { 3 });
+                }
+            }
+
+            // Blank/flash gate vs the former Vec + mean_f64_u8/std_f64_u8 implementation.
+            let mut vals = Vec::new();
+            for y in (0..h).step_by(4) {
+                for x in (0..w).step_by(4) {
+                    for c in 0..ch {
+                        vals.push(data[y * stride + x * ch + c]);
+                    }
+                }
+            }
+            let (s, s2, n) = strided_u8_sums(&data, stride, w, h, ch, ch, 4);
+            let (mean, std) = mean_std_from_sums(s, s2, n);
+            assert_eq!(mean.to_bits(), mean_f64_u8(&vals).to_bits());
+            assert_eq!(std.to_bits(), std_f64_u8(&vals).to_bits());
+            let expect = std_f64_u8(&vals) < 12.0
+                || !(22.0..=238.0).contains(&mean_f64_u8(&vals));
+            assert_eq!(is_strided_blank_or_flash_frame(view), expect);
+
+            // Headings gate: samples must equal those of the converted BGR(A) array.
+            if fmt != PixelFormat::Gray8 {
+                let arr = frame_view_to_bgr_preserving_alpha(view).unwrap();
+                let mut samples = Vec::new();
+                for y in (0..h).step_by(6) {
+                    for x in (0..w).step_by(6) {
+                        for k in 0..3 {
+                            samples.push(arr[[y, x, k]]);
+                        }
+                    }
+                }
+                let (s, s2, n) = strided_u8_sums(&data, stride, w, h, ch, 3, 6);
+                let (mean, std) = mean_std_from_sums(s, s2, n);
+                assert_eq!(mean.to_bits(), mean_f64_u8(&samples).to_bits());
+                assert_eq!(std.to_bits(), std_f64_u8(&samples).to_bits());
+                let (s_a, s2_a, n_a) =
+                    strided_u8_sums(arr.as_slice().unwrap(), w * ch, w, h, ch, 3, 6);
+                assert_eq!((s, s2, n), (s_a, s2_a, n_a));
+            }
+        }
+
+        // Gray gate vs reference.
+        let g = Array2::from_shape_vec((31, 45), lcg_bytes(31 * 45, 5)).unwrap();
+        let vals: Vec<u8> = (0..31)
+            .step_by(4)
+            .flat_map(|y| (0..45).step_by(4).map(move |x| (y, x)))
+            .map(|(y, x)| g[[y, x]])
+            .collect();
+        let expect = std_f64_u8(&vals) < 12.0 || !(22.0..=238.0).contains(&mean_f64_u8(&vals));
+        assert_eq!(is_strided_blank_or_flash_gray(g.view()), expect);
+        let flat = Array2::<u8>::from_elem((31, 45), 128);
+        assert!(is_strided_blank_or_flash_gray(flat.view()));
+    }
 
     struct TempDirGuard(PathBuf);
     impl TempDirGuard {
