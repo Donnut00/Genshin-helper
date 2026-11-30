@@ -519,5 +519,10 @@
   "importer.err.read_failed": "Không đọc được dữ liệu từ tab: {error}",
   "importer.err.preview_failed": "Lỗi đối chiếu tọa độ: {error}",
   "importer.err.no_pins_found": "Không tìm thấy ghim nào thuộc 7 bản đồ cố định trong dữ liệu nguồn.",
-  "importer.err.invalid_json": "File JSON không hợp lệ: {error}"
+  "importer.err.invalid_json": "File JSON không hợp lệ: {error}",
+  "page.preview.hide": "Thu gọn",
+  "page.preview.show": "Mở xem",
+  "page.preview.focus_title": "Bấm để căn bản đồ vào mục tiêu đang theo dõi",
+  "page.preview.locked_badge": "ĐÃ KHÓA",
+  "page.preview.zoom_title": "Bấm để phóng to hoặc thu nhỏ ảnh hướng dẫn"
 }

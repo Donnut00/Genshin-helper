@@ -1,4 +1,4 @@
-# Genshin Helper — Browser Extension Control Center (MV3, v5.8.3)
+# Genshin Helper — Browser Extension Control Center (MV3, v5.8.4)
 
 *Bilingual Guide: **English** below · **Tiếng Việt** further down.*
 

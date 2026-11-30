@@ -7,8 +7,8 @@
         return;
     }
 
-    const SCRIPT_VERSION = 'v5.8.3';
-    const SCRIPT_BUILD = '5.8.3-r1';
+    const SCRIPT_VERSION = 'v5.8.4';
+    const SCRIPT_BUILD = '5.8.4-r1';
 
     function bootGenshinHelper() {
     if (window.__gh_booted_build === SCRIPT_BUILD) return;
@@ -78,6 +78,17 @@
     let playerDomWrapEl = null;
     let playerDomMapRef = null;
     let playerLastState = null;
+    let activeTrackedTarget = null;
+    let activeTargetMarkerLayer = null;
+    let activeTargetMarkerMapRef = null;
+    let activeTargetDomEl = null;
+    let activeTargetDomMapRef = null;
+    let ghTargetPreviewCardEl = null;
+    let targetPreviewCollapsed = false;
+    let targetPreviewZoomed = false;
+    try {
+        targetPreviewCollapsed = (window.localStorage && window.localStorage.getItem('gh_target_preview_collapsed') === '1');
+    } catch (e) {}
     let playerUnwrappedDir = null;
     let playerUnwrappedRot = null;
     let dragBoundContainerEl = null;
@@ -248,7 +259,7 @@
 
     function isProtectedSpaNode(el) {
         if (!el || el.nodeType !== 1) return true;
-        if (el.matches && el.matches('.gt-modal, .gt-popup-root, .map-loading-mask, .leaflet-container, #gh-mini-toast, #gh-recenter-btn, #gh-diag-modal-overlay')) {
+        if (el.matches && el.matches('.gt-modal, .gt-popup-root, .map-loading-mask, .leaflet-container, #gh-mini-toast, #gh-recenter-btn, #gh-diag-modal-overlay, #gh-target-preview-card')) {
             return true;
         }
         if (el.closest && el.closest('.gt-modal, .gt-popup-root, .map-loading-mask')) {
@@ -633,7 +644,7 @@
     }
 
     function setLog(msg, color) {
-        console.log('[Genshin Helper v5.8.3]', msg);
+        console.log('[Genshin Helper v5.8.4]', msg);
         if (document.hidden) {
             return;
         }
@@ -679,6 +690,7 @@
             .gh-root, .gh-root *,
             #gh-route-bar, #gh-route-bar *,
             #gh-recenter-btn, #gh-recenter-btn *,
+            #gh-target-preview-card, #gh-target-preview-card *,
             #gh-mini-toast, #gh-mini-toast * {
                 font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif !important;
             }
@@ -1115,6 +1127,218 @@
             #gh-target-lock-pill .gh-lock-pill-cancel:hover {
                 background: rgba(220, 38, 38, 0.45);
                 color: #ffffff;
+            }
+
+            /* --- Active Tracked Target Reticle (HoYoLAB SelectedFrame corner brackets on map) --- */
+            @keyframes gh-target-reticle-breathe {
+                0%, 100% { transform: translate(0, -19px) scale(1); opacity: 0.96; }
+                50% { transform: translate(0, -19px) scale(1.08); opacity: 1; }
+            }
+            .gh-target-reticle-leaflet-icon {
+                background: transparent !important;
+                border: none !important;
+                pointer-events: none !important;
+            }
+            .gh-target-reticle-wrap {
+                position: relative;
+                width: 48px;
+                height: 48px;
+                pointer-events: none;
+                transform: translate(0, -19px);
+                --gh-reticle-stroke: #38bdf8;
+                --gh-reticle-inner: #e7d2a3;
+                filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.72));
+                animation: gh-target-reticle-breathe 1.8s ease-in-out infinite;
+            }
+            .gh-target-reticle-wrap.is-locked {
+                --gh-reticle-stroke: #fbbf24;
+                --gh-reticle-inner: #fef3c7;
+                filter: drop-shadow(0 0 8px rgba(251, 191, 36, 0.85));
+            }
+            .gh-target-reticle-wrap svg {
+                display: block;
+                width: 48px;
+                height: 48px;
+            }
+
+            /* --- Floating Active Target Preview Card (bottom-right, collapsible) --- */
+            #gh-target-preview-card {
+                position: fixed;
+                right: 76px;
+                bottom: 20px;
+                z-index: 999985;
+                width: 286px;
+                max-width: calc(100vw - 96px);
+                border-radius: 12px;
+                border: 1px solid rgba(211, 188, 142, 0.48);
+                background: rgba(20, 24, 34, 0.94);
+                box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.12), 0 12px 32px rgba(5, 8, 15, 0.68);
+                backdrop-filter: blur(10px);
+                color: #F2ECE0;
+                overflow: hidden;
+                pointer-events: auto;
+                transition: width 0.18s ease, border-color 0.18s ease;
+            }
+            #gh-target-preview-card.is-locked {
+                border-color: rgba(251, 191, 36, 0.78);
+                box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.18), 0 12px 32px rgba(5, 8, 15, 0.72);
+            }
+            #gh-target-preview-card.is-zoomed {
+                width: 420px;
+            }
+            #gh-target-preview-card.is-collapsed {
+                width: auto;
+                max-width: 280px;
+                border-radius: 999px;
+            }
+            #gh-target-preview-card .gh-tp-header {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                padding: 8px 10px;
+                background: rgba(30, 36, 50, 0.72);
+                border-bottom: 1px solid rgba(211, 188, 142, 0.16);
+            }
+            #gh-target-preview-card.is-collapsed .gh-tp-header {
+                border-bottom: none;
+                padding: 6px 10px 6px 12px;
+            }
+            #gh-target-preview-card .gh-tp-focus {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                flex: 1 1 auto;
+                min-width: 0;
+                cursor: pointer;
+            }
+            #gh-target-preview-card .gh-tp-icon {
+                width: 24px;
+                height: 24px;
+                border-radius: 6px;
+                object-fit: contain;
+                flex-shrink: 0;
+                background: rgba(15, 23, 42, 0.85);
+                border: 1px solid rgba(211, 188, 142, 0.32);
+                padding: 2px;
+            }
+            #gh-target-preview-card .gh-tp-diamond {
+                width: 10px;
+                height: 10px;
+                border-radius: 2px;
+                transform: rotate(45deg);
+                flex-shrink: 0;
+                background: #38bdf8;
+                box-shadow: 0 0 8px rgba(56, 189, 248, 0.8);
+                margin: 0 4px;
+            }
+            #gh-target-preview-card.is-locked .gh-tp-diamond {
+                background: #fbbf24;
+                box-shadow: 0 0 8px rgba(251, 191, 36, 0.85);
+            }
+            #gh-target-preview-card .gh-tp-titles {
+                display: flex;
+                flex-direction: column;
+                min-width: 0;
+                flex: 1 1 auto;
+                gap: 2px;
+            }
+            #gh-target-preview-card .gh-tp-name {
+                font-size: 12.5px;
+                font-weight: 700;
+                line-height: 1.25;
+                color: #F6F1E6;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            #gh-target-preview-card .gh-tp-meta {
+                display: flex;
+                align-items: center;
+                gap: 5px;
+                flex-wrap: wrap;
+                font-size: 10.5px;
+                line-height: 1.2;
+                color: #B8AF9E;
+            }
+            #gh-target-preview-card .gh-tp-dist {
+                color: #38bdf8;
+                font-weight: 700;
+            }
+            #gh-target-preview-card.is-locked .gh-tp-dist {
+                color: #fbbf24;
+            }
+            #gh-target-preview-card .gh-tp-badge {
+                padding: 1px 5px;
+                border-radius: 4px;
+                font-size: 9.5px;
+                font-weight: 700;
+                letter-spacing: 0.02em;
+                background: rgba(211, 188, 142, 0.16);
+                color: #E7D2A3;
+                border: 1px solid rgba(211, 188, 142, 0.34);
+            }
+            #gh-target-preview-card .gh-tp-badge.is-lock {
+                background: rgba(251, 191, 36, 0.18);
+                color: #FDE68A;
+                border-color: rgba(251, 191, 36, 0.5);
+            }
+            #gh-target-preview-card .gh-tp-badge.is-mismatch {
+                background: rgba(245, 158, 11, 0.22);
+                color: #FCD34D;
+                border-color: rgba(245, 158, 11, 0.55);
+            }
+            #gh-target-preview-card .gh-tp-toggle {
+                flex-shrink: 0;
+                height: 22px;
+                padding: 0 7px;
+                border-radius: 999px;
+                border: 1px solid rgba(211, 188, 142, 0.32);
+                background: rgba(15, 20, 30, 0.72);
+                color: #D3BC8E;
+                font-size: 11px;
+                font-weight: 600;
+                cursor: pointer;
+                transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+            }
+            #gh-target-preview-card .gh-tp-toggle:hover {
+                background: rgba(43, 50, 68, 0.92);
+                border-color: #DFC48C;
+                color: #FFF8EA;
+            }
+            #gh-target-preview-card .gh-tp-body {
+                display: flex;
+                flex-direction: column;
+                gap: 7px;
+                padding: 8px 10px 10px 10px;
+            }
+            #gh-target-preview-card .gh-tp-img {
+                display: block;
+                width: 100%;
+                max-height: 158px;
+                object-fit: cover;
+                border-radius: 8px;
+                border: 1px solid rgba(211, 188, 142, 0.25);
+                background: rgba(10, 14, 22, 0.8);
+                cursor: zoom-in;
+            }
+            #gh-target-preview-card.is-zoomed .gh-tp-img {
+                max-height: 300px;
+                object-fit: contain;
+                cursor: zoom-out;
+            }
+            #gh-target-preview-card .gh-tp-desc {
+                font-size: 11.5px;
+                line-height: 1.42;
+                color: #CBD5E1;
+                display: -webkit-box;
+                -webkit-line-clamp: 4;
+                -webkit-box-orient: vertical;
+                overflow: hidden;
+                white-space: pre-line;
+                word-break: break-word;
+            }
+            #gh-target-preview-card.is-zoomed .gh-tp-desc {
+                -webkit-line-clamp: 10;
             }
 
             /* --- Safe Compact HoYoLAB Web UI (opt-in via body.gh-compact-ui) --- */
@@ -2757,7 +2981,7 @@
             const errEl = overlay.querySelector('#gh-note-error');
 
             const formatModalDiscordTemplate = () => {
-                const appVer = summary.app_version || '5.8.3';
+                const appVer = summary.app_version || '5.8.4';
                 const osStr = summary.os_label || 'Windows';
                 const resStr = summary.resolution_label || 'N/A';
                 const dpiStr = summary.dpi_scale_pct ? `${summary.dpi_scale_pct}%` : 'N/A';
@@ -3025,6 +3249,7 @@
                 window.GHI18n.setLang(data.language);
             }
             renderTargetLockPill();
+            renderActiveTargetPreviewCard();
             syncPopupNavigateButtonState();
             return;
         }
@@ -3045,6 +3270,9 @@
         if (data.type === 'ENGINE_STATE_UPDATED') {
             if (typeof data.engine_active === 'boolean') {
                 setStatus(true, data.engine_active);
+                if (!data.engine_active) {
+                    setActiveTrackedTarget(null);
+                }
                 setLog(
                     tr(data.engine_active ? 'page.engine.resumed' : 'page.engine.standby'),
                     data.engine_active ? '#22c55e' : '#fbbf24'
@@ -3089,6 +3317,17 @@
                 setActiveLockedPin(null);
             } else {
                 setActiveLockedPin(locked);
+            }
+            return;
+        }
+
+        if (data.type === 'ACTIVE_TARGET_UPDATED') {
+            const tgt = data.active_target || null;
+            const tgtId = tgt && tgt.id !== undefined && tgt.id !== null ? String(tgt.id) : '';
+            if (tgt && (tgtId.includes(':') || (data.target_provider && String(data.target_provider).toLowerCase() !== 'hoyolab'))) {
+                setActiveTrackedTarget(null);
+            } else {
+                setActiveTrackedTarget(tgt);
             }
             return;
         }
@@ -3399,6 +3638,9 @@
             }
 
             updatePlayerMarker(ctx, data);
+            if (typeof updateActiveTargetLiveDistance === 'function') {
+                updateActiveTargetLiveDistance(ctx);
+            }
             pushNearbyPinsToServer(
                 data.lat,
                 data.lng,
@@ -4440,7 +4682,350 @@
             activeLockedPin = null;
         }
         renderTargetLockPill();
+        if (activeLockedPin && (!activeTrackedTarget || activeTrackedTarget.id === activeLockedPin.id)) {
+            setActiveTrackedTarget(Object.assign({}, activeTrackedTarget || {}, activeLockedPin, { is_locked: true }));
+        } else if (!activeLockedPin && activeTrackedTarget && activeTrackedTarget.is_locked) {
+            setActiveTrackedTarget(Object.assign({}, activeTrackedTarget, { is_locked: false }));
+        }
         syncPopupNavigateButtonState();
+    }
+
+    function _isSafeHttpUrl(url) {
+        if (!url || typeof url !== 'string') return false;
+        const trimmed = url.trim();
+        return trimmed.startsWith('https://') || trimmed.startsWith('http://');
+    }
+
+    function _buildTargetReticleMarkup(isLocked) {
+        const cls = isLocked ? 'gh-target-reticle-wrap is-locked' : 'gh-target-reticle-wrap';
+        return `<div class="${cls}"><svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">` +
+            `<path d="M5 16V7.5C5 6.12 6.12 5 7.5 5H16" stroke="var(--gh-reticle-stroke)" stroke-width="2.8" stroke-linecap="round"/>` +
+            `<path d="M32 5H40.5C41.88 5 43 6.12 43 7.5V16" stroke="var(--gh-reticle-stroke)" stroke-width="2.8" stroke-linecap="round"/>` +
+            `<path d="M43 32V40.5C43 41.88 41.88 43 40.5 43H32" stroke="var(--gh-reticle-stroke)" stroke-width="2.8" stroke-linecap="round"/>` +
+            `<path d="M16 43H7.5C6.12 43 5 41.88 5 40.5V32" stroke="var(--gh-reticle-stroke)" stroke-width="2.8" stroke-linecap="round"/>` +
+            `<circle cx="24" cy="24" r="16" stroke="var(--gh-reticle-inner)" stroke-opacity="0.55" stroke-width="1.2" stroke-dasharray="3 3"/>` +
+            `</svg></div>`;
+    }
+
+    function _repositionDomActiveTargetReticle() {
+        try {
+            if (!activeTargetDomEl || !activeTargetDomMapRef || !activeTrackedTarget) return;
+            if (typeof activeTargetDomMapRef.latLngToLayerPoint !== 'function') return;
+            const pt = activeTargetDomMapRef.latLngToLayerPoint([activeTrackedTarget.lat, activeTrackedTarget.lng]);
+            if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return;
+            activeTargetDomEl.style.transform = `translate3d(${(pt.x - 24).toFixed(2)}px, ${(pt.y - 24).toFixed(2)}px, 0)`;
+        } catch (e) {}
+    }
+
+    function _removeActiveTargetReticle() {
+        try {
+            if (activeTargetMarkerLayer && typeof activeTargetMarkerLayer.remove === 'function') {
+                activeTargetMarkerLayer.remove();
+            }
+        } catch (e) {}
+        activeTargetMarkerLayer = null;
+        activeTargetMarkerMapRef = null;
+        try {
+            if (activeTargetDomMapRef && typeof activeTargetDomMapRef.off === 'function') {
+                activeTargetDomMapRef.off('move zoom viewreset zoomend', _repositionDomActiveTargetReticle);
+            }
+            if (activeTargetDomEl) {
+                activeTargetDomEl.remove();
+            }
+        } catch (e) {}
+        activeTargetDomEl = null;
+        activeTargetDomMapRef = null;
+    }
+
+    function renderActiveTargetReticle(ctxOpt = null) {
+        try {
+            if (!activeTrackedTarget || !Number.isFinite(activeTrackedTarget.lat) || !Number.isFinite(activeTrackedTarget.lng)) {
+                _removeActiveTargetReticle();
+                return;
+            }
+            const ctx = ctxOpt || findMapContext();
+            if (!ctx || !ctx.map) {
+                _removeActiveTargetReticle();
+                return;
+            }
+            const curMapId = getCurrentWebMapId();
+            if (Number(activeTrackedTarget.map_id || 2) !== curMapId) {
+                _removeActiveTargetReticle();
+                return;
+            }
+            injectThemeStyles();
+            const isLocked = Boolean(activeTrackedTarget.is_locked);
+            const markup = _buildTargetReticleMarkup(isLocked);
+
+            if (window.L && typeof window.L.marker === 'function' && typeof window.L.divIcon === 'function') {
+                if (activeTargetDomEl) {
+                    if (activeTargetDomMapRef && typeof activeTargetDomMapRef.off === 'function') {
+                        activeTargetDomMapRef.off('move zoom viewreset zoomend', _repositionDomActiveTargetReticle);
+                    }
+                    activeTargetDomEl.remove();
+                    activeTargetDomEl = null;
+                    activeTargetDomMapRef = null;
+                }
+                const playerPane = _ensurePlayerPane(ctx.map);
+                if (activeTargetMarkerLayer && activeTargetMarkerMapRef !== ctx.map) {
+                    try { activeTargetMarkerLayer.remove(); } catch (e) {}
+                    activeTargetMarkerLayer = null;
+                }
+                const icon = window.L.divIcon({
+                    className: 'gh-target-reticle-leaflet-icon',
+                    html: markup,
+                    iconSize: [48, 48],
+                    iconAnchor: [24, 24]
+                });
+                if (!activeTargetMarkerLayer) {
+                    const opts = { icon: icon, interactive: false, zIndexOffset: 8800 };
+                    if (playerPane) opts.pane = PLAYER_PANE_NAME;
+                    activeTargetMarkerLayer = window.L.marker([activeTrackedTarget.lat, activeTrackedTarget.lng], opts).addTo(ctx.map);
+                    activeTargetMarkerMapRef = ctx.map;
+                } else {
+                    activeTargetMarkerLayer.setLatLng([activeTrackedTarget.lat, activeTrackedTarget.lng]);
+                    const el = typeof activeTargetMarkerLayer.getElement === 'function' ? activeTargetMarkerLayer.getElement() : null;
+                    const wrap = el ? el.querySelector('.gh-target-reticle-wrap') : null;
+                    if (wrap) wrap.classList.toggle('is-locked', isLocked);
+                }
+                return;
+            }
+
+            if (activeTargetMarkerLayer) {
+                try { activeTargetMarkerLayer.remove(); } catch (e) {}
+                activeTargetMarkerLayer = null;
+                activeTargetMarkerMapRef = null;
+            }
+            const pane = _ensurePlayerPane(ctx.map)
+                || ((typeof ctx.map.getPanes === 'function' && ctx.map.getPanes() && ctx.map.getPanes().markerPane)
+                    ? ctx.map.getPanes().markerPane
+                    : (typeof ctx.map.getContainer === 'function' ? ctx.map.getContainer() : null));
+            if (!pane) return;
+
+            const needCreate = (!activeTargetDomEl || !activeTargetDomEl.isConnected || activeTargetDomMapRef !== ctx.map || activeTargetDomEl.parentNode !== pane);
+            if (needCreate) {
+                if (activeTargetDomMapRef && activeTargetDomMapRef !== ctx.map && typeof activeTargetDomMapRef.off === 'function') {
+                    activeTargetDomMapRef.off('move zoom viewreset zoomend', _repositionDomActiveTargetReticle);
+                }
+                if (activeTargetDomEl) activeTargetDomEl.remove();
+                activeTargetDomEl = document.createElement('div');
+                activeTargetDomEl.id = 'gh-active-target-reticle';
+                activeTargetDomEl.style.cssText = 'position:absolute;left:0;top:0;width:48px;height:48px;z-index:8800;pointer-events:none;will-change:transform;';
+                pane.appendChild(activeTargetDomEl);
+                if (typeof ctx.map.on === 'function') {
+                    ctx.map.on('move zoom viewreset zoomend', _repositionDomActiveTargetReticle);
+                }
+                activeTargetDomMapRef = ctx.map;
+            }
+            activeTargetDomEl.innerHTML = markup;
+            _repositionDomActiveTargetReticle();
+        } catch (e) {}
+    }
+
+    function _computeActiveTargetDistanceText() {
+        if (!activeTrackedTarget) return '';
+        let dist = null;
+        if (playerLastState
+            && Number(playerLastState.map_id || 2) === Number(activeTrackedTarget.map_id || 2)
+            && Number.isFinite(playerLastState.lat) && Number.isFinite(playerLastState.lng)
+            && Number.isFinite(activeTrackedTarget.lat) && Number.isFinite(activeTrackedTarget.lng)) {
+            dist = Math.hypot(activeTrackedTarget.lng - playerLastState.lng, activeTrackedTarget.lat - playerLastState.lat);
+        } else if (typeof activeTrackedTarget.distance_m === 'number' && Number.isFinite(activeTrackedTarget.distance_m)) {
+            dist = activeTrackedTarget.distance_m;
+        }
+        if (dist === null || !Number.isFinite(dist)) return '';
+        return `${Math.round(dist)} m`;
+    }
+
+    function updateActiveTargetLiveDistance(ctxOpt = null) {
+        if (!activeTrackedTarget) return;
+        const curMapId = getCurrentWebMapId();
+        const sameMap = Number(activeTrackedTarget.map_id || 2) === curMapId;
+        if (!sameMap) {
+            _removeActiveTargetReticle();
+        } else if (!activeTargetMarkerLayer && !activeTargetDomEl) {
+            renderActiveTargetReticle(ctxOpt);
+        }
+        if (ghTargetPreviewCardEl && ghTargetPreviewCardEl.isConnected) {
+            const distEl = ghTargetPreviewCardEl.querySelector('.gh-tp-dist');
+            if (distEl) {
+                const txt = _computeActiveTargetDistanceText();
+                if (distEl.textContent !== txt) distEl.textContent = txt;
+            }
+        }
+    }
+
+    function renderActiveTargetPreviewCard() {
+        try {
+            if (!activeTrackedTarget || !activeTrackedTarget.id) {
+                if (ghTargetPreviewCardEl) {
+                    ghTargetPreviewCardEl.remove();
+                    ghTargetPreviewCardEl = null;
+                }
+                return;
+            }
+            injectThemeStyles();
+            if (!ghTargetPreviewCardEl || !document.body.contains(ghTargetPreviewCardEl)) {
+                ghTargetPreviewCardEl = document.createElement('div');
+                ghTargetPreviewCardEl.id = 'gh-target-preview-card';
+                ghTargetPreviewCardEl.className = 'gh-root';
+                document.body.appendChild(ghTargetPreviewCardEl);
+            }
+            ghTargetPreviewCardEl.classList.toggle('is-locked', Boolean(activeTrackedTarget.is_locked));
+            ghTargetPreviewCardEl.classList.toggle('is-collapsed', Boolean(targetPreviewCollapsed));
+            ghTargetPreviewCardEl.classList.toggle('is-zoomed', Boolean(!targetPreviewCollapsed && targetPreviewZoomed));
+            ghTargetPreviewCardEl.textContent = '';
+
+            const header = document.createElement('div');
+            header.className = 'gh-tp-header';
+
+            const focusArea = document.createElement('div');
+            focusArea.className = 'gh-tp-focus';
+            focusArea.title = tr('page.preview.focus_title');
+            focusArea.addEventListener('click', () => {
+                try {
+                    if (targetPreviewCollapsed) {
+                        targetPreviewCollapsed = false;
+                        try { window.localStorage.setItem('gh_target_preview_collapsed', '0'); } catch (e) {}
+                        renderActiveTargetPreviewCard();
+                    }
+                    const ctx = findMapContext();
+                    const lat = Number(activeTrackedTarget.lat);
+                    const lng = Number(activeTrackedTarget.lng);
+                    const tMap = Number(activeTrackedTarget.map_id || 2);
+                    if (ctx && ctx.map && Number.isFinite(lat) && Number.isFinite(lng) && tMap === getCurrentWebMapId()) {
+                        setAutoPanPinned(false, { silent: true });
+                        ctx.map.setView([lat, lng], Math.max(ctx.map.getZoom(), -0.5), { animate: true });
+                    }
+                } catch (e) {}
+            });
+
+            if (_isSafeHttpUrl(activeTrackedTarget.icon_url)) {
+                const iconImg = document.createElement('img');
+                iconImg.className = 'gh-tp-icon';
+                iconImg.src = activeTrackedTarget.icon_url;
+                iconImg.alt = '';
+                iconImg.referrerPolicy = 'no-referrer';
+                iconImg.onerror = () => { iconImg.style.display = 'none'; };
+                focusArea.appendChild(iconImg);
+            } else {
+                const dot = document.createElement('span');
+                dot.className = 'gh-tp-diamond';
+                focusArea.appendChild(dot);
+            }
+
+            const titles = document.createElement('div');
+            titles.className = 'gh-tp-titles';
+
+            const nameEl = document.createElement('div');
+            nameEl.className = 'gh-tp-name';
+            nameEl.textContent = String(activeTrackedTarget.name || activeTrackedTarget.category || `Pin #${activeTrackedTarget.id}`);
+            titles.appendChild(nameEl);
+
+            const meta = document.createElement('div');
+            meta.className = 'gh-tp-meta';
+            const distEl = document.createElement('span');
+            distEl.className = 'gh-tp-dist';
+            distEl.textContent = _computeActiveTargetDistanceText();
+            meta.appendChild(distEl);
+
+            if (activeTrackedTarget.is_underground) {
+                const flBadge = document.createElement('span');
+                flBadge.className = activeTrackedTarget.floor_mismatch ? 'gh-tp-badge is-mismatch' : 'gh-tp-badge';
+                flBadge.textContent = activeTrackedTarget.floor_name ? String(activeTrackedTarget.floor_name) : 'UG';
+                meta.appendChild(flBadge);
+            }
+            if (activeTrackedTarget.is_locked) {
+                const lkBadge = document.createElement('span');
+                lkBadge.className = 'gh-tp-badge is-lock';
+                lkBadge.textContent = tr('page.preview.locked_badge');
+                meta.appendChild(lkBadge);
+            }
+            titles.appendChild(meta);
+            focusArea.appendChild(titles);
+
+            const toggleBtn = document.createElement('button');
+            toggleBtn.type = 'button';
+            toggleBtn.className = 'gh-tp-toggle';
+            toggleBtn.textContent = targetPreviewCollapsed ? tr('page.preview.show') : '−';
+            toggleBtn.title = targetPreviewCollapsed ? tr('page.preview.show') : tr('page.preview.hide');
+            toggleBtn.addEventListener('click', (evt) => {
+                evt.preventDefault();
+                evt.stopPropagation();
+                targetPreviewCollapsed = !targetPreviewCollapsed;
+                if (targetPreviewCollapsed) targetPreviewZoomed = false;
+                try {
+                    window.localStorage.setItem('gh_target_preview_collapsed', targetPreviewCollapsed ? '1' : '0');
+                } catch (e) {}
+                renderActiveTargetPreviewCard();
+            });
+
+            header.append(focusArea, toggleBtn);
+            ghTargetPreviewCardEl.appendChild(header);
+
+            if (!targetPreviewCollapsed) {
+                const hasImg = _isSafeHttpUrl(activeTrackedTarget.image_url);
+                const descText = activeTrackedTarget.description ? String(activeTrackedTarget.description).trim() : '';
+                if (hasImg || descText) {
+                    const body = document.createElement('div');
+                    body.className = 'gh-tp-body';
+                    if (hasImg) {
+                        const img = document.createElement('img');
+                        img.className = 'gh-tp-img';
+                        img.src = activeTrackedTarget.image_url;
+                        img.alt = nameEl.textContent;
+                        img.referrerPolicy = 'no-referrer';
+                        img.title = tr('page.preview.zoom_title');
+                        img.onerror = () => { img.remove(); };
+                        img.addEventListener('click', (evt) => {
+                            evt.preventDefault();
+                            evt.stopPropagation();
+                            targetPreviewZoomed = !targetPreviewZoomed;
+                            renderActiveTargetPreviewCard();
+                        });
+                        body.appendChild(img);
+                    }
+                    if (descText) {
+                        const descEl = document.createElement('div');
+                        descEl.className = 'gh-tp-desc';
+                        descEl.textContent = descText;
+                        body.appendChild(descEl);
+                    }
+                    ghTargetPreviewCardEl.appendChild(body);
+                }
+            }
+        } catch (e) {}
+    }
+
+    function setActiveTrackedTarget(targetOrNull) {
+        if (targetOrNull && typeof targetOrNull === 'object' && targetOrNull.id !== undefined && targetOrNull.id !== null && String(targetOrNull.id).trim() !== '') {
+            const nextId = String(targetOrNull.id);
+            if (!activeTrackedTarget || activeTrackedTarget.id !== nextId) {
+                targetPreviewZoomed = false;
+            }
+            activeTrackedTarget = {
+                id: nextId,
+                name: String(targetOrNull.name || targetOrNull.category || `Pin #${nextId}`),
+                category: String(targetOrNull.category || ''),
+                map_id: Number(targetOrNull.map_id || getCurrentWebMapId()),
+                lat: Number(targetOrNull.lat),
+                lng: Number(targetOrNull.lng),
+                distance_m: (typeof targetOrNull.distance_m === 'number' && Number.isFinite(targetOrNull.distance_m)) ? targetOrNull.distance_m : null,
+                is_locked: Boolean(targetOrNull.is_locked),
+                is_underground: Boolean(targetOrNull.is_underground),
+                floor_id: targetOrNull.floor_id !== undefined && targetOrNull.floor_id !== null ? String(targetOrNull.floor_id) : null,
+                floor_name: targetOrNull.floor_name ? String(targetOrNull.floor_name) : null,
+                floor_mismatch: Boolean(targetOrNull.floor_mismatch),
+                icon_url: targetOrNull.icon_url ? String(targetOrNull.icon_url) : '',
+                image_url: targetOrNull.image_url ? String(targetOrNull.image_url) : '',
+                description: targetOrNull.description ? String(targetOrNull.description) : ''
+            };
+        } else {
+            activeTrackedTarget = null;
+            targetPreviewZoomed = false;
+        }
+        renderActiveTargetReticle();
+        renderActiveTargetPreviewCard();
     }
 
     function injectPopupNavigateButton(popupRef) {
@@ -7782,6 +8367,12 @@
                 ghLockPillEl.remove();
                 ghLockPillEl = null;
             }
+            if (ghTargetPreviewCardEl) {
+                ghTargetPreviewCardEl.remove();
+                ghTargetPreviewCardEl = null;
+            }
+            _removeActiveTargetReticle();
+            activeTrackedTarget = null;
             activeLockedPin = null;
         } catch (e) {}
         try {

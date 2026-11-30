@@ -1110,6 +1110,7 @@ fn broadcast_inner(
             "NAV_MARK_PIN"
                 | "SYNC_AND_MARK"
                 | "TARGET_LOCK_UPDATED"
+                | "ACTIVE_TARGET_UPDATED"
                 | "TSP_ROUTE_UPDATED"
                 | "FOCUS_MAP_TAB"
                 | "LAN_FOCUS_PIN"
@@ -1122,6 +1123,12 @@ fn broadcast_inner(
                     .and_then(infer_provider_from_pin_id),
                 "TARGET_LOCK_UPDATED" => stamped
                     .get("locked_target")
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("id"))
+                    .and_then(Value::as_str)
+                    .and_then(infer_provider_from_pin_id),
+                "ACTIVE_TARGET_UPDATED" => stamped
+                    .get("active_target")
                     .and_then(Value::as_object)
                     .and_then(|o| o.get("id"))
                     .and_then(Value::as_str)
@@ -4695,8 +4702,8 @@ mod tests {
         let st_json: Value = r_st.json().await.expect("status json");
         assert_eq!(st_json.as_object().expect("obj").len(), 60);
         assert_eq!(st_json["hotkey_nav_guide_next"], "alt+n");
-        assert_eq!(st_json["version"], "5.8.3");
-        assert_eq!(st_json["script_version"], "v5.8.3");
+        assert_eq!(st_json["version"], "5.8.4");
+        assert_eq!(st_json["script_version"], "v5.8.4");
         assert_eq!(st_json["radar_enabled"], false);
         assert_eq!(st_json["hotkey_radar_toggle"], "alt+`");
         assert_eq!(st_json["hotkey_nav_unlock"], "alt+f6");

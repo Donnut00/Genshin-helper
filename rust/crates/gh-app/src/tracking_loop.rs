@@ -1584,6 +1584,7 @@ pub fn apply_tick_output(
                             rt.last_nav_target_id = cur_target_id;
                             if emit_ui {
                                 state.ensure_guide(guidance.target.as_ref());
+                                state.broadcast_active_target();
                             }
                         }
 

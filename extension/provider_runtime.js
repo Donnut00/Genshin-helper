@@ -17,7 +17,7 @@
 
   const CT = window.GHCoordTransform;
   const GH_TAB_ID = `gh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const SCRIPT_VERSION = '5.8.3';
+  const SCRIPT_VERSION = '5.8.4';
   const SCRIPT_BUILD = 'multi-provider-v5';
 
   // =========================================================================
@@ -857,6 +857,18 @@
   let lastLanPinsFp = '';
   let lastLanPinsTs = 0;
   let lockedTarget = null;
+  let activeTrackedTarget = null;
+  let activeTargetMarker = null;
+  let activeTargetDomEl = null;
+  let activeTargetMoveHandler = null;
+  let activeTargetBoundMap = null;
+  let activeTargetLastLl = null;
+  let targetPreviewCardEl = null;
+  let targetPreviewCollapsed = false;
+  let targetPreviewZoomed = false;
+  try {
+    targetPreviewCollapsed = (window.localStorage && window.localStorage.getItem('gh_target_preview_collapsed') === '1');
+  } catch (e) {}
   let compactUiEnabled = false;
   let navMarkChain = Promise.resolve();
   let playerMarker = null;
@@ -1011,6 +1023,96 @@
         border-color: rgba(238, 130, 125, 0.65); background: rgba(127, 29, 29, 0.85); color: #FDE8E8;
       }
       body.gh-has-route-bar #gh-mini-toast { top: 62px; }
+      @keyframes gh-target-reticle-breathe {
+        0%, 100% { transform: scale(1); opacity: 0.96; }
+        50% { transform: scale(1.08); opacity: 1; }
+      }
+      .gh-target-reticle-leaflet-icon {
+        background: transparent !important; border: none !important; pointer-events: none !important;
+      }
+      .gh-target-reticle-wrap {
+        position: relative; width: 48px; height: 48px; pointer-events: none;
+        --gh-reticle-stroke: #38bdf8; --gh-reticle-inner: #e7d2a3;
+        filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.72));
+        animation: gh-target-reticle-breathe 1.8s ease-in-out infinite;
+      }
+      .gh-target-reticle-wrap.is-locked {
+        --gh-reticle-stroke: #fbbf24; --gh-reticle-inner: #fef3c7;
+        filter: drop-shadow(0 0 8px rgba(251, 191, 36, 0.85));
+      }
+      .gh-target-reticle-wrap svg { display: block; width: 48px; height: 48px; }
+      #gh-target-preview-card {
+        position: fixed; right: 76px; bottom: 20px; z-index: 999985;
+        width: 286px; max-width: calc(100vw - 96px); border-radius: 12px;
+        border: 1px solid rgba(211, 188, 142, 0.48); background: rgba(20, 24, 34, 0.94);
+        box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.12), 0 12px 32px rgba(5, 8, 15, 0.68);
+        backdrop-filter: blur(10px); color: #F2ECE0; overflow: hidden; pointer-events: auto;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;
+        font-variant-numeric: lining-nums tabular-nums;
+        transition: width 0.18s ease, border-color 0.18s ease;
+      }
+      #gh-target-preview-card * { box-sizing: border-box; }
+      #gh-target-preview-card.is-locked { border-color: rgba(251, 191, 36, 0.78); }
+      #gh-target-preview-card.is-zoomed { width: 420px; }
+      #gh-target-preview-card.is-collapsed { width: auto; max-width: 280px; border-radius: 999px; }
+      #gh-target-preview-card .gh-tp-header {
+        display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+        background: rgba(30, 36, 50, 0.72); border-bottom: 1px solid rgba(211, 188, 142, 0.16);
+      }
+      #gh-target-preview-card.is-collapsed .gh-tp-header { border-bottom: none; padding: 6px 10px 6px 12px; }
+      #gh-target-preview-card .gh-tp-focus {
+        display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; cursor: pointer;
+      }
+      #gh-target-preview-card .gh-tp-icon {
+        width: 24px; height: 24px; border-radius: 6px; object-fit: contain; flex-shrink: 0;
+        background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(211, 188, 142, 0.32); padding: 2px;
+      }
+      #gh-target-preview-card .gh-tp-diamond {
+        width: 10px; height: 10px; border-radius: 2px; transform: rotate(45deg); flex-shrink: 0;
+        background: #38bdf8; box-shadow: 0 0 8px rgba(56, 189, 248, 0.8); margin: 0 4px;
+      }
+      #gh-target-preview-card.is-locked .gh-tp-diamond {
+        background: #fbbf24; box-shadow: 0 0 8px rgba(251, 191, 36, 0.85);
+      }
+      #gh-target-preview-card .gh-tp-titles { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; gap: 2px; }
+      #gh-target-preview-card .gh-tp-name {
+        font-size: 12.5px; font-weight: 700; line-height: 1.25; color: #F6F1E6;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      #gh-target-preview-card .gh-tp-meta {
+        display: flex; align-items: center; gap: 5px; flex-wrap: wrap; font-size: 10.5px; line-height: 1.2; color: #B8AF9E;
+      }
+      #gh-target-preview-card .gh-tp-dist { color: #38bdf8; font-weight: 700; }
+      #gh-target-preview-card.is-locked .gh-tp-dist { color: #fbbf24; }
+      #gh-target-preview-card .gh-tp-badge {
+        padding: 1px 5px; border-radius: 4px; font-size: 9.5px; font-weight: 700;
+        background: rgba(211, 188, 142, 0.16); color: #E7D2A3; border: 1px solid rgba(211, 188, 142, 0.34);
+      }
+      #gh-target-preview-card .gh-tp-badge.is-lock {
+        background: rgba(251, 191, 36, 0.18); color: #FDE68A; border-color: rgba(251, 191, 36, 0.5);
+      }
+      #gh-target-preview-card .gh-tp-badge.is-mismatch {
+        background: rgba(245, 158, 11, 0.22); color: #FCD34D; border-color: rgba(245, 158, 11, 0.55);
+      }
+      #gh-target-preview-card .gh-tp-toggle {
+        flex-shrink: 0; height: 22px; padding: 0 7px; border-radius: 999px;
+        border: 1px solid rgba(211, 188, 142, 0.32); background: rgba(15, 20, 30, 0.72);
+        color: #D3BC8E; font-size: 11px; font-weight: 600; cursor: pointer;
+      }
+      #gh-target-preview-card .gh-tp-toggle:hover {
+        background: rgba(43, 50, 68, 0.92); border-color: #DFC48C; color: #FFF8EA;
+      }
+      #gh-target-preview-card .gh-tp-body { display: flex; flex-direction: column; gap: 7px; padding: 8px 10px 10px 10px; }
+      #gh-target-preview-card .gh-tp-img {
+        display: block; width: 100%; max-height: 158px; object-fit: cover; border-radius: 8px;
+        border: 1px solid rgba(211, 188, 142, 0.25); background: rgba(10, 14, 22, 0.8); cursor: zoom-in;
+      }
+      #gh-target-preview-card.is-zoomed .gh-tp-img { max-height: 300px; object-fit: contain; cursor: zoom-out; }
+      #gh-target-preview-card .gh-tp-desc {
+        font-size: 11.5px; line-height: 1.42; color: #CBD5E1; display: -webkit-box;
+        -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-line; word-break: break-word;
+      }
+      #gh-target-preview-card.is-zoomed .gh-tp-desc { -webkit-line-clamp: 10; }
       .gh-tsp-route-svg {
         position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; z-index: 450;
       }
@@ -1179,12 +1281,321 @@
     pill.classList.add('is-visible');
   }
 
+  function isSafeHttpUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    const t = url.trim();
+    return t.startsWith('https://') || t.startsWith('http://');
+  }
+
+  function buildTargetReticleHtml(isLocked) {
+    const cls = isLocked ? 'gh-target-reticle-wrap is-locked' : 'gh-target-reticle-wrap';
+    return `<div class="${cls}"><svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">` +
+      `<path d="M5 16V7.5C5 6.12 6.12 5 7.5 5H16" stroke="var(--gh-reticle-stroke)" stroke-width="2.8" stroke-linecap="round"/>` +
+      `<path d="M32 5H40.5C41.88 5 43 6.12 43 7.5V16" stroke="var(--gh-reticle-stroke)" stroke-width="2.8" stroke-linecap="round"/>` +
+      `<path d="M43 32V40.5C43 41.88 41.88 43 40.5 43H32" stroke="var(--gh-reticle-stroke)" stroke-width="2.8" stroke-linecap="round"/>` +
+      `<path d="M16 43H7.5C6.12 43 5 41.88 5 40.5V32" stroke="var(--gh-reticle-stroke)" stroke-width="2.8" stroke-linecap="round"/>` +
+      `<circle cx="24" cy="24" r="16" stroke="var(--gh-reticle-inner)" stroke-opacity="0.55" stroke-width="1.2" stroke-dasharray="3 3"/>` +
+      `</svg></div>`;
+  }
+
+  function removeActiveTargetReticle() {
+    try {
+      if (activeTargetMarker && typeof activeTargetMarker.remove === 'function') activeTargetMarker.remove();
+    } catch (e) {}
+    activeTargetMarker = null;
+    if (activeTargetBoundMap && activeTargetMoveHandler && typeof activeTargetBoundMap.off === 'function') {
+      try { activeTargetBoundMap.off('move zoom viewreset zoomend', activeTargetMoveHandler); } catch (e) {}
+    }
+    activeTargetBoundMap = null;
+    activeTargetMoveHandler = null;
+    if (activeTargetDomEl && activeTargetDomEl.parentNode) activeTargetDomEl.parentNode.removeChild(activeTargetDomEl);
+    activeTargetDomEl = null;
+    activeTargetLastLl = null;
+  }
+
+  function renderActiveTargetReticle(ctxOpt = null) {
+    try {
+      if (!activeTrackedTarget || !Number.isFinite(activeTrackedTarget.lat) || !Number.isFinite(activeTrackedTarget.lng)) {
+        removeActiveTargetReticle();
+        return;
+      }
+      const ctx = ctxOpt || getLiveContext();
+      if (!ctx || !ctx.map) {
+        removeActiveTargetReticle();
+        return;
+      }
+      const curMapId = activeAdapter.getCurrentMapId(ctx);
+      const tMapId = Number(activeTrackedTarget.map_id || curMapId);
+      if (tMapId !== curMapId) {
+        removeActiveTargetReticle();
+        return;
+      }
+      const tf = CT.getTransform(activeAdapter.id, curMapId);
+      const ll = tf ? CT.canonicalToLeaflet(tf, activeTrackedTarget.lat, activeTrackedTarget.lng) : null;
+      if (!ll) {
+        removeActiveTargetReticle();
+        return;
+      }
+      const map = ctx.map;
+      const pane = ensurePlayerPane(map);
+      const html = buildTargetReticleHtml(Boolean(activeTrackedTarget.is_locked));
+      const L = window.L;
+      if (L && typeof L.marker === 'function' && typeof L.divIcon === 'function') {
+        if (activeTargetDomEl) {
+          removeActiveTargetReticle();
+        }
+        const icon = L.divIcon({
+          className: 'gh-target-reticle-leaflet-icon',
+          html,
+          iconSize: [48, 48],
+          iconAnchor: [24, 24]
+        });
+        if (!activeTargetMarker) {
+          activeTargetMarker = L.marker(ll, {
+            icon,
+            interactive: false,
+            zIndexOffset: 8800,
+            pane: pane ? 'ghPlayerPane' : undefined
+          }).addTo(map);
+        } else {
+          activeTargetMarker.setLatLng(ll);
+          const el = typeof activeTargetMarker.getElement === 'function' ? activeTargetMarker.getElement() : null;
+          const wrap = el ? el.querySelector('.gh-target-reticle-wrap') : null;
+          if (wrap) wrap.classList.toggle('is-locked', Boolean(activeTrackedTarget.is_locked));
+        }
+        return;
+      }
+      const hostPane = pane || (typeof map.getPane === 'function' ? map.getPane('overlayPane') : null) || map._container;
+      if (!hostPane) return;
+      if (!activeTargetDomEl || activeTargetBoundMap !== map) {
+        removeActiveTargetReticle();
+        activeTargetDomEl = document.createElement('div');
+        activeTargetDomEl.id = 'gh-active-target-reticle';
+        activeTargetDomEl.style.cssText = 'position:absolute;left:0;top:0;width:48px;height:48px;pointer-events:none;z-index:685;';
+        hostPane.appendChild(activeTargetDomEl);
+        activeTargetMoveHandler = () => {
+          if (!activeTargetDomEl || !activeTargetLastLl || !activeCtx || !activeCtx.map) return;
+          const pt = activeCtx.map.latLngToLayerPoint(activeTargetLastLl);
+          activeTargetDomEl.style.transform = `translate3d(${(pt.x - 24).toFixed(2)}px, ${(pt.y - 24).toFixed(2)}px, 0)`;
+        };
+        map.on('move zoom viewreset zoomend', activeTargetMoveHandler);
+        activeTargetBoundMap = map;
+      }
+      activeTargetLastLl = ll;
+      activeTargetDomEl.innerHTML = html;
+      if (typeof map.latLngToLayerPoint === 'function') {
+        const pt = map.latLngToLayerPoint(ll);
+        activeTargetDomEl.style.transform = `translate3d(${(pt.x - 24).toFixed(2)}px, ${(pt.y - 24).toFixed(2)}px, 0)`;
+      }
+    } catch (e) {}
+  }
+
+  function computeActiveTargetDistanceText() {
+    if (!activeTrackedTarget) return '';
+    let dist = null;
+    if (lastCanonicalPos
+      && Number(lastCanonicalPos.map_id || 2) === Number(activeTrackedTarget.map_id || 2)
+      && Number.isFinite(lastCanonicalPos.lat) && Number.isFinite(lastCanonicalPos.lng)
+      && Number.isFinite(activeTrackedTarget.lat) && Number.isFinite(activeTrackedTarget.lng)) {
+      dist = Math.hypot(activeTrackedTarget.lng - lastCanonicalPos.lng, activeTrackedTarget.lat - lastCanonicalPos.lat);
+    } else if (typeof activeTrackedTarget.distance_m === 'number' && Number.isFinite(activeTrackedTarget.distance_m)) {
+      dist = activeTrackedTarget.distance_m;
+    }
+    return (dist !== null && Number.isFinite(dist)) ? `${Math.round(dist)} m` : '';
+  }
+
+  function updateActiveTargetLiveDistance(ctxOpt = null) {
+    if (!activeTrackedTarget) return;
+    if (ctxOpt) {
+      const curMapId = activeAdapter.getCurrentMapId(ctxOpt);
+      if (Number(activeTrackedTarget.map_id || curMapId) !== curMapId) {
+        removeActiveTargetReticle();
+      } else if (!activeTargetMarker && !activeTargetDomEl) {
+        renderActiveTargetReticle(ctxOpt);
+      }
+    }
+    if (targetPreviewCardEl && targetPreviewCardEl.isConnected) {
+      const distEl = targetPreviewCardEl.querySelector('.gh-tp-dist');
+      if (distEl) {
+        const txt = computeActiveTargetDistanceText();
+        if (distEl.textContent !== txt) distEl.textContent = txt;
+      }
+    }
+  }
+
+  function renderActiveTargetPreviewCard() {
+    try {
+      if (!activeTrackedTarget || !activeTrackedTarget.id) {
+        if (targetPreviewCardEl && targetPreviewCardEl.parentNode) targetPreviewCardEl.parentNode.removeChild(targetPreviewCardEl);
+        targetPreviewCardEl = null;
+        return;
+      }
+      if (!targetPreviewCardEl || !document.body.contains(targetPreviewCardEl)) {
+        targetPreviewCardEl = document.createElement('div');
+        targetPreviewCardEl.id = 'gh-target-preview-card';
+        document.body.appendChild(targetPreviewCardEl);
+      }
+      targetPreviewCardEl.classList.toggle('is-locked', Boolean(activeTrackedTarget.is_locked));
+      targetPreviewCardEl.classList.toggle('is-collapsed', Boolean(targetPreviewCollapsed));
+      targetPreviewCardEl.classList.toggle('is-zoomed', Boolean(!targetPreviewCollapsed && targetPreviewZoomed));
+      targetPreviewCardEl.textContent = '';
+
+      const header = document.createElement('div');
+      header.className = 'gh-tp-header';
+      const focusArea = document.createElement('div');
+      focusArea.className = 'gh-tp-focus';
+      focusArea.title = tr('page.preview.focus_title', null, 'Click to center the map on this tracked target');
+      focusArea.addEventListener('click', () => {
+        if (targetPreviewCollapsed) {
+          targetPreviewCollapsed = false;
+          try { window.localStorage.setItem('gh_target_preview_collapsed', '0'); } catch (e) {}
+          renderActiveTargetPreviewCard();
+        }
+        const ctx = getLiveContext();
+        if (!ctx || !activeTrackedTarget) return;
+        const tf = CT.getTransform(activeAdapter.id, activeTrackedTarget.map_id || activeAdapter.getCurrentMapId(ctx));
+        const ll = tf ? CT.canonicalToLeaflet(tf, Number(activeTrackedTarget.lat), Number(activeTrackedTarget.lng)) : null;
+        if (ll) {
+          autoPanPinned = false;
+          ensureRecenterBtn();
+          ctx.map.setView(ll, Math.max(ctx.map.getZoom(), activeAdapter.ratioToZoom(ctx, 0.7)), { animate: true });
+        }
+      });
+
+      if (isSafeHttpUrl(activeTrackedTarget.icon_url)) {
+        const iconImg = document.createElement('img');
+        iconImg.className = 'gh-tp-icon';
+        iconImg.src = activeTrackedTarget.icon_url;
+        iconImg.alt = '';
+        iconImg.referrerPolicy = 'no-referrer';
+        iconImg.onerror = () => { iconImg.style.display = 'none'; };
+        focusArea.appendChild(iconImg);
+      } else {
+        const dot = document.createElement('span');
+        dot.className = 'gh-tp-diamond';
+        focusArea.appendChild(dot);
+      }
+
+      const titles = document.createElement('div');
+      titles.className = 'gh-tp-titles';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'gh-tp-name';
+      nameEl.textContent = String(activeTrackedTarget.name || activeTrackedTarget.category || activeTrackedTarget.id);
+      titles.appendChild(nameEl);
+
+      const meta = document.createElement('div');
+      meta.className = 'gh-tp-meta';
+      const distEl = document.createElement('span');
+      distEl.className = 'gh-tp-dist';
+      distEl.textContent = computeActiveTargetDistanceText();
+      meta.appendChild(distEl);
+
+      if (activeTrackedTarget.is_underground) {
+        const flBadge = document.createElement('span');
+        flBadge.className = activeTrackedTarget.floor_mismatch ? 'gh-tp-badge is-mismatch' : 'gh-tp-badge';
+        flBadge.textContent = activeTrackedTarget.floor_name ? String(activeTrackedTarget.floor_name) : 'UG';
+        meta.appendChild(flBadge);
+      }
+      if (activeTrackedTarget.is_locked) {
+        const lkBadge = document.createElement('span');
+        lkBadge.className = 'gh-tp-badge is-lock';
+        lkBadge.textContent = tr('page.preview.locked_badge', null, 'LOCKED');
+        meta.appendChild(lkBadge);
+      }
+      titles.appendChild(meta);
+      focusArea.appendChild(titles);
+
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'gh-tp-toggle';
+      toggleBtn.textContent = targetPreviewCollapsed ? tr('page.preview.show', null, 'Show') : '−';
+      toggleBtn.title = targetPreviewCollapsed ? tr('page.preview.show', null, 'Show') : tr('page.preview.hide', null, 'Hide');
+      toggleBtn.addEventListener('click', (evt) => {
+        evt.preventDefault();
+        evt.stopPropagation();
+        targetPreviewCollapsed = !targetPreviewCollapsed;
+        if (targetPreviewCollapsed) targetPreviewZoomed = false;
+        try { window.localStorage.setItem('gh_target_preview_collapsed', targetPreviewCollapsed ? '1' : '0'); } catch (e) {}
+        renderActiveTargetPreviewCard();
+      });
+
+      header.append(focusArea, toggleBtn);
+      targetPreviewCardEl.appendChild(header);
+
+      if (!targetPreviewCollapsed) {
+        const hasImg = isSafeHttpUrl(activeTrackedTarget.image_url);
+        const descText = activeTrackedTarget.description ? String(activeTrackedTarget.description).trim() : '';
+        if (hasImg || descText) {
+          const body = document.createElement('div');
+          body.className = 'gh-tp-body';
+          if (hasImg) {
+            const img = document.createElement('img');
+            img.className = 'gh-tp-img';
+            img.src = activeTrackedTarget.image_url;
+            img.alt = nameEl.textContent;
+            img.referrerPolicy = 'no-referrer';
+            img.title = tr('page.preview.zoom_title', null, 'Click to enlarge or shrink the guide preview');
+            img.onerror = () => { img.remove(); };
+            img.addEventListener('click', (evt) => {
+              evt.preventDefault();
+              evt.stopPropagation();
+              targetPreviewZoomed = !targetPreviewZoomed;
+              renderActiveTargetPreviewCard();
+            });
+            body.appendChild(img);
+          }
+          if (descText) {
+            const descEl = document.createElement('div');
+            descEl.className = 'gh-tp-desc';
+            descEl.textContent = descText;
+            body.appendChild(descEl);
+          }
+          targetPreviewCardEl.appendChild(body);
+        }
+      }
+    } catch (e) {}
+  }
+
+  function setActiveTrackedTarget(targetOrNull) {
+    if (targetOrNull && typeof targetOrNull === 'object' && targetOrNull.id !== undefined && targetOrNull.id !== null && String(targetOrNull.id).trim() !== '') {
+      const nextId = String(targetOrNull.id);
+      if (!activeTrackedTarget || activeTrackedTarget.id !== nextId) {
+        targetPreviewZoomed = false;
+      }
+      activeTrackedTarget = {
+        id: nextId,
+        name: String(targetOrNull.name || targetOrNull.category || nextId),
+        category: String(targetOrNull.category || ''),
+        map_id: Number(targetOrNull.map_id || 2),
+        lat: Number(targetOrNull.lat),
+        lng: Number(targetOrNull.lng),
+        distance_m: (typeof targetOrNull.distance_m === 'number' && Number.isFinite(targetOrNull.distance_m)) ? targetOrNull.distance_m : null,
+        is_locked: Boolean(targetOrNull.is_locked),
+        is_underground: Boolean(targetOrNull.is_underground),
+        floor_id: targetOrNull.floor_id !== undefined && targetOrNull.floor_id !== null ? String(targetOrNull.floor_id) : null,
+        floor_name: targetOrNull.floor_name ? String(targetOrNull.floor_name) : null,
+        floor_mismatch: Boolean(targetOrNull.floor_mismatch),
+        icon_url: targetOrNull.icon_url ? String(targetOrNull.icon_url) : '',
+        image_url: targetOrNull.image_url ? String(targetOrNull.image_url) : '',
+        description: targetOrNull.description ? String(targetOrNull.description) : ''
+      };
+    } else {
+      activeTrackedTarget = null;
+      targetPreviewZoomed = false;
+    }
+    renderActiveTargetReticle();
+    renderActiveTargetPreviewCard();
+  }
+
   function refreshLocalizedUi() {
     if (document.getElementById('gh-recenter-btn')) {
       ensureRecenterBtn();
     }
     if (document.getElementById('gh-target-lock-pill')) {
       renderTargetLockPill();
+    }
+    if (document.getElementById('gh-target-preview-card')) {
+      renderActiveTargetPreviewCard();
     }
     syncPopupNavigateButtonState();
     if (activeWebRoute && activeWebRoute.active) {
@@ -1256,6 +1667,7 @@
     tspMoveHandler = null;
     if (tspSvgEl && tspSvgEl.parentNode) tspSvgEl.parentNode.removeChild(tspSvgEl);
     tspSvgEl = null;
+    removeActiveTargetReticle();
     boundDragContainer = null;
   }
 
@@ -2430,6 +2842,7 @@
     lastCanonicalPos = { lat, lng, map_id: targetMapId };
 
     const ctx = getLiveContext();
+    if (ctx) updateActiveTargetLiveDistance(ctx);
     if (!ctx) return;
 
     syncRouteOverlayForMapChange(ctx);
@@ -2620,7 +3033,10 @@
     if (!data || typeof data !== 'object') return;
     switch (data.type) {
       case 'ENGINE_STATE_UPDATED':
-        if (typeof data.engine_active === 'boolean') engineActive = data.engine_active;
+        if (typeof data.engine_active === 'boolean') {
+          engineActive = data.engine_active;
+          if (!engineActive) setActiveTrackedTarget(null);
+        }
         break;
       case 'AUTO_SYNC_UPDATED':
         if (typeof data.auto_sync === 'boolean') autoSyncEnabled = data.auto_sync;
@@ -2683,7 +3099,23 @@
           lockedTarget = null;
         }
         renderTargetLockPill();
+        if (lockedTarget && (!activeTrackedTarget || activeTrackedTarget.id === String(lockedTarget.id))) {
+          setActiveTrackedTarget(Object.assign({}, activeTrackedTarget || {}, lockedTarget, { is_locked: true }));
+        } else if (!lockedTarget && activeTrackedTarget && activeTrackedTarget.is_locked) {
+          setActiveTrackedTarget(Object.assign({}, activeTrackedTarget, { is_locked: false }));
+        }
         syncPopupNavigateButtonState();
+        break;
+      }
+      case 'ACTIVE_TARGET_UPDATED': {
+        const nextTgt = data.active_target || null;
+        const tgtId = nextTgt && nextTgt.id !== undefined && nextTgt.id !== null ? String(nextTgt.id) : '';
+        const provMatch = !data.target_provider || String(data.target_provider).toLowerCase() === activeAdapter.id;
+        if (nextTgt && provMatch && tgtId.startsWith(`${activeAdapter.id}:`)) {
+          setActiveTrackedTarget(nextTgt);
+        } else {
+          setActiveTrackedTarget(null);
+        }
         break;
       }
       case 'ROUTE_UPDATED':

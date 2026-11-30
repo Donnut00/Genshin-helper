@@ -1436,6 +1436,7 @@ impl AppState {
             self.nav_hud.set_guide_suggestion(
                 guide.suggestion.map(|(i, n)| (guide.pin_id.as_str(), i, n)),
             );
+            self.broadcast_active_target();
         }
     }
 
@@ -1537,6 +1538,100 @@ impl AppState {
         );
     }
 
+    /// Builds a lightweight wire payload for the currently tracked navigation target
+    /// (`nav_controller.current_target()`), including localized title, floor badge,
+    /// distance, lock state, and guide preview image/description when available.
+    pub fn build_active_target_payload(&self) -> Value {
+        let lang = get_language();
+        let (target_opt, is_locked, snap_dist_m, floor_mismatch) = {
+            let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+            let tgt = nav.current_target().cloned();
+            let locked_id = nav.locked_target_pin().map(|p| p.id.as_str());
+            let is_locked = tgt
+                .as_ref()
+                .is_some_and(|t| locked_id == Some(t.id.as_str()));
+            let (dist, fm) = nav
+                .last_guidance()
+                .filter(|g| g.target.as_ref().map(|t| &t.id) == tgt.as_ref().map(|t| &t.id))
+                .map(|g| (g.target_distance_m, g.floor_mismatch))
+                .unwrap_or((None, false));
+            (tgt, is_locked, dist, fm)
+        };
+
+        let Some(pin) = target_opt else {
+            return Value::Null;
+        };
+
+        let mut display_name = pin.display_name().to_owned();
+        if let Some(lid) = pin.label_id.or(pin.category_id)
+            && lid > 0
+            && let Some(cat_name) =
+                self.label_catalog
+                    .get_label(pin.map_id, Some(lid as i32), Some(&lang))
+            && !cat_name.trim().is_empty()
+            && (gh_core::nav_controller::is_generic_pin_name(&display_name)
+                || display_name == pin.category)
+        {
+            display_name = cat_name;
+        }
+
+        let dist_m = snap_dist_m.or_else(|| {
+            let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+            let lp = gs.last_pos.as_ref()?;
+            let pmid = json_i64(lp.get("map_id")).map(|v| v as i32)?;
+            if pmid != pin.map_id {
+                return None;
+            }
+            let plat = json_f64(lp.get("lat"))?;
+            let plng = json_f64(lp.get("lng"))?;
+            let d = (pin.lng - plng).hypot(pin.lat - plat);
+            d.is_finite().then_some(d)
+        });
+
+        let floor_label = pin
+            .floor_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let fid = pin.floor_id.as_deref()?.trim().parse::<i32>().ok()?;
+                self.maps_db.resolve_floor_label(pin.map_id, fid)
+            });
+
+        json!({
+            "id": pin.id,
+            "name": display_name,
+            "category": pin.category,
+            "map_id": pin.map_id,
+            "lat": pin.lat,
+            "lng": pin.lng,
+            "distance_m": dist_m.map(|d| (d * 10.0).round() / 10.0),
+            "is_locked": is_locked,
+            "is_underground": pin.is_underground,
+            "floor_id": pin.floor_id,
+            "floor_name": floor_label,
+            "floor_mismatch": floor_mismatch,
+            "icon_url": pin.icon_url,
+            "image_url": pin.image_url,
+            "description": pin.description,
+        })
+    }
+
+    /// Broadcasts the currently tracked target pin to all connected browser map tabs
+    /// as an ephemeral event (coalesced by type, never evicts durable events).
+    pub fn broadcast_active_target(&self) {
+        let payload = if self.engine_active.load(Ordering::Acquire) {
+            self.build_active_target_payload()
+        } else {
+            Value::Null
+        };
+        self.server.broadcast_ephemeral(json!({
+            "type": "ACTIVE_TARGET_UPDATED",
+            "active_target": payload,
+        }));
+    }
+
     pub fn set_engine_active(&self, active: bool) -> bool {
         self.engine_active.store(active, Ordering::Release);
         self.server.set_engine_active(active);
@@ -1574,6 +1669,7 @@ impl AppState {
                 .reset();
             self.pause_minimap_tracker("standby");
             self.nav_hud.hide();
+            self.broadcast_active_target();
         }
         self.refresh_tray_state();
         active
@@ -2323,6 +2419,7 @@ impl AppState {
             );
         }
         self.audio.play("success", false);
+        self.broadcast_active_target();
         self.push_lan_snapshot(true);
         self.maybe_notify_route_section_completion();
     }
@@ -2370,6 +2467,7 @@ impl AppState {
             );
             self.audio.play("info", false);
         }
+        self.broadcast_active_target();
         self.push_lan_snapshot(true);
     }
 
@@ -2462,6 +2560,7 @@ impl AppState {
             self.broadcast_target_lock_state();
             self.push_lan_snapshot(true);
         }
+        self.broadcast_active_target();
         if let Some(name) = nxt_name {
             self.nav_flash("hud.flash.next", HudPalette::Info, 2.0, &[("name", &name)]);
         } else {
@@ -2484,6 +2583,7 @@ impl AppState {
             self.broadcast_target_lock_state();
             self.push_lan_snapshot(true);
         }
+        self.broadcast_active_target();
         if let Some(name) = prv_name {
             self.nav_flash("hud.flash.prev", HudPalette::Info, 2.0, &[("name", &name)]);
         } else {
@@ -2521,6 +2621,7 @@ impl AppState {
             nav.reset_to_player(plat, plng, pmid, pfid.as_deref(), pug)
                 .map(|p| p.display_name().to_owned())
         };
+        self.broadcast_active_target();
         self.push_lan_snapshot(true);
         if let Some(name) = name {
             self.nav_flash("hud.flash.reset", HudPalette::Info, 2.2, &[("name", &name)]);
@@ -4490,5 +4591,63 @@ mod tests {
             }
         }
         assert!(silent.is_empty(), "hotkeys with no in-game feedback: {silent:?}");
+    }
+
+    #[test]
+    fn active_target_payload_and_broadcast_track_current_pin() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_state_active_target_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state(&root);
+
+        assert!(state.build_active_target_payload().is_null());
+
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(
+                vec![NavPin {
+                    id: "424242".into(),
+                    name: "Luxurious Chest".into(),
+                    category: "Luxurious Chest".into(),
+                    map_id: 2,
+                    lat: 120.0,
+                    lng: 240.0,
+                    is_underground: true,
+                    floor_id: Some("901".into()),
+                    floor_name: Some("B1".into()),
+                    image_url: "https://example.com/chest.webp".into(),
+                    description: "Behind the waterfall".into(),
+                    ..Default::default()
+                }],
+                true,
+                None,
+            );
+            let _ = nav.compute_guidance(120.0, 225.0, Some(90.0), 2, Some("901"), true, "TRACKING", "B1");
+        }
+
+        let payload = state.build_active_target_payload();
+        assert_eq!(payload["id"], json!("424242"));
+        assert_eq!(payload["name"], json!("Luxurious Chest"));
+        assert_eq!(payload["map_id"], json!(2));
+        assert_eq!(payload["distance_m"], json!(15.0));
+        assert_eq!(payload["is_underground"], json!(true));
+        assert_eq!(payload["floor_name"], json!("B1"));
+        assert_eq!(payload["image_url"], json!("https://example.com/chest.webp"));
+        assert_eq!(payload["description"], json!("Behind the waterfall"));
+
+        let seq_before = state.server.latest_seq();
+        state.broadcast_active_target();
+        assert!(state.server.latest_seq() > seq_before);
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

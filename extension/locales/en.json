@@ -519,5 +519,10 @@
   "importer.err.read_failed": "Failed to read tab data: {error}",
   "importer.err.preview_failed": "Coordinate matching error: {error}",
   "importer.err.no_pins_found": "No pins found belonging to the 7 permanent maps in the source data.",
-  "importer.err.invalid_json": "Invalid JSON file: {error}"
+  "importer.err.invalid_json": "Invalid JSON file: {error}",
+  "page.preview.hide": "Hide",
+  "page.preview.show": "Show",
+  "page.preview.focus_title": "Click to center the map on this tracked target",
+  "page.preview.locked_badge": "LOCKED",
+  "page.preview.zoom_title": "Click to enlarge or shrink the guide preview"
 }
