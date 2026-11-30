@@ -1669,7 +1669,6 @@ impl AppState {
                 .reset();
             self.pause_minimap_tracker("standby");
             self.nav_hud.hide();
-            self.broadcast_active_target();
         }
         self.refresh_tray_state();
         active
