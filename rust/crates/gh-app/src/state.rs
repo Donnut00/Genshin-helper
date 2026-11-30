@@ -4593,8 +4593,8 @@ mod tests {
         assert!(silent.is_empty(), "hotkeys with no in-game feedback: {silent:?}");
     }
 
-    #[test]
-    fn active_target_payload_and_broadcast_track_current_pin() {
+    #[tokio::test]
+    async fn active_target_payload_and_broadcast_track_current_pin() {
         let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
             "gh_app_state_active_target_{}_{seq}",
@@ -4603,6 +4603,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let state = make_test_state(&root);
+        let _port = state.server.start().await.expect("start sync server");
 
         assert!(state.build_active_target_payload().is_null());
 
@@ -4643,6 +4644,7 @@ mod tests {
         state.broadcast_active_target();
         assert!(state.server.latest_seq() > seq_before);
 
+        state.server.stop().await;
         state.nav_hud.close();
         state.hud_toast.close();
         state.guide_fetcher.stop();
