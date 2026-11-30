@@ -181,7 +181,7 @@ impl BackButtonGestureEngine {
         for btn in ALL_BUTTONS {
             let idx = btn as usize;
             let pressed = pressed_arr[idx];
-            let (tap_act, hold_act, dbl_act) = self.actions_for(btn);
+            let (tap_act, hold_act, dbl_act) = Self::actions_for(&self.config, btn);
             let slot = &mut self.slots[idx];
 
             if tap_act.is_empty() && hold_act.is_empty() && dbl_act.is_empty() {
@@ -260,27 +260,27 @@ impl BackButtonGestureEngine {
         self.update(cur, now_ms, active)
     }
 
-    fn actions_for(&self, btn: BackButton) -> (&str, &str, &str) {
+    fn actions_for(config: &SteamControllerConfig, btn: BackButton) -> (&str, &str, &str) {
         match btn {
             BackButton::L5 => (
-                &self.config.l5_tap,
-                &self.config.l5_hold,
-                &self.config.l5_double_tap,
+                &config.l5_tap,
+                &config.l5_hold,
+                &config.l5_double_tap,
             ),
             BackButton::R5 => (
-                &self.config.r5_tap,
-                &self.config.r5_hold,
-                &self.config.r5_double_tap,
+                &config.r5_tap,
+                &config.r5_hold,
+                &config.r5_double_tap,
             ),
             BackButton::L4 => (
-                &self.config.l4_tap,
-                &self.config.l4_hold,
-                &self.config.l4_double_tap,
+                &config.l4_tap,
+                &config.l4_hold,
+                &config.l4_double_tap,
             ),
             BackButton::R4 => (
-                &self.config.r4_tap,
-                &self.config.r4_hold,
-                &self.config.r4_double_tap,
+                &config.r4_tap,
+                &config.r4_hold,
+                &config.r4_double_tap,
             ),
         }
     }
