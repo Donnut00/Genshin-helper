@@ -9,7 +9,7 @@ use gh_core::config::AppConfig;
 use gh_core::frame::{FrameBuf, PixelFormat, RectI32};
 use gh_core::i18n::{get_language, t};
 use gh_core::multimap::MultimapDb;
-use gh_core::nav_controller::NavState;
+use gh_core::nav_controller::{NavState, NearbyPinSnapshot};
 use gh_core::ui_layout::{compute_tracker_hud_crop, compute_ui_layout};
 use gh_cv::locator::{DEFAULT_AREA_NAMES, LocateResult, MapLocator};
 use gh_cv::map_m_guard::{LIVE_FIX_MAX_PAUSE_S, LiveMinimapFix, map_m_locate_conflict};
@@ -229,6 +229,80 @@ pub const fn decide_session_frame_keep(
         return SessionFrameDecision::KeepForcedSettling;
     }
     SessionFrameDecision::Drop
+}
+
+/// Target part of [`NavDiagSnapshot`] (owned copies of what the report needs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NavDiagTarget {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub lat: f64,
+    pub lng: f64,
+}
+
+/// Per-tick navigation diagnostic snapshot. Stored typed (no `serde_json::Value` tree is built
+/// per tick); [`NavDiagSnapshot::to_value`] produces the report JSON only when a diagnostics
+/// report reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NavDiagSnapshot {
+    pub state: &'static str,
+    pub target: Option<NavDiagTarget>,
+    pub distance_m: f64,
+    pub bearing_deg: Option<f64>,
+    pub delta_deg: Option<f64>,
+    pub route_mode: &'static str,
+    pub floor_mismatch: bool,
+    pub remaining_count: usize,
+    pub lat: f64,
+    pub lng: f64,
+    pub map_id: i32,
+    pub floor_id: Option<i32>,
+    pub floor_name: String,
+    pub is_underground: bool,
+    pub view_heading: Option<f64>,
+    pub camera_heading: Option<f64>,
+    pub body_heading: Option<f64>,
+    pub used_heading: Option<f64>,
+    pub hud_visible: bool,
+    pub nearby: Vec<NearbyPinSnapshot>,
+}
+
+impl NavDiagSnapshot {
+    /// Same JSON the per-tick `json!` builder used to produce (same keys, nulls, numbers).
+    pub fn to_value(&self) -> Value {
+        let tgt = self.target.as_ref();
+        json!({
+            "state": self.state,
+            "target_id": tgt.map(|t| t.id.as_str()),
+            "target_name": tgt.map(|t| t.name.as_str()),
+            "target_category": tgt.map(|t| t.category.as_str()),
+            "target_lat": tgt.map(|t| t.lat),
+            "target_lng": tgt.map(|t| t.lng),
+            "distance_m": self.distance_m,
+            "bearing_deg": self.bearing_deg,
+            "delta_deg": self.delta_deg,
+            "route_mode": self.route_mode,
+            "floor_mismatch": self.floor_mismatch,
+            "remaining_count": self.remaining_count,
+            "player": {
+                "lat": self.lat,
+                "lng": self.lng,
+                "map_id": self.map_id,
+                "floor_id": self.floor_id,
+                "floor_name": self.floor_name,
+                "is_underground": self.is_underground,
+            },
+            "heading": {
+                "view": self.view_heading,
+                "camera": self.camera_heading,
+                "body": self.body_heading,
+                "used": self.used_heading,
+            },
+            "hud_visible": self.hud_visible,
+            "nearby": self.nearby,
+        })
+    }
 }
 
 pub struct TickOutput {
@@ -1611,37 +1685,34 @@ pub fn apply_tick_output(
                         summary.nav_state = Some(guidance.state.as_str().to_owned());
 
                         {
-                            let tgt = guidance.target.as_ref();
-                            let snap = json!({
-                                "state": guidance.state.as_str(),
-                                "target_id": tgt.map(|t| t.id.as_str()),
-                                "target_name": tgt.map(|t| t.display_name()),
-                                "target_category": tgt.map(|t| t.category.as_str()),
-                                "target_lat": tgt.map(|t| t.lat),
-                                "target_lng": tgt.map(|t| t.lng),
-                                "distance_m": guidance.distance_m,
-                                "bearing_deg": guidance.bearing_deg,
-                                "delta_deg": guidance.delta_deg,
-                                "route_mode": guidance.route_mode.as_str(),
-                                "floor_mismatch": guidance.floor_mismatch,
-                                "remaining_count": guidance.remaining_count,
-                                "player": {
-                                    "lat": eff_lat,
-                                    "lng": eff_lng,
-                                    "map_id": eff_map_id,
-                                    "floor_id": eff_floor_id,
-                                    "floor_name": eff_floor_name,
-                                    "is_underground": eff_is_ug,
-                                },
-                                "heading": {
-                                    "view": pose.view_heading,
-                                    "camera": pose.camera_heading,
-                                    "body": pose.body_heading,
-                                    "used": eff_heading,
-                                },
-                                "hud_visible": rt.nav_hud_visible,
-                                "nearby": nearby_snap,
-                            });
+                            let snap = NavDiagSnapshot {
+                                state: guidance.state.as_str(),
+                                target: guidance.target.as_ref().map(|t| NavDiagTarget {
+                                    id: t.id.clone(),
+                                    name: t.display_name(),
+                                    category: t.category.clone(),
+                                    lat: t.lat,
+                                    lng: t.lng,
+                                }),
+                                distance_m: guidance.distance_m,
+                                bearing_deg: guidance.bearing_deg,
+                                delta_deg: guidance.delta_deg,
+                                route_mode: guidance.route_mode.as_str(),
+                                floor_mismatch: guidance.floor_mismatch,
+                                remaining_count: guidance.remaining_count,
+                                lat: eff_lat,
+                                lng: eff_lng,
+                                map_id: eff_map_id,
+                                floor_id: eff_floor_id,
+                                floor_name: eff_floor_name.clone(),
+                                is_underground: eff_is_ug,
+                                view_heading: pose.view_heading,
+                                camera_heading: pose.camera_heading,
+                                body_heading: pose.body_heading,
+                                used_heading: eff_heading,
+                                hud_visible: rt.nav_hud_visible,
+                                nearby: nearby_snap,
+                            };
                             *state
                                 .nav_state_snapshot
                                 .lock()
@@ -3471,7 +3542,10 @@ mod tests {
 
     // ---- AP2: per-tick nav diagnostic snapshot (oracle + bench) ----
     mod nav_diag_snapshot {
-        use gh_core::nav_controller::{NavGuidance, NavPin, NavRouteMode, NavState, NearbyPinSnapshot};
+        use super::super::{NavDiagSnapshot, NavDiagTarget};
+        use gh_core::nav_controller::{
+            NavGuidance, NavPin, NavRouteMode, NavState, NearbyPinSnapshot,
+        };
         use serde_json::{Value, json};
         use std::hint::black_box;
         use std::time::Instant;
@@ -3495,7 +3569,7 @@ mod tests {
                 }
             }
             pub fn of(&mut self) -> Option<f64> {
-                if self.next() % 4 == 0 { None } else { Some(self.f()) }
+                if self.next().is_multiple_of(4) { None } else { Some(self.f()) }
             }
             pub fn s(&mut self) -> String {
                 const P: [&str; 6] = ["", "  ", "Oculus", "tëst \"q\" \n", "日本", "12"];
@@ -3509,7 +3583,7 @@ mod tests {
             pub lat: f64,
             pub lng: f64,
             pub map_id: i32,
-            pub floor_id: Option<i64>,
+            pub floor_id: Option<i32>,
             pub floor_name: String,
             pub is_ug: bool,
             pub view: Option<f64>,
@@ -3519,6 +3593,7 @@ mod tests {
             pub hud_visible: bool,
         }
 
+        #[allow(clippy::field_reassign_with_default)]
         pub(super) fn gen_input(r: &mut Rng, n_nearby: usize) -> Input {
             let states = [
                 NavState::Idle,
@@ -3531,7 +3606,7 @@ mod tests {
             g.distance_m = r.f();
             g.bearing_deg = r.of();
             g.delta_deg = r.of();
-            g.floor_mismatch = r.next() % 2 == 0;
+            g.floor_mismatch = r.next().is_multiple_of(2);
             g.remaining_count = (r.next() % 500) as usize;
             g.route_mode = [
                 NavRouteMode::Direct,
@@ -3539,7 +3614,7 @@ mod tests {
                 NavRouteMode::Waypoint,
                 NavRouteMode::None,
             ][(r.next() % 4) as usize];
-            if r.next() % 4 != 0 {
+            if !r.next().is_multiple_of(4) {
                 let mut p = NavPin::default();
                 p.id = r.s();
                 p.name = r.s();
@@ -3555,8 +3630,8 @@ mod tests {
                     category: r.s(),
                     priority_tier: (r.next() % 9) as i32 - 4,
                     distance_m: r.f(),
-                    floor_id: if r.next() % 2 == 0 { None } else { Some(r.s()) },
-                    underground: r.next() % 2 == 0,
+                    floor_id: if r.next().is_multiple_of(2) { None } else { Some(r.s()) },
+                    underground: r.next().is_multiple_of(2),
                     status: ["collected", "skipped", "blacklisted", "eligible"]
                         [(r.next() % 4) as usize],
                 })
@@ -3567,14 +3642,14 @@ mod tests {
                 lat: r.f(),
                 lng: r.f(),
                 map_id: (r.next() % 20) as i32,
-                floor_id: if r.next() % 2 == 0 { None } else { Some((r.next() % 9) as i64) },
+                floor_id: if r.next().is_multiple_of(2) { None } else { Some((r.next() % 9) as i32) },
                 floor_name: r.s(),
-                is_ug: r.next() % 2 == 0,
+                is_ug: r.next().is_multiple_of(2),
                 view: r.of(),
                 camera: r.of(),
                 body: r.of(),
                 heading: r.of(),
-                hud_visible: r.next() % 2 == 0,
+                hud_visible: r.next().is_multiple_of(2),
             }
         }
 
@@ -3620,6 +3695,51 @@ mod tests {
             })
         }
 
+        /// Mirrors the field mapping in `apply_tick_output`.
+        fn new_build(i: &Input, nearby_snap: Vec<NearbyPinSnapshot>) -> NavDiagSnapshot {
+            let guidance = &i.guidance;
+            NavDiagSnapshot {
+                state: guidance.state.as_str(),
+                target: guidance.target.as_ref().map(|t| NavDiagTarget {
+                    id: t.id.clone(),
+                    name: t.display_name(),
+                    category: t.category.clone(),
+                    lat: t.lat,
+                    lng: t.lng,
+                }),
+                distance_m: guidance.distance_m,
+                bearing_deg: guidance.bearing_deg,
+                delta_deg: guidance.delta_deg,
+                route_mode: guidance.route_mode.as_str(),
+                floor_mismatch: guidance.floor_mismatch,
+                remaining_count: guidance.remaining_count,
+                lat: i.lat,
+                lng: i.lng,
+                map_id: i.map_id,
+                floor_id: i.floor_id,
+                floor_name: i.floor_name.clone(),
+                is_underground: i.is_ug,
+                view_heading: i.view,
+                camera_heading: i.camera,
+                body_heading: i.body,
+                used_heading: i.heading,
+                hud_visible: i.hud_visible,
+                nearby: nearby_snap,
+            }
+        }
+
+        #[test]
+        fn typed_snapshot_serializes_byte_identical_to_old_json() {
+            let mut r = Rng(0xA2);
+            for n in 0..3000usize {
+                let i = gen_input(&mut r, n % 8);
+                let old = old_build(&i, i.nearby.clone());
+                let new = new_build(&i, i.nearby.clone()).to_value();
+                assert_eq!(old.to_string(), new.to_string(), "case {n}");
+                assert_eq!(old, new, "case {n}");
+            }
+        }
+
         #[test]
         fn old_builder_shape_is_frozen() {
             let mut i = gen_input(&mut Rng(1), 0);
@@ -3644,24 +3764,47 @@ mod tests {
             let mut r = Rng(42);
             let inputs: Vec<Input> = (0..64).map(|_| gen_input(&mut r, 6)).collect();
             let iters = 100_000usize;
-            let mut samples = Vec::new();
-            for round in 0..7 {
-                let t = Instant::now();
-                for k in 0..iters {
-                    let i = &inputs[k & 63];
-                    black_box(old_build(i, i.nearby.clone()));
+            let mut old_s = Vec::new();
+            let mut new_s = Vec::new();
+            for round in 0..8 {
+                let (first_old, ns_old, ns_new);
+                let run_old = || {
+                    let t = Instant::now();
+                    for k in 0..iters {
+                        let i = &inputs[k & 63];
+                        black_box(old_build(i, i.nearby.clone()));
+                    }
+                    t.elapsed().as_nanos() as f64 / iters as f64
+                };
+                let run_new = || {
+                    let t = Instant::now();
+                    for k in 0..iters {
+                        let i = &inputs[k & 63];
+                        black_box(new_build(i, i.nearby.clone()));
+                    }
+                    t.elapsed().as_nanos() as f64 / iters as f64
+                };
+                first_old = round % 2 == 0;
+                if first_old {
+                    ns_old = run_old();
+                    ns_new = run_new();
+                } else {
+                    ns_new = run_new();
+                    ns_old = run_old();
                 }
-                let ns = t.elapsed().as_nanos() as f64 / iters as f64;
                 if round > 0 {
-                    samples.push(ns);
+                    old_s.push(ns_old);
+                    new_s.push(ns_new);
                 }
             }
-            samples.sort_by(f64::total_cmp);
-            println!(
-                "old json! snapshot (6 nearby): median {:.0} ns/tick, min {:.0} ns/tick",
-                samples[samples.len() / 2],
-                samples[0]
-            );
+            for (name, v) in [("old json!", &mut old_s), ("new typed", &mut new_s)] {
+                v.sort_by(f64::total_cmp);
+                println!(
+                    "{name} snapshot (6 nearby): median {:.0} ns/tick, min {:.0} ns/tick",
+                    v[v.len() / 2],
+                    v[0]
+                );
+            }
         }
     }
 }

@@ -349,7 +349,7 @@ pub struct AppState {
     pub engine_active: AtomicBool,
     pub anchor_seq: AtomicU64,
     pub game_state: Mutex<GameState>,
-    pub nav_state_snapshot: Mutex<Option<Value>>,
+    pub nav_state_snapshot: Mutex<Option<crate::tracking_loop::NavDiagSnapshot>>,
     pub nav_controller: Mutex<NavigationController>,
     pub route_state: Mutex<RouteState>,
     pub nav_mark_confirm: Mutex<NavMarkConfirm>,

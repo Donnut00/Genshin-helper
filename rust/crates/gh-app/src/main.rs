@@ -411,7 +411,6 @@ async fn main() {
     *label_hud_holder.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&nav_hud));
 
     let srv_for_diag = server.clone();
-    let nav_snap_reader_slot: Arc<Mutex<Option<Arc<AppState>>>> = Arc::clone(&state_slot);
     let game_rect_reader_slot: Arc<Mutex<Option<Arc<AppState>>>> = Arc::clone(&state_slot);
     let env_health_reader_slot: Arc<Mutex<Option<Arc<AppState>>>> = Arc::clone(&state_slot);
     let minimap_ring = diagnostics::MinimapPreLostRingBuffer::default();
@@ -422,17 +421,21 @@ async fn main() {
             Some(Arc::clone(&locator)),
             Arc::clone(&config_arc),
             Arc::new(move || srv_for_diag.last_browser_state()),
-            Arc::new(move || {
-                nav_snap_reader_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .and_then(|st| {
-                        st.nav_state_snapshot
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone()
-                    })
+            Arc::new({
+                let nav_diag_slot = Arc::clone(&state_slot);
+                move || {
+                    nav_diag_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .and_then(|st| {
+                            st.nav_state_snapshot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .map(gh_app::tracking_loop::NavDiagSnapshot::to_value)
+                        })
+                }
             }),
             Arc::new(move || {
                 game_rect_reader_slot
