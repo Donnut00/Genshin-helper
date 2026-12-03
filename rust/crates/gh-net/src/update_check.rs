@@ -28,7 +28,7 @@ use subtle::ConstantTimeEq;
 
 /// Canonical GitHub repository slug (`owner/repo`) for official Genshin-Helper releases.
 /// Release source for in-app updates. This fork publishes its own builds, so it must not follow
-/// the upstream repo (`tuanminh26596/Genshin-helper`), whose releases would replace fork fixes.
+/// the repository it was forked from, whose releases would replace fork fixes.
 pub const DEFAULT_GITHUB_REPO: &str = "Donnut00/Genshin-helper";
 
 /// Default GitHub REST API base URL.
@@ -1187,7 +1187,7 @@ mod tests {
     #[test]
     fn url_allowlist_enforces_https_and_github_hosts() {
         assert!(is_allowed_asset_url(
-            "https://github.com/tuanminh26596/Genshin-helper/releases/download/v5.7.0/GenshinHelper-Setup-v5.7.0.exe",
+            "https://github.com/Donnut00/Genshin-helper/releases/download/v5.7.0/GenshinHelper-Setup-v5.7.0.exe",
             false
         ));
         assert!(is_allowed_asset_url(
@@ -1200,7 +1200,7 @@ mod tests {
         ));
 
         assert!(!is_allowed_asset_url(
-            "http://github.com/tuanminh26596/Genshin-helper/releases/download/v5.7.0/asset.exe",
+            "http://github.com/Donnut00/Genshin-helper/releases/download/v5.7.0/asset.exe",
             false
         ));
         assert!(!is_allowed_asset_url(
@@ -1233,7 +1233,7 @@ mod tests {
             let sums_dl = format!("{base}/download/SHA256SUMS.txt");
             let release_json = serde_json::json!({
                 "tag_name": "v5.7.0",
-                "html_url": "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.7.0",
+                "html_url": "https://github.com/Donnut00/Genshin-helper/releases/tag/v5.7.0",
                 "assets": [
                     {
                         "name": setup_name,
@@ -1312,7 +1312,7 @@ mod tests {
         assert!(res.has_update);
         assert_eq!(
             res.release_url,
-            "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.7.0"
+            "https://github.com/Donnut00/Genshin-helper/releases/tag/v5.7.0"
         );
         assert_eq!(
             res.installer_asset,
@@ -1347,11 +1347,11 @@ mod tests {
         // 2. Release without SHA256SUMS.txt succeeds with checksum_verified_present = false.
         let no_sums_json = serde_json::json!({
             "tag_name": "v5.7.0",
-            "html_url": "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.7.0",
+            "html_url": "https://github.com/Donnut00/Genshin-helper/releases/tag/v5.7.0",
             "assets": [
                 {
                     "name": "GenshinHelper-Setup-v5.7.0.exe",
-                    "browser_download_url": "https://github.com/tuanminh26596/Genshin-helper/releases/download/v5.7.0/GenshinHelper-Setup-v5.7.0.exe",
+                    "browser_download_url": "https://github.com/Donnut00/Genshin-helper/releases/download/v5.7.0/GenshinHelper-Setup-v5.7.0.exe",
                     "size": 12345u64
                 }
             ]
@@ -1383,7 +1383,7 @@ mod tests {
         // 3. Untrusted installer download host fails closed.
         let evil_json = serde_json::json!({
             "tag_name": "v5.7.0",
-            "html_url": "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.7.0",
+            "html_url": "https://github.com/Donnut00/Genshin-helper/releases/tag/v5.7.0",
             "assets": [
                 {
                     "name": "GenshinHelper-Setup-v5.7.0.exe",
@@ -1422,11 +1422,11 @@ mod tests {
             "name": "Genshin-Helper v5.8.0 Public",
             "body": "## Highlights\r\n- 1-Click verified updater\r\n- Faster tracking\r\n",
             "published_at": "2026-11-26T00:00:00Z",
-            "html_url": "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.8.0",
+            "html_url": "https://github.com/Donnut00/Genshin-helper/releases/tag/v5.8.0",
             "assets": [
                 {
                     "name": setup_name,
-                    "browser_download_url": format!("https://github.com/tuanminh26596/Genshin-helper/releases/download/v5.8.0/{setup_name}"),
+                    "browser_download_url": format!("https://github.com/Donnut00/Genshin-helper/releases/download/v5.8.0/{setup_name}"),
                     "size": 1024u64
                 }
             ]
