@@ -1256,15 +1256,20 @@ mod tests {
                     );
                     black_box(run(false));
                     black_box(run(true));
-                    let mut times = [[0; 9]; 2];
-                    for sample in 0..9 {
-                        for version in [sample % 2, 1 - sample % 2] {
+                    let [mut production, mut reference] = [[0; 9]; 2];
+                    for (sample, (new, old)) in
+                        production.iter_mut().zip(&mut reference).enumerate()
+                    {
+                        let mut versions = [(new, false), (old, true)];
+                        versions.rotate_left(sample % 2);
+                        for (slot, before) in versions {
                             let start = Instant::now();
-                            black_box(run(version == 1));
-                            times[version][sample] = start.elapsed().as_nanos();
+                            black_box(run(before));
+                            *slot = start.elapsed().as_nanos();
                         }
                     }
-                    for (label, times) in ["production", "reference"].into_iter().zip(&mut times) {
+                    for (label, mut times) in [("production", production), ("reference", reference)]
+                    {
                         times.sort_unstable();
                         println!(
                             "{label} median={} min={} p95={} ns/iter",
