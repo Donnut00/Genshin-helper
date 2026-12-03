@@ -1060,4 +1060,366 @@ mod tests {
             assert!(ml.width.is_finite() && ml.height.is_finite());
         }
     }
+
+    // ---- HW3 characterization: output of draw/measure/truncate/wrap must be a pure
+    // function of the inputs, whatever the call history of the HudFonts instance. ----
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            // splitmix64
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn random_text(rng: &mut Rng) -> String {
+        const POOL: &[&str] = &[
+            "a", "b", "e", "i", "o", "W", "M", "N", "0", "7", " ", " ", ".", "-", "Đ", "ă", "ơ",
+            "ữ", "ế", "ạ", "→", "•", "…", "漢", "字", "の", "\t",
+        ];
+        let len = rng.below(48);
+        (0..len).map(|_| POOL[rng.below(POOL.len())]).collect()
+    }
+
+    #[derive(Clone)]
+    struct Case {
+        text: String,
+        style: TextStyle,
+        max_width: Option<f32>,
+        align: TextAlign,
+        wrap: Wrap,
+        ellipsize: Ellipsize,
+        effect: TextEffect,
+    }
+
+    fn mk_case(text: &str, size: f32, weight: FontWeightRole) -> Case {
+        Case {
+            text: text.to_owned(),
+            style: TextStyle::new(size, weight, [240, 230, 220, 255]),
+            max_width: None,
+            align: TextAlign::Left,
+            wrap: Wrap::None,
+            ellipsize: Ellipsize::None,
+            effect: TextEffect::None,
+        }
+    }
+
+    fn case_table() -> Vec<Case> {
+        let mut v = vec![
+            mk_case("", 14.0, FontWeightRole::Regular),
+            mk_case("N", 20.0, FontWeightRole::Bold),
+        ];
+        let mut n = mk_case("N", 20.0, FontWeightRole::Bold);
+        n.max_width = Some(20.0);
+        n.align = TextAlign::Center;
+        n.effect = TextEffect::Shadow {
+            offset_x: 1,
+            offset_y: 1,
+            color: [0, 0, 0, 200],
+        };
+        v.push(n);
+        v.push(mk_case(
+            "Floor B1 label ascii 123",
+            13.0,
+            FontWeightRole::Semibold,
+        ));
+        v.push(mk_case(
+            "Đã ghim: Rương Hiếm • Khác tầng → ữ ạ ế",
+            15.0,
+            FontWeightRole::Regular,
+        ));
+        v.push(mk_case(
+            "漢字 ひらがな mixed CJK",
+            14.0,
+            FontWeightRole::Regular,
+        ));
+        let mut c = mk_case(
+            "Right aligned label no width",
+            12.0,
+            FontWeightRole::Regular,
+        );
+        c.align = TextAlign::Right;
+        v.push(c);
+        let mut c = mk_case("Centered label no width", 12.0, FontWeightRole::Regular);
+        c.align = TextAlign::Center;
+        c.effect = TextEffect::Outline {
+            radius_px: 1,
+            color: [0, 0, 0, 220],
+        };
+        v.push(c);
+        let mut c = mk_case(
+            "A fairly long line that wraps at word level inside narrow bounds twice",
+            12.0,
+            FontWeightRole::Regular,
+        );
+        c.max_width = Some(150.0);
+        c.wrap = Wrap::Word;
+        v.push(c);
+        let mut c = mk_case(
+            "Ellipsized long text should be cut at the end by cosmic text itself",
+            12.0,
+            FontWeightRole::Regular,
+        );
+        c.max_width = Some(140.0);
+        c.ellipsize = Ellipsize::End(cosmic_text::EllipsizeHeightLimit::Lines(1));
+        v.push(c);
+        let mut c = mk_case("NaN width", 12.0, FontWeightRole::Regular);
+        c.max_width = Some(f32::NAN);
+        v.push(c);
+        let mut c = mk_case("Custom line height", 12.0, FontWeightRole::Regular);
+        c.style = c.style.with_line_height(30.0);
+        v.push(c);
+        let mut c = mk_case("Other family", 12.0, FontWeightRole::Regular);
+        c.style = c.style.with_family("Arial");
+        v.push(c);
+        v
+    }
+
+    type CaseOut = (Vec<u8>, [u32; 4], usize, [u32; 4], usize);
+
+    fn bits(m: TextMetricsBox) -> ([u32; 4], usize) {
+        (
+            [
+                m.width.to_bits(),
+                m.height.to_bits(),
+                m.visual_top_offset.to_bits(),
+                m.visual_height.to_bits(),
+            ],
+            m.line_count,
+        )
+    }
+
+    fn run_case(fonts: &mut HudFonts, c: &Case) -> CaseOut {
+        let mut pm = Pixmap::new(420, 90).expect("pixmap");
+        let drawn = {
+            let mut pm_mut = pm.as_mut();
+            fonts.draw_text(
+                &mut pm_mut,
+                &c.text,
+                10.0,
+                12.0,
+                c.max_width,
+                c.align,
+                c.wrap,
+                c.ellipsize,
+                c.style,
+                c.effect,
+            )
+        };
+        let measured = fonts.measure_text(&c.text, c.style, c.max_width, c.wrap, c.ellipsize);
+        let (db, dl) = bits(drawn);
+        let (mb, ml) = bits(measured);
+        (pm.data().to_vec(), db, dl, mb, ml)
+    }
+
+    #[test]
+    fn hw3_draw_and_measure_are_pure_across_call_history() {
+        let table = case_table();
+        // Oracle: a fresh instance per case (nothing can be reused from earlier calls).
+        let expected: Vec<CaseOut> = table
+            .iter()
+            .map(|c| run_case(&mut HudFonts::new(), c))
+            .collect();
+        // One shared instance: cold pass, then two warm passes in different orders.
+        let mut shared = HudFonts::new();
+        for pass in 0..3 {
+            let order: Vec<usize> = if pass == 1 {
+                (0..table.len()).rev().collect()
+            } else {
+                (0..table.len()).collect()
+            };
+            for i in order {
+                let got = run_case(&mut shared, &table[i]);
+                assert!(got == expected[i], "case {i} pass {pass} diverged");
+            }
+        }
+        // sanity: the table really inks something
+        assert!(expected[1].0.iter().any(|b| *b != 0));
+        assert!(expected[0].0.iter().all(|b| *b == 0));
+        assert_eq!(expected[0].1, [0; 4]);
+    }
+
+    #[test]
+    fn hw3_truncate_measure_wrap_are_pure_across_call_history() {
+        let mut rng = Rng(0x00C0_FFEE_1234_5678);
+        let style = TextStyle::new(12.0, FontWeightRole::Regular, [255; 4]).with_line_height(16.0);
+        let mut shared = HudFonts::new();
+        let mut inputs: Vec<(String, f32)> = vec![
+            (String::new(), 100.0),
+            ("   \t ".to_owned(), 100.0),
+            ("short".to_owned(), 500.0),
+            ("x".repeat(60), 120.0),
+            (
+                "Khu vực: Đồng bằng Phong Khởi — Rương Hiếm trên mái nhà".to_owned(),
+                160.0,
+            ),
+            ("漢字漢字漢字漢字漢字漢字漢字".to_owned(), 60.0),
+            ("anything".to_owned(), 0.0),
+            ("anything".to_owned(), -5.0),
+        ];
+        for _ in 0..24 {
+            let w = 20.0 + rng.below(240) as f32;
+            inputs.push((random_text(&mut rng), w));
+        }
+        let mut first_round: Vec<(String, ([u32; 4], usize), Vec<String>)> = Vec::new();
+        for round in 0..2 {
+            for (k, (text, w)) in inputs.iter().enumerate() {
+                let t = shared.truncate_line(text, style, *w);
+                let m = bits(shared.measure_text(text, style, None, Wrap::None, Ellipsize::None));
+                let wr = shared.wrap_lines(text, style, *w, 4);
+                if round == 0 {
+                    // Oracle: fresh instance.
+                    let mut fresh = HudFonts::new();
+                    assert_eq!(
+                        t,
+                        fresh.truncate_line(text, style, *w),
+                        "truncate {text:?} w={w}"
+                    );
+                    assert!(
+                        m == bits(fresh.measure_text(
+                            text,
+                            style,
+                            None,
+                            Wrap::None,
+                            Ellipsize::None
+                        )),
+                        "measure {text:?}"
+                    );
+                    assert_eq!(
+                        wr,
+                        fresh.wrap_lines(text, style, *w, 4),
+                        "wrap {text:?} w={w}"
+                    );
+                    first_round.push((t, m, wr));
+                } else {
+                    let (t0, m0, w0) = &first_round[k];
+                    assert_eq!(&t, t0, "warm truncate {text:?} w={w}");
+                    assert!(&m == m0, "warm measure {text:?}");
+                    assert_eq!(&wr, w0, "warm wrap {text:?} w={w}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hw3_random_draws_are_stable_between_repeats() {
+        let mut rng = Rng(0xDEAD_BEEF_0BAD_F00D);
+        let mut fonts = HudFonts::new();
+        for i in 0..24 {
+            let mut c = mk_case(
+                &random_text(&mut rng),
+                [10.0, 12.0, 16.0, 20.0][rng.below(4)],
+                [
+                    FontWeightRole::Regular,
+                    FontWeightRole::Semibold,
+                    FontWeightRole::Bold,
+                ][rng.below(3)],
+            );
+            c.align = [TextAlign::Left, TextAlign::Center, TextAlign::Right][rng.below(3)];
+            c.max_width = [None, Some(80.0), Some(200.0)][rng.below(3)];
+            c.wrap = [Wrap::None, Wrap::Word, Wrap::WordOrGlyph][rng.below(3)];
+            let first = run_case(&mut fonts, &c);
+            let second = run_case(&mut fonts, &c);
+            let fresh = run_case(&mut HudFonts::new(), &c);
+            assert!(first == second, "random case {i} unstable on repeat");
+            assert!(
+                first == fresh,
+                "random case {i} differs from fresh instance"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark; run with --release -- --ignored --nocapture --test-threads=1"]
+    fn bench_hw3_text_layout() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 10_000;
+        const SAMPLES: usize = 7;
+
+        fn report(name: &str, mut f: impl FnMut()) {
+            for _ in 0..500 {
+                f();
+            }
+            let mut ns: Vec<f64> = (0..SAMPLES)
+                .map(|_| {
+                    let t = Instant::now();
+                    for _ in 0..ITERS {
+                        f();
+                    }
+                    t.elapsed().as_nanos() as f64 / ITERS as f64
+                })
+                .collect();
+            ns.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "{name:<34} median {:>10.0} ns/iter  min {:>10.0} ns/iter",
+                ns[SAMPLES / 2],
+                ns[0]
+            );
+        }
+
+        let mut fonts = HudFonts::new();
+        let n_style = TextStyle::new(20.0, FontWeightRole::Bold, [255, 255, 255, 255]);
+        let fx = TextEffect::Shadow {
+            offset_x: 1,
+            offset_y: 1,
+            color: [0, 0, 0, 200],
+        };
+        let mut pm = Pixmap::new(64, 64).expect("pixmap");
+        report("draw_text 'N' size20", || {
+            let mut m = pm.as_mut();
+            black_box(fonts.draw_text(
+                &mut m,
+                black_box("N"),
+                22.0,
+                3.0,
+                Some(20.0),
+                TextAlign::Center,
+                Wrap::None,
+                Ellipsize::None,
+                n_style,
+                fx,
+            ));
+        });
+
+        let l_style = TextStyle::new(13.0, FontWeightRole::Semibold, [240, 240, 240, 255]);
+        let label30 = "Floor: Underground B1 level 12";
+        let mut pm2 = Pixmap::new(320, 40).expect("pixmap");
+        report("draw_text 30-char label", || {
+            let mut m = pm2.as_mut();
+            black_box(fonts.draw_text(
+                &mut m,
+                black_box(label30),
+                4.0,
+                4.0,
+                None,
+                TextAlign::Left,
+                Wrap::None,
+                Ellipsize::None,
+                l_style,
+                TextEffect::None,
+            ));
+        });
+        report("measure_text 30-char label", || {
+            black_box(fonts.measure_text(
+                black_box(label30),
+                l_style,
+                None,
+                Wrap::None,
+                Ellipsize::None,
+            ));
+        });
+
+        let long60 = "Khu vực Đồng bằng Phong Khởi: Rương Hiếm trên mái nhà phía Đông";
+        report("truncate_line 60-char @160px", || {
+            black_box(fonts.truncate_line(black_box(long60), l_style, 160.0));
+        });
+    }
 }
