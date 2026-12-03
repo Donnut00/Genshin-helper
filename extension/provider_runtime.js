@@ -854,6 +854,9 @@
   let lastFilterSig = '';
   let lastNearbyPushTs = 0;
   let lastNearbyPos = null;
+  let guideCandidatesTimer;
+  let lastGuideTargetKey = '';
+  const recentGuidePushes = new Map();
   let lastLanPinsFp = '';
   let lastLanPinsTs = 0;
   let lockedTarget = null;
@@ -1903,6 +1906,68 @@
     }).catch(() => {});
 
     pushLanPinsSnapshot(mapId, allVisible, force || filterChanged, userInitiated);
+    return true;
+  }
+
+  function scheduleGuideCandidates(target, id) {
+    clearTimeout(guideCandidatesTimer);
+    const eligible = ['appsample', 'kongying'].includes(activeAdapter.id) && id &&
+      !id.startsWith(`${activeAdapter.id}:`) && Number.isInteger(target.map_id) &&
+      Number.isFinite(target.lat) && Number.isFinite(target.lng);
+    const key = eligible ? `${target.map_id}:${id}` : '';
+    // The app uses the same event for Alt+K refreshes: an unchanged target is a re-broadcast.
+    const rebroadcast = key === lastGuideTargetKey;
+    lastGuideTargetKey = key;
+    if (!eligible) return;
+
+    const now = performance.now();
+    let lastForId = -Infinity;
+    for (const [cachedKey, push] of recentGuidePushes) {
+      if (now - push.at >= 20000) recentGuidePushes.delete(cachedKey);
+      else if (push.id === id) lastForId = Math.max(lastForId, push.at);
+    }
+    if (!rebroadcast && recentGuidePushes.has(key)) return;
+    guideCandidatesTimer = setTimeout(() => {
+      if (pushGuideCandidates({ ...target, id })) recentGuidePushes.set(key, { id, at: performance.now() });
+    }, Math.ceil(Math.max(300, lastForId + 1500 - now)));
+  }
+
+  function pushGuideCandidates(target) {
+    const ctx = activeCtx;
+    if (!engineActive || !ctx || !activeAdapter.isAlive(ctx)) return;
+    const { id, map_id, lat, lng } = target;
+    if (activeAdapter.getCurrentMapId(ctx) !== map_id) return;
+    const tf = CT.getTransform(activeAdapter.id, map_id);
+    if (!tf) return;
+
+    const radius = 60;
+    const body = {
+      tab_id: GH_TAB_ID,
+      provider_id: activeAdapter.id,
+      tab_visible: !document.hidden,
+      tab_focused: typeof document.hasFocus === 'function' && document.hasFocus(),
+      map_id, target_id: id, lat, lng, radius, pins: []
+    };
+    const utf8 = new TextEncoder();
+    const maxBytes = 64 * 1024;
+    let bodyBytes = utf8.encode(JSON.stringify(body)).length;
+    if (bodyBytes > maxBytes) return;
+    const nearest = activeAdapter.collectVisiblePins(ctx, tf)
+      .map((pin) => ({ pin, distance: Math.hypot(pin.lat - lat, pin.lng - lng) }))
+      .filter(({ distance }) => distance <= radius)
+      .sort((a, b) => a.distance - b.distance)
+      .slice(0, 12);
+    for (const { pin } of nearest) {
+      const { id, lat, lng, name, category, category_id, label_id, floor_id,
+        is_underground, description, image_url, type_code, community_guide } = pin;
+      const candidate = { id, lat, lng, name, category, category_id, label_id, floor_id,
+        is_underground, description, image_url, type_code, community_guide };
+      const addedBytes = utf8.encode(JSON.stringify(candidate)).length + (body.pins.length ? 1 : 0);
+      if (bodyBytes + addedBytes > maxBytes) continue;
+      body.pins.push(candidate);
+      bodyBytes += addedBytes;
+    }
+    extRequest('/guide_candidates', { method: 'POST', body });
     return true;
   }
 
@@ -3035,7 +3100,10 @@
       case 'ENGINE_STATE_UPDATED':
         if (typeof data.engine_active === 'boolean') {
           engineActive = data.engine_active;
-          if (!engineActive) setActiveTrackedTarget(null);
+          if (!engineActive) {
+            setActiveTrackedTarget(null);
+            scheduleGuideCandidates(null, '');
+          }
         }
         break;
       case 'AUTO_SYNC_UPDATED':
@@ -3116,6 +3184,7 @@
         } else {
           setActiveTrackedTarget(null);
         }
+        scheduleGuideCandidates(nextTgt, tgtId);
         break;
       }
       case 'ROUTE_UPDATED':
@@ -3377,7 +3446,10 @@
       pushNearbyPins(ctx, { force: true, userInitiated: true });
     }
   };
-  const onHide = () => reportTabVisibility(false, true);
+  const onHide = () => {
+    scheduleGuideCandidates(null, '');
+    reportTabVisibility(false, true);
+  };
   const onRouteNavChange = () => {
     const ctx = getLiveContext();
     if (ctx) syncRouteOverlayForMapChange(ctx);
@@ -3492,6 +3564,7 @@
   };
 
   window.__gh_provider_teardown = () => {
+    clearTimeout(guideCandidatesTimer);
     clearInterval(visTimer);
     clearInterval(stateTimer);
     popupObserver.disconnect();

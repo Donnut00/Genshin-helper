@@ -120,6 +120,9 @@ def verify_extension_i18n_and_manifest() -> None:
         "btn-open-map",
         "btn-switch-game",
         "btn-save-hotkeys",
+        "rec-box-nav_guide_source",
+        "rec-display-nav_guide_source",
+        "rec-badge-nav_guide_source",
         "btn-hard-quit",
     ):
         assert f'id="{required_id}"' in popup_html, f"Missing required element id='{required_id}' in popup.html"
@@ -782,6 +785,46 @@ const routeHarness = new Function(
     const back = CT.leafletToCanonical(stf, ll[0], ll[1]);
     assert(Math.hypot(back.lat - (-200), back.lng - 300) < 1e-3, `AppSample sub-map ${subId} round-trip failed`);
   }
+
+  // Exercise the real service-worker listener against a secondary AppSample tab.
+  const vm = require('node:vm');
+  const noopEvent = { addListener() {} };
+  let onMessage, onConnect;
+  const sent = [];
+  const bg = {
+    GHMapProviders: require(path.join(root, 'extension', 'providers_registry.js')),
+    chrome: { runtime: {
+      onMessage: { addListener(fn) { onMessage = fn; } },
+      onConnect: { addListener(fn) { onConnect = fn; } },
+      onInstalled: noopEvent, onStartup: noopEvent
+    }, alarms: { onAlarm: noopEvent } },
+    importScripts() {}, setTimeout() {}, clearTimeout() {}, AbortController,
+    async fetch(url, opts) {
+      const pathname = new URL(url).pathname;
+      if (opts.method === 'POST') sent.push({ pathname, body: JSON.parse(opts.body) });
+      const data = pathname === '/guide_candidates' ? { ok: true, stored: 0, provider: 'appsample' }
+        : pathname === '/set_hotkeys' ? { results: { nav_guide_source: { ok: true, hotkey: 'alt+j', display_name: 'Alt + J' } } }
+        : pathname === '/poll' ? { type: 'HEARTBEAT' } : {};
+      return new Response(JSON.stringify(data));
+    }
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'extension', 'background.js'), 'utf8'), bg);
+  const primary = { tab: { id: 1, active: true, url: 'https://act.hoyolab.com/ys/app/interactive-map/' } };
+  const secondary = { tab: { id: 2, active: false, url: 'https://genshin-impact-map.appsample.com/' } };
+  for (const sender of [primary, secondary]) {
+    onConnect({ name: 'gh-map-tab', sender, postMessage() {}, onMessage: noopEvent, onDisconnect: noopEvent });
+  }
+  const request = (msg, sender) => new Promise((resolve) => onMessage(msg, sender, resolve));
+  const body = { tab_id: 'secondary', provider_id: 'appsample', tab_visible: false, tab_focused: false,
+    map_id: 2, target_id: '12345', lat: 0, lng: 0, radius: 60, pins: [] };
+  const post = (path, body) => request({ kind: 'API_REQUEST', path, method: 'POST', body }, secondary);
+  assert((await post('/nearby_pins', body)).data.ignored_secondary_tab);
+  assert.strictEqual((await post('/guide_candidates', body)).data.provider, 'appsample');
+  assert.deepStrictEqual(sent, [{ pathname: '/guide_candidates', body }]);
+  await post('/set_hotkeys', { hotkey_nav_guide_source: 'alt+j' });
+  const { lastStatus } = await request({ kind: 'GET_STATE' }, primary);
+  assert.strictEqual(lastStatus.hotkey_nav_guide_source, 'alt+j');
+  assert.strictEqual(lastStatus.display_name_nav_guide_source, 'Alt + J');
 
   console.log('NODE_RUNTIME_OK');
 })().catch((err) => {

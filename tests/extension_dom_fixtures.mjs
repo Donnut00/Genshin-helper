@@ -412,6 +412,52 @@ async function main() {
         : `${evalRes.errors.join('; ')}${hasKnownBug ? ` [known_bug: ${fx.known_bug}]` : ''}`;
       console.log(`  [${status}] ${fx.id} (${fx.lang}, ${fx.state}): ${detail}`);
     }
+    await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+      window.__popupRequests = [];
+      window.chrome.runtime = {
+        getURL: (path) => path,
+        sendMessage(msg, reply) {
+          window.__popupRequests.push(msg);
+          const status = { language: 'en', engine_active: true };
+          if (msg.kind === 'GET_STATE') reply({ connected: true, engineActive: true, lastStatus: status });
+          else if (msg.path === '/status') reply({ ok: true, data: status });
+          else if (msg.path === '/set_hotkeys') reply({ ok: true, data: { results: {
+            nav_guide_source: { ok: true, hotkey: 'alt+j', display_name: 'Alt + J' }
+          } } });
+          else reply({ ok: true, data: {} });
+        }
+      };
+      window.fetch = async (url) => new Response(String(url).endsWith('locales/en.json')
+        ? ${JSON.stringify(readFileSync(join(ROOT, 'extension', 'locales', 'en.json'), 'utf8'))} : '{}');
+    ` });
+    const popupLoad = page.waitForEvent('Page.loadEventFired');
+    await page.send('Page.navigate', { url: pathToFileURL(join(ROOT, 'extension', 'popup.html')).href });
+    await popupLoad;
+    const guideRecorder = await page.eval(`(async () => {
+      document.getElementById('tab-btn-settings').click();
+      const box = document.getElementById('rec-box-nav_guide_source');
+      if (!box) return { error: 'Guide source recorder is missing' };
+      const title = box.parentElement.querySelector('.recorder-title').textContent;
+      const display = document.getElementById('rec-display-nav_guide_source');
+      const defaultKey = display.textContent;
+      const viewport = document.querySelector('.tab-viewport');
+      const root = document.body.getBoundingClientRect();
+      const layoutOk = root.width === 520 && root.height === 580 && viewport.scrollHeight <= viewport.clientHeight;
+      const save = document.getElementById('btn-save-hotkeys');
+      box.click();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', code: 'KeyJ', altKey: true, bubbles: true }));
+      save.click();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const saved = window.__popupRequests.find((req) => req.path === '/set_hotkeys');
+      return { title, defaultKey, layoutOk, viewport: [viewport.scrollHeight, viewport.clientHeight],
+        savedKey: saved?.body.hotkey_nav_guide_source, display: display.textContent,
+        buttonIconIntact: Boolean(save.querySelector('svg + .btn-label, .pill-disc + .btn-label')) };
+    })()`);
+    const guideOk = guideRecorder.title === 'Guide source' && guideRecorder.defaultKey === 'Alt + K' &&
+      guideRecorder.layoutOk && guideRecorder.savedKey === 'alt+j' && guideRecorder.display === 'Alt + J' &&
+      guideRecorder.buttonIconIntact;
+    counts[guideOk ? 'pass' : 'fail']++;
+    console.log(`  [${guideOk ? 'pass' : 'fail'}] guide_source_popup_recorder: ${JSON.stringify(guideRecorder)}`);
   } finally {
     for (const c of sessions) c.close();
     // Chromium's renderer/crashpad children can outlive the browser process on Windows and keep the

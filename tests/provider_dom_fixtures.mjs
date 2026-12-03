@@ -191,6 +191,8 @@ function buildMockBridgeAndMapScript() {
         data = { ok: true, language: 'en', engine_active: true, auto_sync: true, auto_sync_m: true, minimap_tracking: true, latest_seq: 0 };
       } else if (rec.path === '/nearby_pins' || rec.path === '/tab_visibility' || rec.path === '/report_state') {
         data = { ok: true, is_owner: true };
+      } else if (rec.path === '/guide_candidates') {
+        data = { ok: true, stored: rec.body.pins.length, provider: rec.body.provider_id };
       } else if (rec.path === '/calibrate_provider') {
         data = { ok: true, transform: null };
       } else if (rec.path === '/route') {
@@ -983,6 +985,112 @@ async function main() {
     })()`);
     record('appsample_pin_namespacing_and_inverse_coords', asPinsRes.ok, `count=${asPinsRes.count} namespaced=${asPinsRes.allNamespaced} noLandmarks=${asPinsRes.noLandmarks} inazuma=${asPinsRes.inaMatch} easybreeze=${asPinsRes.easyMatch}`);
 
+    const guidePush = await page.eval(`(async () => {
+      const p = window.__GH_BRIDGE__.queryNearbyUncollectedPins().find((pin) => pin.id === 'appsample:301');
+      const target = { id: '12345', map_id: 2, lat: p.lat, lng: p.lng };
+      window.__ghSendServerEvent({ type: 'ACTIVE_TARGET_UPDATED', target_provider: 'hoyolab', active_target: target });
+      await new Promise((resolve) => setTimeout(resolve, 420));
+      const req = window.__ghRequests.find((r) => r.path === '/guide_candidates');
+      return { req, target, tabId: window.__GH_BRIDGE__.tabId };
+    })()`);
+    const guideBody = guidePush.req?.body;
+    record('appsample_pushes_foreign_guide_candidates', guidePush.req?.method === 'POST' &&
+      guideBody?.provider_id === 'appsample' && guideBody.tab_id === guidePush.tabId &&
+      typeof guideBody.tab_visible === 'boolean' && typeof guideBody.tab_focused === 'boolean' &&
+      guideBody.target_id === '12345' && guideBody.map_id === 2 && guideBody.radius === 60 &&
+      guideBody.lat === guidePush.target.lat && guideBody.lng === guidePush.target.lng &&
+      guideBody.pins[0]?.id === 'appsample:301', JSON.stringify(guideBody));
+
+    const guideTiming = await page.eval(`(async () => {
+      const p = window.__GH_BRIDGE__.queryNearbyUncollectedPins().find((pin) => pin.id === 'appsample:301');
+      const target = { id: '12346', map_id: 2, lat: p.lat, lng: p.lng };
+      const emit = (active_target) => window.__ghSendServerEvent({ type: 'ACTIVE_TARGET_UPDATED', active_target });
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const count = (id) => window.__ghRequests.filter((r) => r.path === '/guide_candidates' && r.body.target_id === id).length;
+      emit(target);
+      await wait(160);
+      emit(target);
+      await wait(210);
+      const debounced = count(target.id) === 0;
+      await wait(170);
+      const coalesced = count(target.id) === 1;
+      emit(target);
+      await wait(420);
+      const throttled = count(target.id) === 1;
+      await wait(1230);
+      const rebroadcast = count(target.id) === 2;
+      emit({ ...target, id: '12345' });
+      await wait(420);
+      const cachedRevisit = count('12345') === 1;
+      emit({ ...target, id: '12347' });
+      await wait(80);
+      emit(null);
+      await wait(420);
+      const cancelled = count('12347') === 0;
+      emit({ ...target, id: 'appsample:301' });
+      await wait(420);
+      const ownIgnored = count('appsample:301') === 0;
+      emit(null);
+      return { debounced, coalesced, throttled, rebroadcast, cachedRevisit, cancelled, ownIgnored };
+    })()`);
+    record('guide_candidates_debounce_throttle_cache_and_cancellation', Object.values(guideTiming).every(Boolean), JSON.stringify(guideTiming));
+
+    const guideProperties = await page.eval(`(async () => {
+      const { store } = window.__ghFixtureHandles;
+      const original = store.getState();
+      const CT = window.GHCoordTransform;
+      const tf = CT.getTransform('appsample', 2);
+      const ref = window.__GH_BRIDGE__.queryNearbyUncollectedPins().find((pin) => pin.id === 'appsample:301');
+      const ids = (n) => 'appsample:' + (700000 + n);
+      const allowed = new Set('id lat lng name category label_id category_id floor_id is_underground description image_url type_code community_guide'.split(' '));
+      const required = 'id lat lng name category description image_url'.split(' ');
+      let seed = 7943;
+      const rand = (max) => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % max;
+      const errors = [];
+      const counts = [];
+      try {
+        for (let trial = 0; trial < 6; trial++) {
+          const nearCount = trial % 3 === 0 ? 6 : 16;
+          const large = trial % 3 === 2;
+          const description = large ? '🌟'.repeat(7000 + rand(100)) : 'Guide ' + trial;
+          const markers = Array.from({ length: 20 + rand(10) }, (_, n) => {
+            const distance = n < nearCount ? 3 + n * 2 : 61 + n;
+            const [y, x] = CT.canonicalToLeaflet(tf, ref.lat + distance, ref.lng);
+            return { id: String(700000 + n), type: 'o5', mapId: 2, position: { x, y }, description, level: 6 };
+          });
+          for (let n = markers.length - 1; n > 0; n--) {
+            const j = rand(n + 1);
+            [markers[n], markers[j]] = [markers[j], markers[n]];
+          }
+          store.setState({ markers, found: new Set(['700000']) });
+          const targetId = String(710000 + trial);
+          window.__ghSendServerEvent({ type: 'ACTIVE_TARGET_UPDATED', active_target: {
+            id: targetId, map_id: 2, lat: ref.lat, lng: ref.lng
+          } });
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          const body = window.__ghRequests.find((r) => r.path === '/guide_candidates' && r.body.target_id === targetId)?.body;
+          const count = large ? 2 : Math.min(12, nearCount);
+          counts.push(body?.pins.length ?? null);
+          if (!body || body.pins.length !== count || new TextEncoder().encode(JSON.stringify(body)).length > 65536 ||
+              !body.pins.every((pin, n) => pin.id === ids(n) && pin.description === description &&
+                Object.keys(pin).every((key) => allowed.has(key)) && required.every((key) => key in pin))) {
+            errors.push('trial ' + trial);
+          }
+        }
+        const hugeId = '9'.repeat(65536);
+        window.__ghSendServerEvent({ type: 'ACTIVE_TARGET_UPDATED', active_target: { id: hugeId, map_id: 2, lat: ref.lat, lng: ref.lng } });
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        if (window.__ghRequests.some((r) => r.path === '/guide_candidates' && r.body.target_id === hugeId)) {
+          errors.push('oversized envelope sent');
+        }
+      } finally {
+        store.setState({ markers: original.markers, found: original.found });
+      }
+      return { errors, counts };
+    })()`);
+    record('guide_candidates_utf8_and_pin_caps_nearest_first_field_filter_and_marked_inclusion',
+      guideProperties.errors.length === 0, JSON.stringify(guideProperties));
+
     // Honest live-schema check: surface AppSample pins have zoom level=6 and NO layer; underground pins have layer.{groupId,floorId}
     const asUgAccurate = Boolean(
       asPinsRes.surfacePin301Ug && asPinsRes.surfacePin301Ug.is_underground === false &&
@@ -1568,6 +1676,27 @@ async function main() {
       return { ok: allNamespaced && noLandmarks && invMatch, count: pins.length, allNamespaced, noLandmarks, invMatch };
     })()`);
     record('kongying_pin_namespacing_and_inverse_coords', kyPinsRes.ok, JSON.stringify(kyPinsRes));
+
+    const kyGuide = await page.eval(`(async () => {
+      const pin = window.__GH_BRIDGE__.queryNearbyUncollectedPins().find((p) => p.id === 'kongying:1288');
+      const emit = (map_id) => window.__ghSendServerEvent({
+        type: 'ACTIVE_TARGET_UPDATED', target_provider: 'appsample', owner_tab_id: 'another-tab',
+        active_target: { id: 'appsample:301', map_id, lat: pin.lat, lng: pin.lng }
+      });
+      const wait = () => new Promise((resolve) => setTimeout(resolve, 420));
+      const requests = () => window.__ghRequests.filter((r) => r.path === '/guide_candidates');
+      emit(9);
+      await wait();
+      const skippedWrongMap = requests().length === 0;
+      emit(2);
+      await wait();
+      const req = requests()[0];
+      const emitted = requests().length === 1 && req?.body.provider_id === 'kongying' &&
+        req.body.target_id === 'appsample:301' && req.body.pins[0]?.id === pin.id &&
+        req.body.pins[0]?.description === pin.description && req.body.pins[0]?.image_url === pin.image_url;
+      return { skippedWrongMap, emitted };
+    })()`);
+    record('kongying_pushes_only_for_same_map_foreign_target', kyGuide.skippedWrongMap && kyGuide.emitted, JSON.stringify(kyGuide));
 
     // Kongying target lock clearing + routing isolation + mark/unmark in localStorage
     const kyMarkAndLockRes = await page.eval(`(async () => {
