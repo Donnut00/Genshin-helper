@@ -1654,6 +1654,45 @@ mod tests {
         }
     }
 
+    /// Regression for the CI-only `0xc0000005` abort of
+    /// `wgc_rgba16f_monitor_session_live_roundtrip_when_supported`.
+    ///
+    /// When the last MTA thread of a process calls `RoUninitialize` (our per-thread
+    /// `WinRtThreadGuard` does this on thread exit), COM tears the whole MTA down and unloads
+    /// DLLs while WinRT/D3D worker threads of the just-closed WGC session may still be running
+    /// code inside them (access violation on a foreign thread, `rw=8` execute fault in an
+    /// unmapped module). `ensure_winrt_initialized` must therefore keep a process-lifetime MTA
+    /// anchor so that a worker thread exiting never drops the MTA refcount to zero.
+    ///
+    /// Observable invariant: after a thread that called `ensure_winrt_initialized` has exited,
+    /// a *fresh, never-initialized* thread still sees the implicit process MTA.
+    /// (Under `cargo nextest` each test is its own process, so no other test can mask this.)
+    #[test]
+    fn winrt_mta_survives_exit_of_worker_thread_that_initialized_winrt() {
+        use windows::Win32::System::Com::{
+            APTTYPE, APTTYPE_MTA, APTTYPEQUALIFIER, CoGetApartmentType,
+        };
+        std::thread::spawn(ensure_winrt_initialized)
+            .join()
+            .expect("init thread panicked");
+        // The init thread has exited: its TLS guard ran `RoUninitialize`.
+        let (apt, hr) = std::thread::spawn(|| {
+            let mut apt = APTTYPE(-1);
+            let mut qualifier = APTTYPEQUALIFIER(0);
+            // SAFETY: Out-pointers reference valid locals; the thread never initialized COM.
+            let res = unsafe { CoGetApartmentType(&mut apt, &mut qualifier) };
+            (apt, res.map_err(|e| e.code()))
+        })
+        .join()
+        .expect("probe thread panicked");
+        assert_eq!(
+            hr,
+            Ok(()),
+            "process MTA was torn down when the WinRT worker thread exited (CO_E_NOTINITIALIZED)"
+        );
+        assert_eq!(apt, APTTYPE_MTA);
+    }
+
     #[test]
     fn wgc_rgba16f_monitor_session_live_roundtrip_when_supported() {
         if !is_wgc_supported() {
