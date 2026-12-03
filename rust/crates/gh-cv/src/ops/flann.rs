@@ -1014,6 +1014,261 @@ mod tests {
         }
     }
 
+    #[rustfmt::skip]
+    fn build_single_tree_u8_before(descriptors: &[[u8; 128]], min_var_thresh: f64, seed: u64) -> KdTreeU8 {
+        const LEAF_SIZE: usize = 16;
+        let n = descriptors.len();
+        let mut ordered_indices: Vec<u32> = (0..n as u32).collect();
+        let mut nodes = Vec::with_capacity((n / LEAF_SIZE) * 2 + 4);
+        let mut rng = seed;
+
+        fn build_rec(
+            descriptors: &[[u8; 128]],
+            indices: &mut [u32],
+            offset: usize,
+            nodes: &mut Vec<KdNodeU8>,
+            min_var_thresh: f64,
+            rng: &mut u64,
+        ) -> usize {
+            if indices.len() <= LEAF_SIZE {
+                let id = nodes.len();
+                nodes.push(KdNodeU8::Leaf {
+                    start: offset as u32,
+                    end: (offset + indices.len()) as u32,
+                });
+                return id;
+            }
+
+            let sample_n = indices.len().min(128);
+            let step = (indices.len() / sample_n).max(1);
+            let mut means = [0.0f64; 128];
+            let mut vars = [0.0f64; 128];
+            let mut cnt = 0usize;
+            for &idx in indices.iter().step_by(step).take(sample_n) {
+                let d = &descriptors[idx as usize];
+                for j in 0..128 {
+                    means[j] += d[j] as f64;
+                }
+                cnt += 1;
+            }
+            let inv_c = 1.0 / (cnt.max(1) as f64);
+            for m in &mut means {
+                *m *= inv_c;
+            }
+            for &idx in indices.iter().step_by(step).take(sample_n) {
+                let d = &descriptors[idx as usize];
+                for j in 0..128 {
+                    let diff = (d[j] as f64) - means[j];
+                    vars[j] += diff * diff;
+                }
+            }
+
+            let mut dims: [usize; 128] = std::array::from_fn(|i| i);
+            // The original stable sort keeps dimension IDs ascending on ties.
+            dims.sort_by(|&a, &b| vars[b].total_cmp(&vars[a]));
+            let top_k = 5usize;
+            let pick = (splitmix64(rng) as usize) % top_k;
+            let split_dim = dims[pick];
+
+            if vars[split_dim] <= min_var_thresh {
+                let id = nodes.len();
+                nodes.push(KdNodeU8::Leaf {
+                    start: offset as u32,
+                    end: (offset + indices.len()) as u32,
+                });
+                return id;
+            }
+
+            let mid = indices.len() / 2;
+            indices.select_nth_unstable_by(mid, |&a, &b| {
+                descriptors[a as usize][split_dim].cmp(&descriptors[b as usize][split_dim])
+            });
+            let split_val = descriptors[indices[mid] as usize][split_dim];
+
+            let (left_slice, right_slice) = indices.split_at_mut(mid);
+            if left_slice.is_empty() || right_slice.is_empty() {
+                let id = nodes.len();
+                nodes.push(KdNodeU8::Leaf {
+                    start: offset as u32,
+                    end: (offset + indices.len()) as u32,
+                });
+                return id;
+            }
+
+            let node_id = nodes.len();
+            nodes.push(KdNodeU8::Leaf { start: 0, end: 0 });
+            let left_id = build_rec(descriptors, left_slice, offset, nodes, min_var_thresh, rng);
+            let right_id = build_rec(
+                descriptors,
+                right_slice,
+                offset + mid,
+                nodes,
+                min_var_thresh,
+                rng,
+            );
+            nodes[node_id] = KdNodeU8::Internal {
+                split_dim: split_dim as u8,
+                split_val,
+                left: left_id as u32,
+                right: right_id as u32,
+            };
+            node_id
+        }
+
+        build_rec(
+            descriptors,
+            &mut ordered_indices,
+            0,
+            &mut nodes,
+            min_var_thresh,
+            &mut rng,
+        );
+        KdTreeU8 {
+            nodes,
+            ordered_indices,
+        }
+    }
+
+    #[rustfmt::skip]
+    fn build_index_u8_before(
+        descriptors: Vec<[u8; 128]>,
+        scale_factor: f32,
+        num_trees: usize,
+        checks: usize,
+    ) -> CvResult<KdTreeIndexU8> {
+        if descriptors.is_empty() {
+            return Err(CvError::EmptyInput("KdTreeIndexU8 empty descriptors".into()));
+        }
+        if descriptors.len() > u32::MAX as usize {
+            return Err(CvError::InvalidArgument(
+                "KdTreeIndexU8 descriptors exceed u32::MAX".into(),
+            ));
+        }
+        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+            return Err(CvError::InvalidArgument(format!(
+                "KdTreeIndexU8 invalid scale_factor {scale_factor}"
+            )));
+        }
+        let n_trees = num_trees.max(1);
+        let min_var_thresh = 1e-12 * (scale_factor as f64) * (scale_factor as f64);
+        let trees: Vec<KdTreeU8> = (0..n_trees)
+            .into_par_iter()
+            .map(|t| {
+                build_single_tree_u8_before(
+                    &descriptors,
+                    min_var_thresh,
+                    0x9e37_79b9_7f4a_7c15 ^ ((t as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9)),
+                )
+            })
+            .collect();
+        Ok(KdTreeIndexU8 {
+            descriptors,
+            trees,
+            checks: checks.max(1),
+            scale_factor,
+        })
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum VarianceData {
+        Uneven,
+        AllTied,
+    }
+
+    const VARIANCE_CASES: [VarianceData; 2] = [VarianceData::Uneven, VarianceData::AllTied];
+
+    fn quantized_rows(n: usize, case: VarianceData, mut seed: u64) -> Vec<[u8; 128]> {
+        (0..n)
+            .map(|_| match case {
+                // Nonzero tied variances: exercise tie selection at internal nodes,
+                // rather than stopping at a single degenerate root leaf.
+                VarianceData::AllTied => [(splitmix64(&mut seed) >> 56) as u8; 128],
+                VarianceData::Uneven => {
+                    std::array::from_fn(|dim| ((splitmix64(&mut seed) >> 56) as u8) >> (dim % 4))
+                }
+            })
+            .collect()
+    }
+
+    fn assert_forest_eq(actual: &KdTreeIndexU8, expected: &KdTreeIndexU8) {
+        let node_key = |node: &KdNodeU8| match *node {
+            KdNodeU8::Internal {
+                split_dim,
+                split_val,
+                left,
+                right,
+            } => (Some((split_dim, split_val)), left, right),
+            KdNodeU8::Leaf { start, end } => (None, start, end),
+        };
+        assert_eq!(actual.trees.len(), expected.trees.len());
+        for (i, (a, b)) in actual.trees.iter().zip(&expected.trees).enumerate() {
+            assert_eq!(a.nodes.len(), b.nodes.len(), "tree {i}");
+            for (j, (a, b)) in a.nodes.iter().zip(&b.nodes).enumerate() {
+                assert_eq!(node_key(a), node_key(b), "tree {i}, node {j}");
+            }
+            assert!(
+                a.ordered_indices == b.ordered_indices,
+                "tree {i} index order"
+            );
+        }
+        let queries: Vec<_> = (0..32)
+            .map(|i| {
+                let mut q = actual.descriptors[i * (actual.len() / 32)].map(|x| x as f32 / 400.0);
+                q[i] += 0.001;
+                q
+            })
+            .collect();
+        assert_match_bits(
+            &actual.knn_match(&queries, 2),
+            &expected.knn_match(&queries, 2),
+        );
+    }
+
+    #[test]
+    fn kdtree_u8_preserves_layout_and_matches_with_tied_variances() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for (n, seed) in [(10_000, 0x7dbc_116a), (100_000, 0xe9a9_f8fa)] {
+                for case in VARIANCE_CASES {
+                    let rows = quantized_rows(n, case, seed);
+                    let actual = KdTreeIndexU8::build(rows.clone(), 400.0, 4, 48).unwrap();
+                    let expected = build_index_u8_before(rows, 400.0, 4, 48).unwrap();
+                    assert!(actual.trees.iter().all(|tree| tree.nodes.len() > 1));
+                    assert_forest_eq(&actual, &expected);
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_cv6_kdtree_build() {
+        use std::hint::black_box;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for n in [10_000, 100_000, 250_000] {
+                for case in VARIANCE_CASES {
+                    let rows = quantized_rows(n, case, 0x0d35_9d79);
+                    assert_forest_eq(
+                        &KdTreeIndexU8::build(rows.clone(), 400.0, 4, 48).unwrap(),
+                        &build_index_u8_before(rows.clone(), 400.0, 4, 48).unwrap(),
+                    );
+                    println!("{case:?}, {n} rows, 4 trees / 4 threads (includes input clone)");
+                    time_pair(
+                        || KdTreeIndexU8::build(black_box(rows.clone()), 400.0, 4, 48).unwrap(),
+                        || build_index_u8_before(black_box(rows.clone()), 400.0, 4, 48).unwrap(),
+                    );
+                }
+            }
+        });
+    }
+
     #[test]
     fn kdtree_recalls_planted_neighbors_and_matches_bf() {
         let mut state = 123456789u64;
