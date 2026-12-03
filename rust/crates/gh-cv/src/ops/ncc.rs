@@ -1211,6 +1211,300 @@ pub fn match_template_masked_u8(
 mod tests {
     use super::*;
 
+    // Baseline implementation retained for bitwise parity and timing.
+    #[rustfmt::skip]
+    fn match_template_f32_reference(
+        img: ArrayView2<'_, f32>,
+        tpl: ArrayView2<'_, f32>,
+        mode: TemplateMatchMode,
+    ) -> CvResult<Array2<f32>> {
+        let (ih, iw) = img.dim();
+        let (kh, kw) = tpl.dim();
+        if ih == 0 || iw == 0 || kh == 0 || kw == 0 {
+            return Err(CvError::EmptyInput("match_template_f32 empty".into()));
+        }
+        if kh > ih || kw > iw {
+            return Err(CvError::ShapeMismatch("template larger than image".into()));
+        }
+        let oh = ih - kh + 1;
+        let ow = iw - kw + 1;
+        let out_cells = oh * ow;
+        let n_tpl = (kh * kw) as f64;
+
+        // Mean-shift image for numerical stability in CcoeffNormed (invariant to additive shift!)
+        let mut sum_i_all = 0.0f64;
+        for &v in img.iter() {
+            sum_i_all += v as f64;
+        }
+        let mean_shift = if matches!(mode, TemplateMatchMode::CcoeffNormed) {
+            sum_i_all / ((ih * iw) as f64)
+        } else {
+            0.0
+        };
+
+        let mut t_mean = 0.0f64;
+        if matches!(mode, TemplateMatchMode::CcoeffNormed) {
+            for &v in tpl.iter() {
+                t_mean += v as f64;
+            }
+            t_mean /= n_tpl;
+        }
+        let mut t_vec = Vec::with_capacity(kh * kw);
+        let mut t_sq_sum = 0.0f64;
+        for y in 0..kh {
+            for x in 0..kw {
+                let tv = tpl[[y, x]] as f64 - t_mean;
+                t_sq_sum += tv * tv;
+                t_vec.push(tv);
+            }
+        }
+
+        if matches!(mode, TemplateMatchMode::CcoeffNormed | TemplateMatchMode::CcorrNormed)
+            && t_sq_sum <= 1e-12
+        {
+            return Ok(Array2::<f32>::zeros((oh, ow)));
+        }
+
+        // Fast spatial branch for small templates / output windows
+        if out_cells <= 256 || (out_cells * kh * kw) <= 250_000 {
+            let mut out = Array2::<f32>::zeros((oh, ow));
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let mut sum_i = 0.0f64;
+                    let mut sum_i2 = 0.0f64;
+                    let mut dot = 0.0f64;
+                    let mut sqdiff = 0.0f64;
+                    for ky in 0..kh {
+                        let trow = &t_vec[ky * kw..(ky + 1) * kw];
+                        for kx in 0..kw {
+                            let iv = img[[oy + ky, ox + kx]] as f64 - mean_shift;
+                            let tv = trow[kx];
+                            sum_i += iv;
+                            sum_i2 += iv * iv;
+                            dot += iv * tv;
+                            if matches!(mode, TemplateMatchMode::SqdiffNormed) {
+                                let d = iv - tv;
+                                sqdiff += d * d;
+                            }
+                        }
+                    }
+                    let val = match mode {
+                        TemplateMatchMode::CcoeffNormed => {
+                            let var_i = (sum_i2 - (sum_i * sum_i) / n_tpl).max(0.0);
+                            let denom = (var_i * t_sq_sum).sqrt();
+                            if denom <= 1e-12 || var_i <= 1e-12 * n_tpl {
+                                0.0
+                            } else {
+                                (dot / denom).clamp(-1.0, 1.0)
+                            }
+                        }
+                        TemplateMatchMode::CcorrNormed => {
+                            let denom = (sum_i2 * t_sq_sum).sqrt();
+                            if denom <= 1e-12 {
+                                0.0
+                            } else {
+                                (dot / denom).clamp(-1.0, 1.0)
+                            }
+                        }
+                        TemplateMatchMode::SqdiffNormed => {
+                            let denom = (sum_i2 * t_sq_sum).sqrt();
+                            if denom <= 1e-12 {
+                                0.0
+                            } else {
+                                (sqdiff / denom).clamp(0.0, 1.0)
+                            }
+                        }
+                    };
+                    out[[oy, ox]] = if val.is_finite() { val as f32 } else { 0.0 };
+                }
+            }
+            return Ok(out);
+        }
+
+        // Integral images for sum(I) and sum(I^2) + 2D FFT cross-correlation
+        let stride_int = iw + 1;
+        let mut int_i = vec![0.0f64; (ih + 1) * stride_int];
+        let mut int_i2 = vec![0.0f64; (ih + 1) * stride_int];
+        let mut img_shifted = Vec::with_capacity(ih * iw);
+        let img_contig;
+        let img_s = if let Some(s) = img.as_slice() {
+            s
+        } else {
+            img_contig = img.to_owned();
+            img_contig.as_slice().unwrap()
+        };
+        for y in 0..ih {
+            let mut row_s1 = 0.0f64;
+            let mut row_s2 = 0.0f64;
+            let srow = &img_s[y * iw..(y + 1) * iw];
+            for (x, &raw) in srow.iter().enumerate() {
+                let v = raw as f64 - mean_shift;
+                img_shifted.push(v);
+                row_s1 += v;
+                row_s2 += v * v;
+                let idx = (y + 1) * stride_int + (x + 1);
+                int_i[idx] = int_i[y * stride_int + (x + 1)] + row_s1;
+                int_i2[idx] = int_i2[y * stride_int + (x + 1)] + row_s2;
+            }
+        }
+
+        let corr = xcorr_valid_fft_f64(&img_shifted, ih, iw, &t_vec, kh, kw);
+        let mut out = Array2::<f32>::zeros((oh, ow));
+        let out_s = out.as_slice_mut().expect("contiguous out");
+        for oy in 0..oh {
+            let y0 = oy * stride_int;
+            let y1 = (oy + kh) * stride_int;
+            let out_row = &mut out_s[oy * ow..(oy + 1) * ow];
+            let corr_row = &corr[oy * ow..(oy + 1) * ow];
+            for ox in 0..ow {
+                let x0 = ox;
+                let x1 = ox + kw;
+                let s1 = int_i[y1 + x1] - int_i[y0 + x1] - int_i[y1 + x0] + int_i[y0 + x0];
+                let s2 = int_i2[y1 + x1] - int_i2[y0 + x1] - int_i2[y1 + x0] + int_i2[y0 + x0];
+                let dot = corr_row[ox];
+                let val = match mode {
+                    TemplateMatchMode::CcoeffNormed => {
+                        let var_i = (s2 - (s1 * s1) / n_tpl).max(0.0);
+                        let denom = (var_i * t_sq_sum).sqrt();
+                        if denom <= 1e-12 || var_i <= 1e-12 * n_tpl {
+                            0.0
+                        } else {
+                            (dot / denom).clamp(-1.0, 1.0)
+                        }
+                    }
+                    TemplateMatchMode::CcorrNormed => {
+                        let denom = (s2.max(0.0) * t_sq_sum).sqrt();
+                        if denom <= 1e-12 {
+                            0.0
+                        } else {
+                            (dot / denom).clamp(-1.0, 1.0)
+                        }
+                    }
+                    TemplateMatchMode::SqdiffNormed => {
+                        let denom = (s2.max(0.0) * t_sq_sum).sqrt();
+                        if denom <= 1e-12 {
+                            0.0
+                        } else {
+                            ((s2 - 2.0 * dot + t_sq_sum).max(0.0) / denom).clamp(0.0, 1.0)
+                        }
+                    }
+                };
+                out_row[ox] = if val.is_finite() { val as f32 } else { 0.0 };
+            }
+        }
+        Ok(out)
+    }
+
+    fn ccoeff_patch(h: usize, w: usize, mut seed: u32, edges: bool) -> Array2<f32> {
+        Array2::from_shape_fn((h, w), |(y, x)| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let noise = (seed >> 8) as f32 / 16_777_216.0 - 0.5;
+            if edges {
+                let edge = (x > y / 2 + w / 4) as u8 as f32;
+                512.0 * edge + (y % 13) as f32 + 3.0 * noise
+            } else {
+                noise
+            }
+        })
+    }
+
+    fn assert_ccoeff_bits(img: ArrayView2<'_, f32>, tpl: ArrayView2<'_, f32>) {
+        let mode = TemplateMatchMode::CcoeffNormed;
+        let old = match_template_f32_reference(img, tpl, mode).unwrap();
+        let new = match_template_f32(img, tpl, mode).unwrap();
+        assert_eq!(old.dim(), new.dim());
+        for (pos, value) in old.indexed_iter() {
+            assert_eq!(value.to_bits(), new[pos].to_bits(), "at {pos:?}");
+        }
+    }
+
+    #[test]
+    fn ccoeff_f32_maps_match_original_bitwise() {
+        for (h, w, kh, kw) in [
+            (100, 100, 90, 90),
+            (112, 112, 100, 100),
+            (29, 33, 17, 18),
+            (12, 21, 2, 1),
+            (16, 11, 5, 9),
+            (51, 53, 26, 28), // FFT: cover the unchanged branch as well.
+        ] {
+            for seed in [17u32, 287, 1111] {
+                let random = ccoeff_patch(h, w, seed, false);
+                let tpl = ccoeff_patch(kh, kw, seed.wrapping_mul(71), false);
+                assert_ccoeff_bits(random.view(), tpl.view());
+                let edge = ccoeff_patch(h, w, seed, true);
+                let y = (h - kh) / 2;
+                let x = (w - kw) / 2;
+                let crop = edge.slice(ndarray::s![y..y + kh, x..x + kw]).to_owned();
+                assert_ccoeff_bits(edge.view(), crop.view());
+            }
+        }
+        let mut img = Array2::from_elem((13, 17), -3.0);
+        let tpl = ccoeff_patch(5, 6, 781, true);
+        assert_ccoeff_bits(img.view(), tpl.view());
+        img[[0, 0]] = f32::NAN;
+        assert_ccoeff_bits(img.view(), tpl.view());
+        let img = ccoeff_patch(13, 17, 649, true);
+        let mut bad_tpl = tpl.clone();
+        bad_tpl[[2, 2]] = f32::NAN;
+        assert_ccoeff_bits(img.view(), bad_tpl.view());
+        assert_ccoeff_bits(img.view(), Array2::from_elem((5, 6), 7.0).view());
+    }
+
+    #[test]
+    fn ccoeff_f32_strided_views_match_original_bitwise() {
+        let img = ccoeff_patch(24, 43, 649, true);
+        let tpl = ccoeff_patch(13, 25, 781, true);
+        let img = img.slice(ndarray::s![1.., 1..;-2]);
+        let tpl = tpl.slice(ndarray::s![1.., ..;2]);
+        assert!(img.as_slice().is_none() && tpl.as_slice().is_none());
+        assert_ccoeff_bits(img, tpl);
+        assert_ccoeff_bits(img.to_owned().view(), tpl);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_cv2_spatial_ccoeff() {
+        use std::{hint::black_box, time::Instant};
+
+        for (roi, tpl) in [(100, 90), (112, 100)] {
+            let img = ccoeff_patch(roi, roi, 781, true);
+            let offset = (roi - tpl) / 2;
+            let tpl_img = img
+                .slice(ndarray::s![offset..offset + tpl, offset..offset + tpl])
+                .to_owned();
+            assert_ccoeff_bits(img.view(), tpl_img.view());
+            let mode = TemplateMatchMode::CcoeffNormed;
+            let kernels = [match_template_f32_reference, match_template_f32];
+            let measure = |i: usize, iterations: u32| {
+                let f = kernels[i];
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    black_box(f(black_box(img.view()), black_box(tpl_img.view()), mode).unwrap());
+                }
+                start.elapsed().as_nanos() / u128::from(iterations)
+            };
+            for i in 0..2 {
+                measure(i, 8);
+            }
+            let mut samples = [[0; 11]; 2];
+            for s in 0..11 {
+                for i in [s % 2, 1 - s % 2] {
+                    samples[i][s] = measure(i, 16);
+                }
+            }
+            for (name, mut times) in ["reference", "production"].into_iter().zip(samples) {
+                times.sort_unstable();
+                println!(
+                    "CV2 {roi}x{roi}/{tpl}x{tpl} {name}: median={} min={} p95={} ns/call",
+                    times[5], times[0], times[10]
+                );
+            }
+        }
+    }
+
     /// Straightforward per-cell reference of the sparse masked NCC (same f64 accumulation order).
     fn masked_sparse_reference(
         img: &Array2<f32>,
