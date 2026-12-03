@@ -200,10 +200,7 @@ impl ServerCallbacks for AppServerCallbacks {
                 "display_name_nav_guide_source".into(),
                 Value::String(self.state.hotkey_mgr.get_display_name("nav_guide_source")),
             );
-            m.insert(
-                "hotkey_nav_prev".into(),
-                Value::String(cfg.hotkey_nav_prev.clone()),
-            );
+            m.insert("hotkey_nav_prev".into(), Value::String(cfg.hotkey_nav_prev.clone()));
             m.insert(
                 "display_name_nav_prev".into(),
                 Value::String(self.state.hotkey_mgr.get_display_name("nav_prev")),

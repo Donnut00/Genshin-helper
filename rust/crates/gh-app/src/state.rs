@@ -1619,10 +1619,7 @@ impl AppState {
     pub fn build_active_target_payload(&self) -> Value {
         let lang = get_language();
         let (target_opt, is_locked, snap_dist_m, floor_mismatch) = {
-            let mut nav = self
-                .nav_controller
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
             let tgt = nav.current_target().cloned();
             self.sync_guide_source_target(tgt.as_ref().map(|pin| pin.id.as_str()));
             let locked_id = nav.locked_target_pin().map(|p| p.id.as_str());

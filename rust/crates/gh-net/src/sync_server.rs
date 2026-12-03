@@ -4736,12 +4736,8 @@ mod tests {
             );
         }
 
-        // /status returns all 62 protocol keys, including the guide-source hotkey.
-        let r_st = cli
-            .get(format!("{base}/status"))
-            .send()
-            .await
-            .expect("status");
+        // 4. /status returns all 62 keys (Radar, nav_unlock, nav_guide_next, nav_prev/nav_reset)
+        let r_st = cli.get(format!("{base}/status")).send().await.expect("status");
         assert_eq!(r_st.status(), 200);
         assert_cors_pna(r_st.headers());
         let st_json: Value = r_st.json().await.expect("status json");

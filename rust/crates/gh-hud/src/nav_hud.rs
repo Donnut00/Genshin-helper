@@ -4475,10 +4475,7 @@ impl NavHandler {
             max_guide_h: Some(max_guide_h),
             guide_status: &snap.guide_status,
             guide_frame_index,
-            guide_suggestion: guide_suggestion_for_target(
-                snap.guide_suggestion_raw.as_ref(),
-                guidance,
-            ),
+            guide_suggestion: guide_suggestion_for_target(snap.guide_suggestion_raw.as_ref(), guidance),
             guide_override: snap.guide_override.as_deref(),
             guide_next_hotkey_label: &snap.guide_next_label,
             flash_text: flash.map(|f| f.text.as_str()).unwrap_or(""),
