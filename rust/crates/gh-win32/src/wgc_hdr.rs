@@ -50,6 +50,7 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, IDXGIOutput6,
 };
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONULL, MonitorFromPoint};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -139,7 +140,33 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Process-lifetime MTA anchor (see [`anchor_process_mta`]); set only after a successful anchor.
+static PROCESS_MTA_ANCHORED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps the process-wide MTA alive for the whole process lifetime.
+///
+/// Without it, the last thread that exits with a live [`WinRtThreadGuard`] drops the MTA
+/// refcount to zero inside `RoUninitialize`; COM then tears the MTA down and unloads DLLs while
+/// WinRT/D3D worker threads of a just-closed capture session (and `windows-rs`'s global
+/// activation-factory cache) still point into them. On a software/basic display (e.g. GitHub
+/// `windows-latest`) this surfaced as a foreign-thread `0xc0000005` execute fault in an unmapped
+/// module at thread exit. Same remedy as `win_ocr::anchor_process_mta`.
+fn anchor_process_mta() {
+    use std::sync::atomic::Ordering;
+    if PROCESS_MTA_ANCHORED.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: `CO_MTA_USAGE_COOKIE` is intentionally leaked: the usage is held until process exit.
+    // A failed call is not recorded, so the next WinRT initialization retries the anchor; a
+    // concurrent double anchor only leaks one extra usage count, which is harmless.
+    if unsafe { CoIncrementMTAUsage() }.is_ok() {
+        PROCESS_MTA_ANCHORED.store(true, Ordering::Release);
+    }
+}
+
 fn ensure_winrt_initialized() {
+    anchor_process_mta();
     let _ = WINRT_THREAD_INIT.try_with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_some() {
