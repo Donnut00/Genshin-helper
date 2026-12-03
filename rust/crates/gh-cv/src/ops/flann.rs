@@ -519,8 +519,11 @@ fn build_single_tree_u8(descriptors: &[[u8; 128]], min_var_thresh: f64, seed: u6
         }
 
         let mut dims: [usize; 128] = std::array::from_fn(|i| i);
-        dims.sort_by(|&a, &b| vars[b].total_cmp(&vars[a]));
         let top_k = 5usize;
+        // The old stable sort started from ascending dimension IDs.
+        let compare = |&a: &usize, &b: &usize| vars[b].total_cmp(&vars[a]).then_with(|| a.cmp(&b));
+        dims.select_nth_unstable_by(top_k - 1, compare);
+        dims[..top_k].sort_unstable_by(compare);
         let pick = (splitmix64(rng) as usize) % top_k;
         let split_dim = dims[pick];
 
