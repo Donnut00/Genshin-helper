@@ -48,7 +48,7 @@ body {
   overflow: hidden;
   background: var(--obs-ground);
   color: var(--obs-ink);
-  font-family: 'Be Vietnam Pro', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
+  font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
   font-size: 12px;
   line-height: 1.35;
   -webkit-font-smoothing: antialiased;
@@ -336,42 +336,10 @@ a:focus-visible,
   flex-shrink: 0;
 }
 
-.lang-toggle {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--obs-border-strong);
-  background: var(--obs-surface-inset);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: border-color 140ms ease;
-}
 
-.lang-toggle:hover {
-  border-color: var(--obs-brass);
-}
 
-.lang-opt {
-  padding: 2px 7px;
-  border-radius: var(--radius-pill);
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--obs-ink-secondary);
-  transition: color 140ms ease, background-color 140ms ease;
-}
 
-.lang-opt:hover {
-  color: var(--obs-ink);
-}
 
-.lang-opt.is-active {
-  background: var(--obs-brass);
-  color: #1A1E28;
-  font-weight: 600;
-}
 
 /* Tab Bar (32px Flush Architectural Tabs) */
 .tab-bar {
@@ -2528,7 +2496,7 @@ a:focus-visible,
   line-height: 1.35;
 }
 
-/* Anchored Floating Feedback & Donate Popover Above Sticky Footer */
+/* Anchored Floating Feedback Popover Above Sticky Footer */
 .feedback-bar {
   position: absolute;
   left: 14px;
@@ -2558,21 +2526,6 @@ a:focus-visible,
   color: #FBD3D1;
 }
 
-.donate-drawer {
-  position: absolute;
-  left: 14px;
-  right: 14px;
-  bottom: 42px;
-  z-index: 40;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px 14px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--obs-border-strong);
-  background: var(--obs-surface-solid);
-  box-shadow: inset 0 0 0 3px var(--obs-ground), inset 0 0 0 4px var(--obs-border-inner), 0 14px 32px rgba(8, 10, 16, 0.56);
-}
 
 .donate-header {
   display: flex;
@@ -2616,85 +2569,17 @@ a:focus-visible,
   border-color: var(--obs-brass);
 }
 
-.donate-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 7px;
-}
 
-.donate-grid.is-single {
-  grid-template-columns: minmax(0, 1fr);
-}
 
-.donate-btn {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  padding: 8px 10px;
-  border-radius: 7px;
-  text-decoration: none;
-  cursor: pointer;
-  border: 1px solid transparent;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
-}
 
-.donate-btn-title {
-  font-size: 12px;
-  font-weight: 700;
-}
 
-.donate-btn-sub {
-  font-size: 11px;
-  opacity: 0.92;
-}
 
-.donate-kofi {
-  background: rgba(211, 188, 142, 0.16);
-  border-color: rgba(211, 188, 142, 0.48);
-  color: var(--obs-brass-soft);
-}
 
-.donate-kofi:hover {
-  background: rgba(211, 188, 142, 0.26);
-}
 
-.donate-momo {
-  background: var(--obs-surface-raised);
-  border-color: var(--obs-border-strong);
-  color: var(--obs-ink);
-}
 
-.donate-momo:hover {
-  background: var(--obs-surface-hover);
-  border-color: var(--obs-brass-soft);
-}
 
-.donate-qr-wrap {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 5px;
-  padding-top: 2px;
-}
 
-.donate-qr-img {
-  display: block;
-  width: 192px;
-  height: 192px;
-  object-fit: contain;
-  border-radius: 10px;
-  background: #FFFFFF;
-  padding: 5px;
-  border: 1px solid var(--obs-border-strong);
-}
 
-.donate-qr-hint {
-  font-size: 11px;
-  color: var(--obs-ink-secondary);
-  text-align: center;
-}
 
 /* Sticky Teyvat Footer (Always Docked, 34px) */
 .popup-footer {
@@ -2765,25 +2650,4 @@ a:focus-visible,
   color: var(--obs-ink);
 }
 
-.donate-trigger {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--obs-brass-soft);
-  background: var(--obs-brass-tint);
-  color: var(--obs-ink);
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
-}
 
-.donate-trigger:hover,
-.donate-trigger.is-open {
-  background: var(--obs-brass);
-  border-color: var(--obs-brass-soft);
-  color: #1A1E28;
-}

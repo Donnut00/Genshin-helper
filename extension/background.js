@@ -44,7 +44,7 @@ let cachedI18nBundles = null;
 async function loadI18nBundlesInSw() {
   if (
     cachedI18nBundles &&
-    (Object.keys(cachedI18nBundles.vi || {}).length > 0 || Object.keys(cachedI18nBundles.en || {}).length > 0)
+    Object.keys(cachedI18nBundles.en || {}).length > 0
   ) {
     return cachedI18nBundles;
   }
@@ -58,11 +58,11 @@ async function loadI18nBundlesInSw() {
       return {};
     }
   };
-  const [vi, en] = await Promise.all([fetchOne('locales/vi.json'), fetchOne('locales/en.json')]);
-  if (Object.keys(vi).length > 0 || Object.keys(en).length > 0) {
-    cachedI18nBundles = { vi, en };
+  const en = await fetchOne('locales/en.json');
+  if (Object.keys(en).length > 0) {
+    cachedI18nBundles = { en };
   }
-  return { vi, en };
+  return { en };
 }
 
 function sleep(ms) {
@@ -607,7 +607,7 @@ async function handleSetEnginePower(active) {
 
   return {
     ok: false,
-    error: 'Đã khởi động app nhưng server HTTP chưa kịp phản hồi, hãy thử lại sau vài giây.'
+    error: 'The app was started but its HTTP server did not respond in time. Try again in a few seconds.'
   };
 }
 
@@ -1201,7 +1201,7 @@ function getSanitizedExtensionInfo(extra = {}) {
     browser_family: browserFamily,
     connected_map_tabs: ports.size,
     compact_ui_enabled: Boolean(extra.compact_ui_enabled),
-    lang: typeof extra.lang === 'string' && extra.lang ? extra.lang : 'vi'
+    lang: typeof extra.lang === 'string' && extra.lang ? extra.lang : 'en'
   };
 }
 

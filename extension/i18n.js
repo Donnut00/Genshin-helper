@@ -2,17 +2,15 @@
   'use strict';
 
   const PINNED_EXT_ID = 'nfkijdoblmphmdljfogooajhbldkeojh';
-  // Language source of truth: chrome.storage.local[gh_lang], written ONLY when the user picks
-  // VI | EN (popup toggle, or a language change pushed by the desktop app). Without it the
-  // desktop app's language applies, then the browser's. localStorage[gh_lang_cache] (popup and
-  // HoYoLAB page) is only a start-up cache and never counts as a preference.
+  // The extension is English-only. chrome.storage.local[gh_lang] and localStorage[gh_lang_cache]
+  // are still read and written (old values are normalised to 'en') so stored state and the
+  // app <-> extension payloads keep their shape.
   const STORAGE_KEY_LANG = 'gh_lang';
   const STORAGE_KEY_LANG_CACHE = 'gh_lang_cache';
-  // Pre-5.5.0-r6 localStorage key: it also held browser-detected defaults marked as explicit
-  // (which pinned the HoYoLAB page to English over the app's Vietnamese); dropped on load.
+  // Legacy localStorage key; dropped on load.
   const LEGACY_LOCAL_KEY_LANG = 'gh_lang';
   const STORAGE_KEY_COMPACT = 'gh_compact_ui';
-  const SUPPORTED_LANGS = ['vi', 'en'];
+  const SUPPORTED_LANGS = ['en'];
   const DEFAULT_LANG = 'en';
 
   function normalizeLang(raw) {
@@ -21,34 +19,12 @@
     if (!cleaned || cleaned === 'auto' || cleaned === 'system' || cleaned === 'default') {
       return null;
     }
-    if (cleaned === 'vi' || cleaned.startsWith('vi-') || cleaned.startsWith('vietnamese')) {
-      return 'vi';
-    }
-    if (cleaned === 'en' || cleaned.startsWith('en-') || cleaned.startsWith('english')) {
-      return 'en';
-    }
-    return null;
-  }
-
-  function detectBrowserLang() {
-    try {
-      if (typeof navigator !== 'undefined') {
-        const list = Array.isArray(navigator.languages) && navigator.languages.length > 0
-          ? navigator.languages
-          : [navigator.language || ''];
-        for (const item of list) {
-          const norm = normalizeLang(item);
-          if (norm) return norm;
-        }
-      }
-    } catch (e) {}
-    return DEFAULT_LANG;
+    // English-only: every explicit value (including legacy codes) resolves to English.
+    return 'en';
   }
 
   function resolveLanguage(setting) {
-    const explicit = normalizeLang(setting);
-    if (explicit) return explicit;
-    return detectBrowserLang();
+    return normalizeLang(setting) || DEFAULT_LANG;
   }
 
   function interpolate(template, params) {
@@ -63,11 +39,10 @@
 
   function createI18n(initialBundles, initialLang, sharedListeners) {
     let bundles = {
-      vi: (initialBundles && initialBundles.vi) ? { ...initialBundles.vi } : {},
       en: (initialBundles && initialBundles.en) ? { ...initialBundles.en } : {}
     };
     let currentLang = resolveLanguage(initialLang);
-    let ready = Boolean(Object.keys(bundles.vi).length > 0 || Object.keys(bundles.en).length > 0);
+    let ready = Object.keys(bundles.en).length > 0;
     // A shared Set lets listeners survive a re-run of this script (see the MAIN-world core below).
     const listeners = sharedListeners instanceof Set ? sharedListeners : new Set();
 
@@ -81,13 +56,10 @@
 
     function setBundles(nextBundles) {
       if (!nextBundles || typeof nextBundles !== 'object') return;
-      if (nextBundles.vi && typeof nextBundles.vi === 'object') {
-        bundles.vi = { ...nextBundles.vi };
-      }
       if (nextBundles.en && typeof nextBundles.en === 'object') {
         bundles.en = { ...nextBundles.en };
       }
-      ready = Boolean(Object.keys(bundles.vi).length > 0 || Object.keys(bundles.en).length > 0);
+      ready = Object.keys(bundles.en).length > 0;
       notify();
     }
 
@@ -174,128 +146,6 @@
   }
 
   const EMBEDDED_PAGE_BUNDLES = {
-    "vi": {
-      "page.area.fallback": "Vùng {id}",
-      "page.area.switched": "🗺️ Tự động chuyển khu vực sang: [{name}]!",
-      "page.autosync.off": "⏸️ Tự đồng bộ Map (M): TẮT",
-      "page.autosync.on": "⚡ Tự đồng bộ Map (M): BẬT",
-      "page.compact.disabled": "✨ Giao diện HoYoLAB gọn: TẮT",
-      "page.compact.enabled": "✨ Giao diện HoYoLAB gọn: BẬT",
-      "page.diag.captured_ok": "📸 Đã chụp chẩn đoán: [{folder}]! Hãy nhập ghi chú lỗi vào hộp thoại.",
-      "page.diag.captured_warn": "📸 Đã chụp chẩn đoán: [{folder}]! {reason}",
-      "page.diag.modal.badge_ok": "Đã định vị tọa độ",
-      "page.diag.modal.badge_warn": "Chưa đủ mốc / Ngoại màn hình",
-      "page.diag.modal.bundle_prefix": "Bundle: {folder}",
-      "page.diag.modal.close": "Đóng",
-      "page.diag.modal.copied_discord": "Đã chép mẫu Discord — kéo file .zip và dán vào kênh #support-and-bugs.",
-      "page.diag.modal.copy_discord": "Chép mẫu Discord",
-      "page.diag.modal.discord_footer": "Đính kèm file {zip} (đã ẩn UID & thông tin cá nhân)",
-      "page.diag.modal.discord_hint": "Ảnh & log đã lưu sẵn vào thư mục (chưa nén .zip để tránh thừa). Bấm \"Lưu ghi chú\" để ghi nhanh, hoặc \"Lưu & Mở .zip\" khi muốn xuất gói gửi Discord.",
-      "page.diag.modal.folder_error": "Không thể mở thư mục (kiểm tra Desktop App đang chạy).",
-      "page.diag.modal.folder_opened": "Đã mở thư mục trên Windows Explorer.",
-      "page.diag.modal.offline_error": "Không thể kết nối server desktop (127.0.0.1:8765)!",
-      "page.diag.modal.open_folder": "Mở thư mục",
-      "page.diag.modal.placeholder": "Nhập ghi chú lỗi cụ thể tại đây (vd: kéo map sang Fontaine nhưng browser vẫn nhảy theo)...",
-      "page.diag.modal.save": "Lưu & Mở .zip",
-      "page.diag.modal.save_error": "Không lưu được ghi chú.",
-      "page.diag.modal.save_only": "Lưu ghi chú",
-      "page.diag.modal.saved_inline": "Đã nén {zip}, mở thư mục chứa file & chép sẵn mẫu Discord!",
-      "page.diag.modal.saved_only_inline": "Đã lưu ghi chú vào {folder}/05_user_note.txt (không tạo .zip).",
-      "page.diag.modal.saved_toast": "📝 Đã lưu ghi chú lỗi vào [{folder}]/05_user_note.txt",
-      "page.diag.modal.saving": "Đang lưu...",
-      "page.diag.modal.shortcut_hint": "Ctrl + Enter: lưu ghi chú nhanh • Esc: đóng (ảnh & log đã lưu)",
-      "page.diag.modal.skip": "Đóng (đã lưu)",
-      "page.diag.modal.title": "📸 Chụp Chẩn Đoán Thành Công",
-      "page.diag.tag.no_cave_img": "[Web không hiện ảnh hang]",
-      "page.diag.tag.other": "[Khác]",
-      "page.diag.tag.panning_no_arrow": "[Đang kéo map / Không có mũi tên]",
-      "page.diag.tag.wrong_floor": "[Sai phân tầng]",
-      "page.diag.tag.wrong_pos": "[Sai vị trí]",
-      "page.engine.resumed": "⚡ Server đã hoạt động trở lại!",
-      "page.engine.standby": "💤 Server đang tạm nghỉ (Standby — 0% CPU)",
-      "page.export.done": "✅ Đã xuất [{format}]: {matched} khớp • {unmatched} chưa khớp • {missing} thiếu metadata",
-      "page.export.error": "❌ Lỗi xuất ghim: {error}",
-      "page.export.fetching": "📦 Đang tải đầy đủ danh sách điểm & ghim HoYoLAB ({format})...",
-      "page.export.login_required": "⚠️ Bạn cần đăng nhập tài khoản HoYoLAB trên trang Map để xuất ghim.",
-      "page.hotkey.updated": "⚙️ Phím tắt [{action}] đã đổi thành: [{name}]",
-      "page.layer.activated_floor": "✅ Đã kích hoạt phân tầng: [{label}]!",
-      "page.layer.activating": "🗺️ Đang kích hoạt [Thám Hiểm Phân Tầng]...",
-      "page.layer.default_underground": "Tầng ngầm",
-      "page.layer.enter_explore": "🗺️ Tự động mở thám hiểm phân tầng: [{label}]!",
-      "page.layer.exit_surface": "🌤️ Đã tự động thoát phân tầng về mặt đất!",
-      "page.layer.floor_fallback": "Tầng {idx}",
-      "page.layer.layered_label": "Phân tầng",
-      "page.layer.selected_floor": "✅ Đã chọn tầng phân tầng: [{label}]!",
-      "page.layer.surface_label": "Mặt đất",
-      "page.layer.switch_floor": "🗺️ Chuyển tầng phân tầng: [{label}]!",
-      "page.marker.title": "Người chơi ({lat}, {lng}){floor}",
-      "page.nav.lock_pill_cancel": "Hủy",
-      "page.nav.marked": "Đã ghim từ trong game: {name}",
-      "page.nav.navigate_btn": "Dẫn đường",
-      "page.nav.navigate_err": "Không thể khóa mục tiêu — kiểm tra Desktop App đang chạy.",
-      "page.nav.navigate_locked": "🧭 Đang dẫn đường tới: {name}",
-      "page.nav.navigate_title": "Khóa mục tiêu ghim này trên Mini-HUD & quay lại game",
-      "page.nav.pin_not_found": "Không tìm thấy ghim \"{name}\" trên bản đồ web — hãy bật bộ lọc loại ghim này.",
-      "page.nav.unlock_btn": "Hủy dẫn đường",
-      "page.nav.unlock_title": "Hủy khóa dẫn đường cho ghim này",
-      "page.nav.unlocked": "Đã hủy khóa dẫn đường.",
-      "page.nav.unmarked": "Đã bỏ ghim từ trong game: {name}",
-      "page.preview.hide": "Thu gọn",
-      "page.preview.show": "Mở xem",
-      "page.preview.focus_title": "Bấm để căn bản đồ vào mục tiêu đang theo dõi",
-      "page.preview.locked_badge": "ĐÃ KHÓA",
-      "page.preview.zoom_title": "Bấm để phóng to hoặc thu nhỏ ảnh hướng dẫn",
-      "page.route.captured": "🧭 Đã đồng bộ tuyến Web: {title} ({sections} chặng)",
-      "page.route.captured_hint": "🧭 Đã đồng bộ: {title} ({sections} chặng) — Vào game bấm M để xem hướng dẫn",
-      "page.route.cleared": "🧹 Đã dừng dẫn đường tuyến.",
-      "page.route.export_btn": "Xuất",
-      "page.route.focus_btn": "Xem tuyến",
-      "page.route.next_sec_title": "Chặng tiếp",
-      "page.route.prev_sec_title": "Chặng trước",
-      "page.route.reattach_btn": "Về nhân vật",
-      "page.route.reattached": "📍 Đã bám lại vị trí nhân vật",
-      "page.route.reclick_hint": "🧭 Phát hiện bảng tuyến đang mở — Hãy bấm chọn lại 1 tuyến hoặc tải lại trang để đồng bộ",
-      "page.route.reset_btn": "Đặt lại",
-      "page.route.reset_done": "↺ Đã đặt lại tiến độ tuyến về đầu chặng 1!",
-      "page.route.reset_title": "Đi lại tuyến từ đầu (không đụng ghim đã đánh dấu trên HoYoLAB)",
-      "page.route.stop_btn": "Dừng",
-      "page.sync.already_marked_title": "Đã ghim từ trước",
-      "page.sync.already_marked_toast": "ℹ️ Điểm này ĐÃ ĐƯỢC GHIM từ trước!",
-      "page.sync.default_pin_title": "Điểm đánh dấu",
-      "page.sync.error_title": "Lỗi đồng bộ",
-      "page.sync.error_toast": "❌ Lỗi: {error}",
-      "page.sync.low_landmarks": "⚠️ Không đủ mốc định vị thế giới! (Hãy thu nhỏ hoặc kéo bản đồ thấy rõ mốc dịch chuyển)",
-      "page.sync.low_landmarks_detail": "Thu nhỏ bản đồ để thấy mốc dịch chuyển",
-      "page.sync.low_landmarks_title": "Thiếu mốc định vị",
-      "page.sync.map_not_found": "❌ Chưa tìm thấy Leaflet Map! Hãy chắc chắn map đã tải xong.",
-      "page.sync.map_not_ready_detail": "Hãy đợi trang map tải xong rồi thử lại",
-      "page.sync.map_not_ready_title": "Bản đồ HoYoLAB chưa sẵn sàng",
-      "page.sync.map_opened": "✅ Đã mở bản đồ [{name}]! Đang trượt tới vị trí...",
-      "page.sync.marked_dist": "Cách {dist}m",
-      "page.sync.marked_title": "Đã ghim: {title}",
-      "page.sync.marked_toast": "✅ Đã kéo map & GHIM: [{title}]!",
-      "page.sync.nearest_opening": "Điểm gần nhất cách người chơi {dist}m. Đang mở...",
-      "page.sync.no_mark_btn": "⚠️ Không thấy nút Ghim trên điểm gần nhất.",
-      "page.sync.no_markers": "❌ Chưa thấy điểm nào! Hãy chọn bật loại Rương hoặc Thần Đồng ở menu!",
-      "page.sync.no_match": "❌ Không tìm thấy điểm phù hợp.",
-      "page.sync.no_nearby_title": "Không có điểm gần (< 60m)",
-      "page.sync.no_nearby_toast": "✅ Đã căn vị trí & tầng thám hiểm! (Không có điểm gần < 60m)",
-      "page.sync.not_detected": "⚠️ Chưa tìm thấy vị trí game! Hãy mở Map (M) trong game rồi kích hoạt lại.",
-      "page.sync.not_detected_detail": "Hãy mở Map (M) trong game rồi thử lại",
-      "page.sync.not_detected_title": "Không thấy vị trí game",
-      "page.sync.panning_to": "Đang trượt bản đồ web tới vị trí game{map}: [{lat}, {lng}]...",
-      "page.sync.switching_map": "🔄 Tự động chuyển sang bản đồ [{name}]...",
-      "page.sync.synced_pos": "✅ Đã đồng bộ vị trí{floor}!",
-      "page.tsp.cleared": "🧹 Đã xóa tuyến đường TSP khỏi bản đồ.",
-      "page.tsp.error": "❌ Lỗi lập tuyến TSP: {error}",
-      "page.tsp.no_pins": "⚠️ Không có điểm chưa ghim nào hiển thị để lập tuyến TSP.",
-      "page.tsp.planned": "🧭 Đã tạo tuyến TSP: {count} điểm ({teleports} lượt dịch chuyển)!",
-      "page.tsp.planning": "🧭 Đang tối ưu tuyến đường farm (TSP)...",
-      "page.unpin.recenter_btn": "Bám lại vị trí",
-      "page.unpin.recenter_title": "Bật lại tự động bám vị trí người chơi",
-      "page.unpin.resumed_toast": "🎯 Đã bật lại tự động bám vị trí người chơi",
-      "page.unpin.toast": "✋ Đã tạm ngưng bám vị trí — Nhấn nút để căn giữa lại"
-    },
     "en": {
       "page.area.fallback": "Area {id}",
       "page.area.switched": "🗺️ Auto-switched area to: [{name}]!",
@@ -421,13 +271,11 @@
   };
 
   function mergeWithEmbeddedPageBundles(bundles) {
-    const viIn = (bundles && bundles.vi && typeof bundles.vi === 'object') ? bundles.vi : {};
     const enIn = (bundles && bundles.en && typeof bundles.en === 'object') ? bundles.en : {};
-    if (Object.keys(viIn).length === 0 && Object.keys(enIn).length === 0) {
+    if (Object.keys(enIn).length === 0) {
       return null;
     }
     return {
-      vi: { ...EMBEDDED_PAGE_BUNDLES.vi, ...viIn },
       en: { ...EMBEDDED_PAGE_BUNDLES.en, ...enIn }
     };
   }
@@ -474,11 +322,8 @@
   }
 
   async function fetchLocaleBundles(baseUrlResolver) {
-    const [vi, en] = await Promise.all([
-      fetchJsonSafe(baseUrlResolver('locales/vi.json')),
-      fetchJsonSafe(baseUrlResolver('locales/en.json'))
-    ]);
-    return { vi, en };
+    const en = await fetchJsonSafe(baseUrlResolver('locales/en.json'));
+    return { en };
   }
 
   function storageGet(keys) {
@@ -605,7 +450,7 @@
         }
       } else if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
         const bundles = await fetchLocaleBundles((rel) => rel);
-        if (Object.keys(bundles.vi).length > 0 || Object.keys(bundles.en).length > 0) {
+        if (Object.keys(bundles.en).length > 0) {
           const resolved = resolveLanguage(initialStoredLang || document.documentElement.lang || DEFAULT_LANG);
           core.setLangSync(resolved);
           core.setBundles(bundles);

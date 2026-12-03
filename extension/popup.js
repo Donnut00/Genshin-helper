@@ -32,7 +32,7 @@ function getActiveLang() {
   if (window.GHI18n && typeof window.GHI18n.getLang === 'function') {
     return window.GHI18n.getLang();
   }
-  return 'vi';
+  return 'en';
 }
 
 function notifyMapTabs(payload) {
@@ -102,7 +102,7 @@ function formatRelativeTime(tsVal) {
   const diffHr = Math.floor(diffMin / 60);
   if (diffHr < 24) return t('popup.time.hours_ago', { n: diffHr });
   try {
-    const localeTag = getActiveLang() === 'vi' ? 'vi-VN' : 'en-US';
+    const localeTag = 'en-US';
     return new Date(tsMs).toLocaleTimeString(localeTag, { hour: '2-digit', minute: '2-digit' });
   } catch (e) {
     return '';
@@ -112,7 +112,6 @@ function formatRelativeTime(tsVal) {
 document.addEventListener('DOMContentLoaded', () => {
   // Header & Tabs
   const versionBadge = document.getElementById('version-badge');
-  const btnLangToggle = document.getElementById('btn-lang-toggle');
   const statusPill = document.getElementById('status-pill');
   const statusText = document.getElementById('status-text');
   const tabButtons = Array.from(document.querySelectorAll('.tab-btn'));
@@ -254,13 +253,6 @@ document.addEventListener('DOMContentLoaded', () => {
   const feedbackBar = document.getElementById('popup-feedback');
   const footerConnDot = document.getElementById('footer-conn-dot');
   const mapTabStatus = document.getElementById('map-tab-status');
-  const donateDrawer = document.getElementById('donate-drawer');
-  const btnDonateToggle = document.getElementById('btn-donate-toggle');
-  const btnDonateClose = document.getElementById('btn-donate-close');
-  const btnDonateMomo = document.getElementById('btn-donate-momo');
-  const donateMomoSub = document.getElementById('donate-momo-sub');
-  const donateQrWrap = document.getElementById('donate-qr-wrap');
-  const donateQrImg = document.getElementById('donate-qr-img');
   const updateDrawer = document.getElementById('update-drawer');
   const btnUpdateClose = document.getElementById('btn-update-close');
   const updateVerCurrent = document.getElementById('update-ver-current');
@@ -328,26 +320,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (toggleHudCapture) toggleHudCapture.disabled = !enabled;
   }
 
-  function renderLangToggleUI(lang) {
-    if (!btnLangToggle) return;
-    const active = lang === 'en' ? 'en' : 'vi';
-    btnLangToggle.setAttribute('data-lang', active);
-    const opts = btnLangToggle.querySelectorAll('.lang-opt');
-    for (const opt of opts) {
-      opt.classList.toggle('is-active', opt.getAttribute('data-lang-opt') === active);
-    }
-  }
-
   function applyLanguageToPopup() {
-    const lang = getActiveLang();
-    renderLangToggleUI(lang);
     if (window.GHI18n && typeof window.GHI18n.applyDom === 'function') {
       window.GHI18n.applyDom(document);
-    }
-    if (donateMomoSub && donateQrWrap) {
-      donateMomoSub.textContent = donateQrWrap.hidden
-        ? t('popup.donate.momo_sub')
-        : t('popup.donate.momo_hide');
     }
     document.title = t('popup.title');
     for (const rec of Object.values(recorders)) {
@@ -903,21 +878,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const bgState = await refreshFromBg();
     const res = await apiRequest('/status', 'GET');
     if (res && res.ok && res.data) {
-      if (window.GHI18n) {
-        if (!window.GHI18n.hasExplicitPreference()) {
-          if (res.data.language) {
-            await window.GHI18n.setLang(res.data.language, { explicit: false });
-            applyLanguageToPopup();
-          }
-        } else {
-          const extLang = getActiveLang();
-          const desktopSetting = typeof res.data.language_setting === 'string'
-            ? res.data.language_setting.toLowerCase()
-            : 'auto';
-          if (desktopSetting === 'auto' && res.data.language && res.data.language !== extLang) {
-            apiRequest('/set_language', 'POST', { language: extLang }).catch(() => {});
-          }
-        }
+      if (window.GHI18n && res.data.language) {
+        // The app may still report a language field; the extension is English-only either way.
+        await window.GHI18n.setLang(res.data.language, { explicit: false });
+        applyLanguageToPopup();
       }
       const nextEngine = typeof res.data.engine_active === 'boolean' ? res.data.engine_active : true;
       const nextSync = Object.prototype.hasOwnProperty.call(res.data, 'last_sync')
@@ -994,12 +958,11 @@ document.addEventListener('DOMContentLoaded', () => {
     titleEl.textContent = t('popup.hotkeys.backups_title');
     hotkeyBackupsBar.appendChild(titleEl);
 
-    const lang = getActiveLang();
     for (const b of list) {
       const row = document.createElement('div');
       row.className = 'backup-row';
 
-      const desc = (lang === 'en' ? b.desc_en : b.desc_vi) || b.shortcut_id || '';
+      const desc = b.desc_en || b.shortcut_id || '';
       const origDisp = b.original_display || b.original_hotkey || '';
       const curDisp = b.current_display || b.current_hotkey || '';
       const infoEl = document.createElement('span');
@@ -1451,31 +1414,6 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // Event Listeners
-  if (btnLangToggle) {
-    btnLangToggle.addEventListener('click', async (e) => {
-      const clickedOpt = e.target && typeof e.target.closest === 'function'
-        ? e.target.closest('.lang-opt')
-        : null;
-      const curLang = getActiveLang();
-      const targetLang = clickedOpt
-        ? clickedOpt.getAttribute('data-lang-opt')
-        : (curLang === 'vi' ? 'en' : 'vi');
-      if (!targetLang || targetLang === curLang) return;
-
-      if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
-        await window.GHI18n.setLang(targetLang);
-      }
-      applyLanguageToPopup();
-      notifyMapTabs({ kind: 'GH_SET_LANG', lang: targetLang });
-      if (currentConnected) {
-        apiRequest('/set_language', 'POST', { language: targetLang }).catch(() => {});
-        checkHotkeyConflicts();
-      } else {
-        renderConflictAnalysis(buildLocalDuplicateResults(collectCurrentBindings()));
-      }
-    });
-  }
-
   if (toggleRadarEnabled) {
     toggleRadarEnabled.addEventListener('change', async () => {
       const want = Boolean(toggleRadarEnabled.checked);
@@ -2515,7 +2453,6 @@ document.addEventListener('DOMContentLoaded', () => {
   const setUpdateOpen = (open) => {
     if (!updateDrawer) return;
     if (open) {
-      setDonateOpen(false);
       setDiagOpen(false);
     }
     updateDrawer.hidden = !open;
@@ -2531,26 +2468,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   };
 
-  const setDonateOpen = (open) => {
-    if (!donateDrawer || !btnDonateToggle) return;
-    if (open) {
-      setDiagOpen(false);
-      setUpdateOpen(false);
-    }
-    donateDrawer.hidden = !open;
-    btnDonateToggle.classList.toggle('is-open', open);
-    btnDonateToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-    if (!open && donateQrWrap) {
-      donateQrWrap.hidden = true;
-      if (btnDonateMomo) btnDonateMomo.setAttribute('aria-expanded', 'false');
-      if (donateMomoSub) donateMomoSub.textContent = t('popup.donate.momo_sub');
-    }
-  };
-
   const setDiagOpen = (open) => {
     if (!diagDrawer) return;
     if (open) {
-      setDonateOpen(false);
       setUpdateOpen(false);
     }
     diagDrawer.hidden = !open;
@@ -2666,36 +2586,6 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  if (btnDonateToggle && donateDrawer) {
-    btnDonateToggle.addEventListener('click', () => {
-      setDonateOpen(donateDrawer.hidden);
-    });
-    if (btnDonateClose) {
-      btnDonateClose.addEventListener('click', () => {
-        setDonateOpen(false);
-        btnDonateToggle.focus();
-      });
-    }
-    if (donateQrImg && btnDonateMomo) {
-      donateQrImg.addEventListener('error', () => {
-        btnDonateMomo.hidden = true;
-        if (donateQrWrap) donateQrWrap.hidden = true;
-        const grid = btnDonateMomo.closest('.donate-grid');
-        if (grid) grid.classList.add('is-single');
-      });
-    }
-    if (btnDonateMomo && donateQrWrap) {
-      btnDonateMomo.addEventListener('click', () => {
-        const showQr = donateQrWrap.hidden;
-        donateQrWrap.hidden = !showQr;
-        btnDonateMomo.setAttribute('aria-expanded', showQr ? 'true' : 'false');
-        if (donateMomoSub) {
-          donateMomoSub.textContent = showQr ? t('popup.donate.momo_hide') : t('popup.donate.momo_sub');
-        }
-      });
-    }
-  }
-
   if (versionBadge && updateDrawer) {
     versionBadge.addEventListener('click', () => {
       setUpdateOpen(updateDrawer.hidden);
@@ -2769,7 +2659,7 @@ document.addEventListener('DOMContentLoaded', () => {
         : '';
       const safeUrl = rawUrl.startsWith('https://github.com/')
         ? rawUrl
-        : 'https://github.com/tuanminh26596/Genshin-helper/releases';
+        : 'https://github.com/Donnut00/Genshin-helper/releases';
       try {
         if (typeof chrome !== 'undefined' && chrome.tabs && typeof chrome.tabs.create === 'function') {
           chrome.tabs.create({ url: safeUrl, active: true });
@@ -2841,11 +2731,6 @@ document.addEventListener('DOMContentLoaded', () => {
       if (btnDiagToggle) btnDiagToggle.focus();
       return;
     }
-    if (donateDrawer && !donateDrawer.hidden) {
-      e.preventDefault();
-      setDonateOpen(false);
-      if (btnDonateToggle) btnDonateToggle.focus();
-    }
   });
 
   document.addEventListener('click', (e) => {
@@ -2853,11 +2738,6 @@ document.addEventListener('DOMContentLoaded', () => {
     if (updateDrawer && !updateDrawer.hidden) {
       if (!updateDrawer.contains(target) && (!versionBadge || !versionBadge.contains(target))) {
         setUpdateOpen(false);
-      }
-    }
-    if (donateDrawer && !donateDrawer.hidden) {
-      if (!donateDrawer.contains(target) && (!btnDonateToggle || !btnDonateToggle.contains(target))) {
-        setDonateOpen(false);
       }
     }
     if (diagDrawer && !diagDrawer.hidden) {

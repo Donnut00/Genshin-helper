@@ -1,9 +1,9 @@
 """
 Verification suite for Track 1C (Genshin Helper v5):
-1. Desktop bilingual VI/EN locale bundles (assets/locales/{vi,en}.json)
-2. Extension bilingual VI/EN i18n (extension/i18n.js, extension/locales/{vi,en}.json)
+1. Desktop English locale bundle (assets/locales/en.json)
+2. Extension English-only i18n (extension/i18n.js, extension/locales/en.json)
    + static key coverage audit across popup.html, popup.js, page_main.js
-3. Extension manifest pinned RSA key/ID & popup VI|EN toggle invariants
+3. Extension manifest pinned RSA key/ID & English-only popup invariants
 4. page_main.js in-place dual-rotation player marker (--gh-dir, --gh-rot, unwrapAngle),
    drag/touch auto-unpin, Safe Compact HoYoLAB Web UI + SPA safety guard, and window.__GH_BRIDGE__
 5. JavaScript syntax + runtime behavior checks via Node.js (when available)
@@ -35,34 +35,20 @@ def _read_json(rel_path: str) -> dict:
     return json.loads(_read_text(rel_path))
 
 
-def _assert_locale_pair(label: str, vi_path: str, en_path: str) -> tuple[dict, dict]:
-    vi = _read_json(vi_path)
+def _assert_locale(label: str, en_path: str) -> dict:
     en = _read_json(en_path)
-    assert isinstance(vi, dict) and isinstance(en, dict), f"{label}: locale files must be JSON objects"
-    assert len(vi) > 0 and len(en) > 0, f"{label}: locale files must not be empty"
-
-    vi_keys = set(vi.keys())
-    en_keys = set(en.keys())
-    missing_in_en = sorted(vi_keys - en_keys)
-    missing_in_vi = sorted(en_keys - vi_keys)
-    assert not missing_in_en, f"{label}: keys missing in en.json: {missing_in_en}"
-    assert not missing_in_vi, f"{label}: keys missing in vi.json: {missing_in_vi}"
-
-    for key in sorted(vi_keys):
-        v_val = vi[key]
-        e_val = en[key]
-        assert isinstance(v_val, str) and v_val.strip() != "", f"{label}: empty vi value for '{key}'"
+    assert isinstance(en, dict), f"{label}: locale file must be a JSON object"
+    assert len(en) > 0, f"{label}: locale file must not be empty"
+    for key, e_val in en.items():
         assert isinstance(e_val, str) and e_val.strip() != "", f"{label}: empty en value for '{key}'"
-        v_ph = set(PLACEHOLDER_RE.findall(v_val))
-        e_ph = set(PLACEHOLDER_RE.findall(e_val))
-        assert v_ph == e_ph, f"{label}: placeholder mismatch on '{key}': vi={v_ph} vs en={e_ph}"
-
-    print(f"  [OK] {label} parity & non-empty check passed ({len(vi_keys)} keys)")
-    return vi, en
+        # Placeholders must be well-formed ({name} or {name:spec}).
+        assert e_val.count("{") == e_val.count("}"), f"{label}: unbalanced braces in '{key}'"
+    print(f"  [OK] {label} non-empty check passed ({len(en)} keys)")
+    return en
 
 
 def verify_desktop_i18n() -> None:
-    vi, en = _assert_locale_pair("Desktop locales", "assets/locales/vi.json", "assets/locales/en.json")
+    en = _assert_locale("Desktop locales", "assets/locales/en.json")
 
     # Domain coverage verification
     required_prefixes = (
@@ -76,20 +62,17 @@ def verify_desktop_i18n() -> None:
         "hdr.",
     )
     for prefix in required_prefixes:
-        assert any(k == prefix or k.startswith(prefix) for k in vi), f"Missing desktop i18n coverage for '{prefix}'"
+        assert any(k == prefix or k.startswith(prefix) for k in en), f"Missing desktop i18n coverage for '{prefix}'"
 
-    assert vi["hud.state.floor_mismatch"].format(player_floor="G", target_floor="B1") == "Khác tầng! (G → B1)"
     assert en["hud.state.floor_mismatch"].format(player_floor="G", target_floor="B1") == "Floor mismatch! (G → B1)"
     assert en["toast.route.loaded_detail"].format(sections=7) == "Open M-Map in-game to see route guidance (7 sections)"
-    assert vi["toast.map_update.updated_detail"].format(count=42) == "Đã tải xong 42 bản đồ mới — có hiệu lực từ lần mở app kế tiếp"
 
-    print("  [OK] assets/locales/{vi,en}.json domain coverage & interpolation passed")
+    print("  [OK] assets/locales/en.json domain coverage & interpolation passed")
 
 
 def verify_extension_i18n_and_manifest() -> None:
-    ext_vi, ext_en = _assert_locale_pair(
-        "Extension locales", "extension/locales/vi.json", "extension/locales/en.json"
-    )
+    ext_en = _assert_locale("Extension locales", "extension/locales/en.json")
+    assert os.listdir(os.path.join(PROJECT_ROOT, "extension", "locales")) == ["en.json"], "extension must ship only the English locale"
 
     manifest = _read_json("extension/manifest.json")
     assert manifest["manifest_version"] == 3
@@ -121,14 +104,13 @@ def verify_extension_i18n_and_manifest() -> None:
     assert not dup_files, f"content_scripts list the same file more than once: {dup_files}"
     war = manifest.get("web_accessible_resources", [])
     war_files = {r for entry in war for r in entry.get("resources", [])}
-    assert "locales/vi.json" in war_files and "locales/en.json" in war_files
+    assert "locales/en.json" in war_files
 
     # Verify popup.html structure & key coverage
     popup_html = _read_text("extension/popup.html")
     assert 'src="i18n.js"' in popup_html
     assert popup_html.index('src="i18n.js"') < popup_html.index('src="popup.js"'), "i18n.js must load before popup.js"
     for required_id in (
-        "btn-lang-toggle",
         "btn-power-toggle",
         "btn-trigger-diag",
         "tab-btn-control",
@@ -139,11 +121,10 @@ def verify_extension_i18n_and_manifest() -> None:
         "btn-switch-game",
         "btn-save-hotkeys",
         "btn-hard-quit",
-        "btn-donate-toggle",
-        "donate-drawer",
     ):
         assert f'id="{required_id}"' in popup_html, f"Missing required element id='{required_id}' in popup.html"
-    assert os.path.isfile(os.path.join(PROJECT_ROOT, "extension", "icons", "momo_qr.jpg")), "Missing extension/icons/momo_qr.jpg"
+    assert 'id="btn-lang-toggle"' not in popup_html, "language toggle must stay removed"
+    assert "donate-drawer" not in popup_html, "donate drawer must stay removed"
 
     html_keys = set(re.findall(r'data-(?:i18n(?:-[a-z]+)?|label-i18n)="([^"]+)"', popup_html))
     assert len(html_keys) >= 20, "Expected data-i18n attributes across popup.html"
@@ -151,8 +132,8 @@ def verify_extension_i18n_and_manifest() -> None:
     assert not missing_html, f"Undefined i18n keys referenced in popup.html: {missing_html}"
 
     popup_js = _read_text("extension/popup.js")
-    assert "GHI18n" in popup_js and "btn-lang-toggle" in popup_js
-    assert "/set_language" in popup_js
+    assert "GHI18n" in popup_js and "btn-lang-toggle" not in popup_js
+    assert "res.data.language" in popup_js  # app language field is still read (always resolves to English)
     js_keys = set(re.findall(r"\bt\(\s*'([a-z0-9_.]+)'", popup_js))
     missing_popup_js = sorted(js_keys - set(ext_en.keys()))
     assert not missing_popup_js, f"Undefined i18n keys referenced in popup.js: {missing_popup_js}"
@@ -374,30 +355,28 @@ const path = require('path');
 const root = process.argv[1];
 const { resolveLanguage, createI18n, EMBEDDED_PAGE_BUNDLES } = require(path.join(root, 'extension', 'i18n.js'));
 
-assert.strictEqual(resolveLanguage('vi'), 'vi');
+// English-only: every language value (including legacy codes from old configs) resolves to 'en'.
 assert.strictEqual(resolveLanguage('en-US'), 'en');
+assert.strictEqual(resolveLanguage(''), 'en');
+assert.strictEqual(resolveLanguage('legacy-code'), 'en');
 
-const viJson = JSON.parse(fs.readFileSync(path.join(root, 'extension', 'locales', 'vi.json'), 'utf8'));
 const enJson = JSON.parse(fs.readFileSync(path.join(root, 'extension', 'locales', 'en.json'), 'utf8'));
 
-assert(EMBEDDED_PAGE_BUNDLES && EMBEDDED_PAGE_BUNDLES.vi && EMBEDDED_PAGE_BUNDLES.en, 'Missing EMBEDDED_PAGE_BUNDLES');
+assert(EMBEDDED_PAGE_BUNDLES && EMBEDDED_PAGE_BUNDLES.en && Object.keys(EMBEDDED_PAGE_BUNDLES).length === 1, 'Missing EMBEDDED_PAGE_BUNDLES');
 const pageSrc = fs.readFileSync(path.join(root, 'extension', 'page_main.js'), 'utf8');
 const usedPageKeys = Array.from(new Set(Array.from(pageSrc.matchAll(/\btr\(\s*['"]([a-z0-9_.]+)['"]/g), (m) => m[1])));
 assert(usedPageKeys.length >= 20, 'Expected page tr() keys');
 for (const k of usedPageKeys) {
-  assert.strictEqual(EMBEDDED_PAGE_BUNDLES.vi[k], viJson[k], `EMBEDDED_PAGE_BUNDLES.vi mismatch for ${k}`);
   assert.strictEqual(EMBEDDED_PAGE_BUNDLES.en[k], enJson[k], `EMBEDDED_PAGE_BUNDLES.en mismatch for ${k}`);
 }
 const inst = createI18n({
-  vi: { ...viJson, 'test.empty': '', 'test.blank': '   ' },
-  en: { ...enJson, 'test.empty': 'EN fallback', 'test.blank': 'EN blank fallback' }
-}, 'vi');
+  en: { ...enJson, 'test.empty': '', 'test.blank': '   ', 'test.ok': 'EN ok' }
+}, 'en');
 
-assert.strictEqual(inst.t('test.empty'), 'EN fallback');
-assert.strictEqual(inst.t('test.blank'), 'EN blank fallback');
+assert.strictEqual(inst.t('test.ok'), 'EN ok');
+assert.strictEqual(inst.t('test.empty'), 'test.empty');
 assert.strictEqual(inst.t('test.unknown.key'), 'test.unknown.key');
-assert.strictEqual(inst.t('popup.footer.map_tabs', { count: 2 }), 'Tab Map đang kết nối: 2');
-inst.setLangSync('en');
+assert.strictEqual(inst.setLangSync('legacy-code'), 'en');
 assert.strictEqual(inst.t('popup.footer.map_tabs', { count: 2 }), 'Connected Map tabs: 2');
 
 // Extract unwrapAngle from page_main.js and test 0/360 continuity

@@ -339,7 +339,7 @@ function runSuite() {
       },
       {
         id: 'url_hoyolab_lang_query',
-        url: 'https://act.hoyolab.com/ys/app/interactive-map/index.html?lang=vi-vn#/map/2',
+        url: 'https://act.hoyolab.com/ys/app/interactive-map/index.html?lang=en-us#/map/2',
         expected: 'hoyolab',
       },
       // Valid Kongying URLs

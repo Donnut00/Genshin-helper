@@ -2,7 +2,7 @@
 //
 // Extracts the exact production popup-helper functions directly from extension/page_main.js at
 // runtime (never copied/hardcoded), loads captured real HoYoLAB pin-popup HTML fixtures in headless
-// Chromium via CDP, and asserts that findGhimButton / findAlreadyMarkedButton select the primary
+// Chromium via CDP, and asserts that findMarkButton / findAlreadyMarkedButton select the primary
 // Mark button (distinguished from Batch Mark, disabled, and already-marked buttons).
 //
 // Usage:
@@ -32,7 +32,7 @@ const REQUIRED_FUNCTIONS = [
   'normalizeBtnText',
   '_popupMarkLabelSets',
   '_popupActionButtons',
-  'findGhimButton',
+  'findMarkButton',
   'findAlreadyMarkedButton',
 ];
 
@@ -325,7 +325,7 @@ async function main() {
 
         const spec = ${JSON.stringify(fx)};
         const popup = findPopupContainer();
-        const ghimBtn = findGhimButton();
+        const markPinBtn = findMarkButton();
         const markedBtn = findAlreadyMarkedButton();
 
         const expectedMarkEl = spec.expected_mark_selector
@@ -346,44 +346,44 @@ async function main() {
           if (!expectedMarkEl || expectedMarkEl.offsetWidth === 0 || expectedMarkEl.offsetHeight === 0) {
             errors.push('fixture missing visible expected mark button: ' + spec.expected_mark_selector);
           }
-          if (!ghimBtn) {
-            errors.push('findGhimButton() returned null/undefined (expected "' + spec.expected_mark_text + '")');
+          if (!markPinBtn) {
+            errors.push('findMarkButton() returned null/undefined (expected "' + spec.expected_mark_text + '")');
           } else {
-            if (batchEl && ghimBtn === batchEl) {
-              errors.push('findGhimButton() matched batch-mark button instead of primary mark button');
+            if (batchEl && markPinBtn === batchEl) {
+              errors.push('findMarkButton() matched batch-mark button instead of primary mark button');
             }
-            if (expectedMarkEl && ghimBtn !== expectedMarkEl) {
-              errors.push('findGhimButton() matched unexpected element: ' + ghimBtn.className + ' ("' + normalizeBtnText(ghimBtn) + '")');
+            if (expectedMarkEl && markPinBtn !== expectedMarkEl) {
+              errors.push('findMarkButton() matched unexpected element: ' + markPinBtn.className + ' ("' + normalizeBtnText(markPinBtn) + '")');
             }
-            const actualText = normalizeBtnText(ghimBtn);
+            const actualText = normalizeBtnText(markPinBtn);
             if (spec.expected_mark_text && actualText !== spec.expected_mark_text) {
-              errors.push('findGhimButton() text mismatch: got "' + actualText + '", expected "' + spec.expected_mark_text + '"');
+              errors.push('findMarkButton() text mismatch: got "' + actualText + '", expected "' + spec.expected_mark_text + '"');
             }
-            if (isButtonDisabled(ghimBtn)) {
-              errors.push('findGhimButton() returned a disabled button');
+            if (isButtonDisabled(markPinBtn)) {
+              errors.push('findMarkButton() returned a disabled button');
             }
           }
           if (markedBtn) {
             errors.push('findAlreadyMarkedButton() unexpectedly matched on unmarked fixture: "' + normalizeBtnText(markedBtn) + '"');
           }
         } else if (spec.state === 'marked') {
-          if (ghimBtn) {
-            errors.push('findGhimButton() unexpectedly matched on marked fixture: "' + normalizeBtnText(ghimBtn) + '"');
+          if (markPinBtn) {
+            errors.push('findMarkButton() unexpectedly matched on marked fixture: "' + normalizeBtnText(markPinBtn) + '"');
           }
           if (!markedBtn) {
             errors.push('findAlreadyMarkedButton() returned null/undefined on marked fixture');
           }
         }
 
-        // Verify disabled primary button is rejected by findGhimButton() if currently matched
+        // Verify disabled primary button is rejected by findMarkButton() if currently matched
         let disabledRejected = true;
-        if (ghimBtn && spec.state === 'unmarked') {
-          ghimBtn.disabled = true;
-          const afterDisable = findGhimButton();
-          ghimBtn.disabled = false;
+        if (markPinBtn && spec.state === 'unmarked') {
+          markPinBtn.disabled = true;
+          const afterDisable = findMarkButton();
+          markPinBtn.disabled = false;
           if (afterDisable) {
             disabledRejected = false;
-            errors.push('findGhimButton() did not ignore disabled primary button (returned "' + normalizeBtnText(afterDisable) + '")');
+            errors.push('findMarkButton() did not ignore disabled primary button (returned "' + normalizeBtnText(afterDisable) + '")');
           }
         }
 
@@ -391,8 +391,8 @@ async function main() {
           ok: errors.length === 0,
           errors,
           popupClass: popup ? popup.className : null,
-          ghimText: ghimBtn ? normalizeBtnText(ghimBtn) : null,
-          ghimClass: ghimBtn ? ghimBtn.className : null,
+          markText: markPinBtn ? normalizeBtnText(markPinBtn) : null,
+          markClass: markPinBtn ? markPinBtn.className : null,
           batchText: batchEl ? normalizeBtnText(batchEl) : null,
           markedText: markedBtn ? normalizeBtnText(markedBtn) : null,
           disabledRejected,
@@ -408,7 +408,7 @@ async function main() {
 
       counts[status]++;
       const detail = evalRes.ok
-        ? `matched="${evalRes.ghimText}" (batch="${evalRes.batchText}", popup="${evalRes.popupClass}")${hasKnownBug ? ` [known_bug resolved: ${fx.known_bug}]` : ''}`
+        ? `matched="${evalRes.markText}" (batch="${evalRes.batchText}", popup="${evalRes.popupClass}")${hasKnownBug ? ` [known_bug resolved: ${fx.known_bug}]` : ''}`
         : `${evalRes.errors.join('; ')}${hasKnownBug ? ` [known_bug: ${fx.known_bug}]` : ''}`;
       console.log(`  [${status}] ${fx.id} (${fx.lang}, ${fx.state}): ${detail}`);
     }

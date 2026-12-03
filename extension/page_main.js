@@ -308,7 +308,7 @@
                     const r = el.getBoundingClientRect();
                     if (r.width >= 240 && r.width <= 440 && r.height >= vh * 0.55 && r.left >= -20 && r.left <= 60 && r.top <= 120) {
                         const txt = (el.innerText || '').slice(0, 600);
-                        if (/Điểm Dịch Chuyển|Thần Đồng|Rương|Thám Hiểm|Bộ lọc|Teleport|Oculi|Chest|Pins|Filters|Markers/i.test(txt)) {
+                        if (/Teleport|Oculi|Chest|Pins|Filters|Markers/i.test(txt)) {
                             el.classList.add('gh-compact-sidebar');
                             break;
                         }
@@ -430,7 +430,7 @@
         autoPanEnabled = next;
         updateRecenterButtonUI();
         if (changed && activeWebRoute && activeWebRoute.active) {
-            // "Về nhân vật" is highlighted only while the map is not following the player.
+            // "To Player" is highlighted only while the map is not following the player.
             renderRouteBar(activeWebRoute);
         }
         if (changed && !next && !opts.silent) {
@@ -686,7 +686,7 @@
         style.id = 'gh-theme-styles';
         style.textContent = `
             /* HoYoLAB sets Corbel/Tahoma on every element; the extension's own UI keeps the
-               DESIGN.md system stack (Segoe UI on Windows, full Vietnamese coverage). */
+               DESIGN.md system stack (Segoe UI on Windows, full Latin coverage). */
             .gh-root, .gh-root *,
             #gh-route-bar, #gh-route-bar *,
             #gh-recenter-btn, #gh-recenter-btn *,
@@ -2660,7 +2660,7 @@
     function warnServerVersionMismatch(data) {
         if (data && data.script_version && data.script_version !== SCRIPT_VERSION && !warnedVersionMismatch) {
             warnedVersionMismatch = true;
-            console.warn(`[Genshin Helper] Phiên bản Desktop (${data.script_version}) khác Extension (${SCRIPT_VERSION}).`);
+            console.warn(`[Genshin Helper] Desktop version (${data.script_version}) differs from Extension (${SCRIPT_VERSION}).`);
         }
     }
 
@@ -2886,7 +2886,7 @@
                     if (data.display_name_switch) updateHotkeyDisplay(data.display_name_switch, 'switch', data.hotkey_switch || null);
                     if (typeof data.auto_sync_m === 'boolean') setAutoSyncUI(data.auto_sync_m);
                     if (data.language && window.GHI18n && !window.GHI18n.hasExplicitPreference()) {
-                        // App language is the default until the user picks VI | EN.
+                        // App language is the default (the extension is English-only).
                         window.GHI18n.setLang(data.language, { explicit: false });
                     }
                     if (!activeWebRoute) {
@@ -3902,7 +3902,7 @@
                 }
             }
 
-            // Auto-sync on Map (M) only updates position/marker/layer — never opens popups or clicks "Ghim"
+            // Auto-sync on Map (M) only updates position/marker/layer — never opens popups or clicks the mark button
             if (!markAfterSync) {
                 closeOpenPopup();
                 if (hasWorld) {
@@ -3953,7 +3953,7 @@
                         function isNavLandmark(it, markerObj) {
                             if (!it && !markerObj) return false;
                             const name = ((it && it.name) || (it && it.rawItem && it.rawItem.name) || (markerObj && markerObj.options && markerObj.options.title) || '').toLowerCase();
-                            if (name.includes('dịch chuyển') || name.includes('dich chuyen') || name.includes('teleport') || name.includes('thần tượng') || name.includes('than tuong') || name.includes('statue')) return true;
+                            if (name.includes('teleport') || name.includes('statue')) return true;
                             const lid = (it && (it.label_id || (it.rawItem && it.rawItem.label_id))) || (markerObj && markerObj.label_id);
                             if (lid === 2 || lid === 3 || lid === 154) return true;
                             return false;
@@ -3979,7 +3979,7 @@
                             const m = item.marker;
                             const name = (item.name || (m && m.options && m.options.title) || '').toLowerCase();
                             const lid = item.label_id || item.labelId;
-                            if (lid === 2 || lid === 3 || lid === 154 || name.includes('dịch chuyển') || name.includes('teleport') || name.includes('thần tượng')) continue;
+                            if (lid === 2 || lid === 3 || lid === 154 || name.includes('teleport')) continue;
 
                             const y = (item.y_pos !== undefined) ? item.y_pos : (item.marker && item.marker.getLatLng ? item.marker.getLatLng().lat : null);
                             const x = (item.x_pos !== undefined) ? item.x_pos : (item.marker && item.marker.getLatLng ? item.marker.getLatLng().lng : null);
@@ -4058,7 +4058,7 @@
                     closest.domElement.click();
                 }
 
-                // Wait for popup and click "Ghim" (wall-clock deadline immune to hidden-tab timer throttling)
+                // Wait for popup and click the mark button (wall-clock deadline immune to hidden-tab timer throttling)
                 let layerActivated = false;
                 let resolved = false;
                 const deadline = Date.now() + 2400;
@@ -4088,11 +4088,11 @@
                         }
                     }
 
-                    const ghimBtn = findGhimButton();
-                    if (ghimBtn) {
+                    const markPinBtn = findMarkButton();
+                    if (markPinBtn) {
                         resolved = true;
                         if (checkInterval) clearInterval(checkInterval);
-                        clickGhimAndNotify(ghimBtn, eventSeq, hasWorld ? minDistance : null, ctx, closest && closest.marker);
+                        clickMarkAndNotify(markPinBtn, eventSeq, hasWorld ? minDistance : null, ctx, closest && closest.marker);
                         return;
                     }
 
@@ -5031,7 +5031,7 @@
     function injectPopupNavigateButton(popupRef) {
         const popup = findPopupContainer();
         if (!popup) return;
-        const anchorBtn = findGhimButton() || findAlreadyMarkedButton();
+        const anchorBtn = findMarkButton() || findAlreadyMarkedButton();
         const footerContainer = (anchorBtn && anchorBtn.parentElement)
             ? anchorBtn.parentElement
             : popup.querySelector('.map-popup__footer, .expand-popup__footer, [class*="popup__footer"]');
@@ -5260,8 +5260,8 @@
                 }
                 restoreView = await _openPinPopup(ctx, found);
 
-                await _waitUntil(() => Boolean(findGhimButton() || findAlreadyMarkedButton()), 2600);
-                const markBtn = findGhimButton();
+                await _waitUntil(() => Boolean(findMarkButton() || findAlreadyMarkedButton()), 2600);
+                const markBtn = findMarkButton();
                 const unmarkBtn = findAlreadyMarkedButton();
 
                 let status = null;
@@ -5291,7 +5291,7 @@
                         if (action === 'mark') {
                             return Boolean(findAlreadyMarkedButton()) || (!hadStoreBefore && storeHas) || (!hadMarkerBefore && markerHas) || (markerHas && storeHas);
                         }
-                        return Boolean(findGhimButton()) || (hadStoreBefore && !storeHas) || (hadMarkerBefore && !markerHas && !storeHas);
+                        return Boolean(findMarkButton()) || (hadStoreBefore && !storeHas) || (hadMarkerBefore && !markerHas && !storeHas);
                     }, 3500);
                     if (confirmed) {
                         status = (action === 'mark') ? 'marked' : 'unmarked';
@@ -5453,14 +5453,14 @@
         const norm = (t) => t.replace(/\s+/g, ' ').trim().toLowerCase().normalize('NFC');
         const mark = [
             'Markierung', 'Mark Pin', 'Marcar', 'Marqueur', 'Pin', 'Posiziona', '標記する', '맵 핀',
-            'Pino', 'Метка', 'หมุด', 'İşaretle', 'Ghim', '标记', '標記',
+            'Pino', 'Метка', 'หมุด', 'İşaretle', '标记', '標記',
             'mark'
         ];
         const unmark = [
             'Markierung löschen', 'Unhide Pin', 'Cancelar marcador', 'Supprimer', 'Hapus Pin', 'Rimuovi',
             '標記解除', '맵 핀 취소', 'Excluir Pino', 'Удалить метку', 'ยกเลิกหมุด', 'İşareti Kaldır',
-            'Huỷ Ghim', '取消标记', '取消標記',
-            'bỏ ghim', 'hủy ghim', 'huỷ ghim', 'đã ghim', 'unmark', 'unmark pin', 'marked'
+            '取消标记', '取消標記',
+            'unmark', 'unmark pin', 'marked'
         ];
         _popupMarkLabelSets.cache = { mark: new Set(mark.map(norm)), unmark: new Set(unmark.map(norm)) };
         return _popupMarkLabelSets.cache;
@@ -5482,7 +5482,7 @@
         return primary.concat(rest);
     }
 
-    function findGhimButton() {
+    function findMarkButton() {
         try {
             const { mark } = _popupMarkLabelSets();
             return _popupActionButtons().find(el => mark.has(normalizeBtnText(el).normalize('NFC'))) || null;
@@ -5509,7 +5509,7 @@
         return itemTitle;
     }
 
-    function clickGhimAndNotify(btn, seq = 0, distM = null, ctx = null, marker = null) {
+    function clickMarkAndNotify(btn, seq = 0, distM = null, ctx = null, marker = null) {
         const itemTitle = getPopupTitle();
         btn.click();
         if (!nativeFeedbackActive) playBeep();
@@ -5595,11 +5595,7 @@
             ''
         ).toLowerCase();
         if (
-            name.includes('dịch chuyển') ||
-            name.includes('dich chuyen') ||
             name.includes('teleport') ||
-            name.includes('thần tượng') ||
-            name.includes('than tuong') ||
             name.includes('statue')
         ) {
             return true;
@@ -5670,7 +5666,7 @@
         if (markedFetchInFlight.has(mid)) {
             return markedFetchInFlight.get(mid);
         }
-        const apiLang = (window.GHI18n && window.GHI18n.getLang() === 'vi') ? 'vi-vn' : 'en-us';
+        const apiLang = 'en-us';
         const url = `https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
         const p = _fetchHoyolabOriginJson(url)
             .then((env) => {
@@ -5864,7 +5860,7 @@
     }
 
     function _labelCacheKey(mapId) {
-        const lang = (window.GHI18n && window.GHI18n.getLang() === 'vi') ? 'vi-vn' : 'en-us';
+        const lang = 'en-us';
         return `${mapId}|${lang}`;
     }
 
@@ -6979,7 +6975,7 @@
         const normalizedFmt = String(targetFormat || 'canonical').trim().toLowerCase();
         const fmt = allowedFormats.includes(normalizedFmt) ? normalizedFmt : 'canonical';
         const mapId = getCurrentWebMapId();
-        const apiLang = (window.GHI18n && window.GHI18n.getLang() === 'vi') ? 'vi-vn' : 'en-us';
+        const apiLang = 'en-us';
         const apiBase = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
 
         exportInProgress = true;

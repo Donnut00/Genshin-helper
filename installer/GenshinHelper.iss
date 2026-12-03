@@ -33,21 +33,12 @@ ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 CloseApplicationsFilter=*.exe
 RestartApplications=no
-ShowLanguageDialog=yes
+ShowLanguageDialog=no
 
 [Languages]
-Name: "vietnamese"; MessagesFile: "compiler:Default.isl,Vietnamese.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
-vietnamese.TaskGroup=Tùy chọn bổ sung:
-vietnamese.TaskDesktopIcon=Tạo lối tắt trên màn hình Desktop
-vietnamese.TaskAutoStart=Tự chạy nền trong khay hệ thống khi mở Windows
-vietnamese.IconGuide=Hướng dẫn cài đặt Extension trình duyệt
-vietnamese.IconUninstall=Gỡ cài đặt {#MyAppName}
-vietnamese.RunLaunchTray=Khởi động {#MyAppName} trong khay hệ thống ngay bây giờ
-vietnamese.RunOpenGuide=Mở hướng dẫn Extension trên trình duyệt (Chrome / Edge / Brave)
-
 english.TaskGroup=Additional options:
 english.TaskDesktopIcon=Create a Desktop shortcut
 english.TaskAutoStart=Launch quietly in System Tray on Windows logon
@@ -116,17 +107,6 @@ var
   GPurgeUserData: Boolean;
   GExtUninstallSignaled: Boolean;
 
-function IsVietnameseUI(): Boolean;
-var
-  Lang: string;
-begin
-  Lang := Lowercase(ActiveLanguage());
-  if Lang <> '' then
-    Result := (Lang = 'vietnamese')
-  else
-    Result := (GetUILanguage and $03FF) = $2A;
-end;
-
 function ShouldRelaunchAfterSilentUpdate(): Boolean;
 begin
   Result := WizardSilent() and (Lowercase(ExpandConstant('{param:AUTOUPDATE|1}')) <> 'exit');
@@ -180,24 +160,6 @@ begin
   if not GExistingInstall then
     Exit;
 
-  if IsVietnameseUI() then
-  begin
-    WizardForm.WelcomeLabel1.Caption := 'Cập nhật {#MyAppName} {#MyAppVersion}';
-    PageTitle := 'Phát hiện bản {#MyAppName} đã cài sẵn';
-    if (GPrevVersion <> '') and (GPrevVersion <> '{#MyAppVersion}') then
-    begin
-      PageSub := 'Phiên bản hiện tại: v' + GPrevVersion + ' → Phiên bản mới: v{#MyAppVersion}';
-      OptUpdate := 'Cập nhật {#MyAppName} (v' + GPrevVersion + ' → v{#MyAppVersion}) — giữ nguyên thư mục & cài đặt cũ';
-    end
-    else
-    begin
-      PageSub := 'Phiên bản v{#MyAppVersion} đã có sẵn trên máy này';
-      OptUpdate := 'Cập nhật / Cài đè {#MyAppName} v{#MyAppVersion} — giữ nguyên thư mục & cài đặt cũ';
-    end;
-    PageDesc := 'Chọn Cập nhật để nâng cấp nhanh không mất phím tắt, cấu hình HUD hay dữ liệu bản đồ. Sau khi xong, chỉ cần bấm Tải lại (↻) trên Extension trình duyệt.';
-    OptCustom := 'Cài đặt tùy chỉnh (chọn lại thư mục cài đặt và tùy chọn khởi động)';
-  end
-  else
   begin
     WizardForm.WelcomeLabel1.Caption := 'Update {#MyAppName} {#MyAppVersion}';
     PageTitle := 'Existing {#MyAppName} Installation Detected';
@@ -237,18 +199,10 @@ begin
   begin
     if (GPrevInstallDir <> '') and (WizardForm.DirEdit.Text <> GPrevInstallDir) then
       WizardForm.DirEdit.Text := GPrevInstallDir;
-    if IsVietnameseUI() then
-      WizardForm.NextButton.Caption := '&Cập nhật'
-    else
       WizardForm.NextButton.Caption := '&Update';
   end
   else if (CurPageID = wpFinished) and GExistingInstall then
   begin
-    if IsVietnameseUI() then
-      WizardForm.FinishedLabel.Caption :=
-        'Đã cập nhật {#MyAppName} lên phiên bản {#MyAppVersion} thành công!' + #13#10 + #13#10 +
-        'Giữ tích trang hướng dẫn trình duyệt bên dưới để xem bước Tải lại (↻) Extension (mất ~5 giây, không cần Load unpacked lại).'
-    else
       WizardForm.FinishedLabel.Caption :=
         '{#MyAppName} has been updated to version {#MyAppVersion}!' + #13#10 + #13#10 +
         'Keep the Browser Extension guide checked below for the 1-click Extension Reload (↻) step (~5 seconds, no need to Load unpacked again).';
@@ -373,16 +327,6 @@ var
   PromptMsg, AbortMsg, RetryMsg, SilentFailMsg: string;
 begin
   Result := '';
-  if IsVietnameseUI() then
-  begin
-    PromptMsg :=
-      '{#MyAppName} đang chạy nền (hoặc trong khay hệ thống).' + #13#10 + #13#10 +
-      'Bạn có muốn tự động đóng ứng dụng để tiếp tục cài đặt phiên bản {#MyAppVersion} không?';
-    AbortMsg := 'Đã hủy cài đặt vì {#MyAppName} vẫn đang chạy. Hãy thoát ứng dụng rồi chạy lại bộ cài.';
-    RetryMsg := 'Không thể tự đóng hoàn toàn {#MyAppName}. Hãy thoát ứng dụng từ khay hệ thống rồi bấm Thử lại.';
-    SilentFailMsg := 'Không thể đóng tiến trình {#MyAppName} đang chạy khi cài đặt im lặng.';
-  end
-  else
   begin
     PromptMsg :=
       '{#MyAppName} is currently running in the background (or system tray).' + #13#10 + #13#10 +
@@ -435,16 +379,6 @@ begin
   begin
     if (not UninstallSilent()) and (not GPurgeUserData) then
     begin
-      if IsVietnameseUI() then
-      begin
-        PurgeMsg :=
-          'Bạn có muốn xóa sạch toàn bộ dữ liệu người dùng không?' + #13#10 + #13#10 +
-          '• Cấu hình phím tắt, ngôn ngữ & bố cục HUD (%APPDATA%\GenshinHelper)' + #13#10 +
-          '• Cache dữ liệu bản đồ HoYoLAB (~15 MB) & bộ nhớ đệm cập nhật (%LOCALAPPDATA%\GenshinHelper)' + #13#10 +
-          '• Mở xác nhận gỡ Browser Extension (nếu trình duyệt đang mở)' + #13#10 + #13#10 +
-          'Chọn Không (No) nếu bạn chỉ muốn gỡ ra cài lại và giữ nguyên cài đặt cũ.';
-      end
-      else
       begin
         PurgeMsg :=
           'Do you also want to completely remove all user data?' + #13#10 + #13#10 +
@@ -470,18 +404,6 @@ begin
 
     if not UninstallSilent() then
     begin
-      if IsVietnameseUI() then
-      begin
-        if GExtUninstallSignaled then
-          DoneMsg :=
-            'Đã xóa sạch hoàn toàn {#MyAppName} cùng toàn bộ dữ liệu người dùng!' + #13#10 + #13#10 +
-            'Nếu hộp thoại gỡ Extension chưa hiện trên trình duyệt, bạn có thể mở chrome://extensions (hoặc Edge/Brave) và bấm Remove thẻ Genshin Helper.'
-        else
-          DoneMsg :=
-            'Đã xóa sạch hoàn toàn {#MyAppName} cùng toàn bộ dữ liệu người dùng!' + #13#10 + #13#10 +
-            'Bước cuối (nếu bạn có cài Extension): mở chrome://extensions (hoặc Edge/Brave) và bấm Remove thẻ Genshin Helper (hoặc bấm nút Gỡ Extension ngay trong Popup).';
-      end
-      else
       begin
         if GExtUninstallSignaled then
           DoneMsg :=
@@ -533,9 +455,6 @@ begin
     else
       InstallMode := 'fresh';
 
-    if IsVietnameseUI() then
-      InstallLang := 'vi'
-    else
       InstallLang := 'en';
 
     JsText :=

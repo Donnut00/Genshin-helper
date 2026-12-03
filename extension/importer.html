@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="vi">
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title data-i18n="importer.page_title">Genshin Helper — Nhập tiến độ Appsample &amp; Kongying sang HoYoLAB</title>
+  <title data-i18n="importer.page_title">Genshin Helper — Import Appsample &amp; Kongying Progress to HoYoLAB</title>
   <link rel="stylesheet" href="importer.css">
 </head>
 <body>
@@ -15,16 +15,12 @@
           <img src="icons/icon48.png" alt="Genshin Helper" width="28" height="28">
         </span>
         <div>
-          <h1 data-i18n="importer.title">Nhập Tiến Độ Liên Bản Đồ</h1>
-          <p class="imp-sub" data-i18n="importer.subtitle">Chuyển toàn bộ ghim từ Appsample hoặc Kongying Tavern sang HoYoLAB Interactive Map — có Xem trước &amp; Hoàn tác 1-Click.</p>
+          <h1 data-i18n="importer.title">Cross-Map Progress Importer</h1>
+          <p class="imp-sub" data-i18n="importer.subtitle">Migrate marked pins from Appsample or Kongying Tavern into HoYoLAB Interactive Map — with Preview &amp; 1-Click Undo Rollback.</p>
         </div>
       </div>
 
       <div class="imp-header-actions">
-        <button id="btn-lang-toggle" type="button" class="lang-toggle" data-lang="vi" data-i18n-title="popup.lang.toggle_title">
-          <span class="lang-opt is-active" data-lang-opt="vi">VI</span>
-          <span class="lang-opt" data-lang-opt="en">EN</span>
-        </button>
       </div>
     </header>
 
@@ -35,23 +31,23 @@
           <span id="dot-engine" class="dot is-warn"></span>
           <div>
             <div class="status-label" data-i18n="importer.status.engine_label">Desktop App (127.0.0.1:8765)</div>
-            <div id="text-engine" class="status-val" data-i18n="importer.status.checking">Đang kiểm tra...</div>
+            <div id="text-engine" class="status-val" data-i18n="importer.status.checking">Checking...</div>
           </div>
         </div>
         <div class="status-item">
           <span id="dot-hoyolab" class="dot is-warn"></span>
           <div>
-            <div class="status-label" data-i18n="importer.status.hoyolab_label">Tab HoYoLAB Interactive Map</div>
-            <div id="text-hoyolab" class="status-val" data-i18n="importer.status.checking">Đang kiểm tra...</div>
+            <div class="status-label" data-i18n="importer.status.hoyolab_label">HoYoLAB Interactive Map Tab</div>
+            <div id="text-hoyolab" class="status-val" data-i18n="importer.status.checking">Checking...</div>
           </div>
         </div>
       </div>
       <div class="status-actions">
         <button id="btn-open-hoyolab" type="button" class="btn btn-secondary btn-sm">
-          <span class="btn-label" data-i18n="importer.status.open_map_btn">Mở HoYoLAB Map</span>
+          <span class="btn-label" data-i18n="importer.status.open_map_btn">Open HoYoLAB Map</span>
         </button>
         <button id="btn-recheck" type="button" class="btn btn-neutral btn-sm">
-          <span class="btn-label" data-i18n="importer.status.recheck_btn">Kiểm tra lại</span>
+          <span class="btn-label" data-i18n="importer.status.recheck_btn">Recheck</span>
         </button>
       </div>
     </section>
@@ -62,7 +58,7 @@
       <section class="card source-card">
         <div class="section-head">
           <span class="step-badge">1</span>
-          <h2 data-i18n="importer.step1.title">Chọn nguồn dữ liệu của bạn</h2>
+          <h2 data-i18n="importer.step1.title">Choose your source progress</h2>
         </div>
 
         <div class="source-tabs" role="tablist">
@@ -78,36 +74,32 @@
 
         <!-- Appsample Panel -->
         <div id="panel-appsample" class="source-panel">
-          <p class="panel-desc" data-i18n="importer.appsample.desc">
-            Mở tab bản đồ Appsample của bạn (đã đăng nhập Google hoặc chế độ khách), rồi bấm nút bên dưới. Extension chỉ đọc tiến độ ngay trên trình duyệt của bạn — không tải dữ liệu từ server Appsample.
-          </p>
+          <p class="panel-desc" data-i18n="importer.appsample.desc">Open your Appsample map tab (Google signed-in or guest mode), then click below. The extension reads only your own progress from your open browser tab — zero scraping of Appsample servers.</p>
           <div class="action-row">
             <button id="btn-read-appsample" type="button" class="btn btn-primary btn-full">
-              <span class="btn-label" data-i18n="importer.appsample.read_tab_btn">Đọc trực tiếp từ tab Appsample đang mở</span>
+              <span class="btn-label" data-i18n="importer.appsample.read_tab_btn">Read Directly from Open Appsample Tab</span>
             </button>
           </div>
-          <div class="divider-or"><span data-i18n="importer.or_upload">hoặc tải file JSON thủ công</span></div>
+          <div class="divider-or"><span data-i18n="importer.or_upload">or upload JSON file manually</span></div>
           <label class="dropzone" for="input-appsample-file">
             <input id="input-appsample-file" type="file" accept=".json,application/json" hidden>
-            <span class="dropzone-title" data-i18n="importer.appsample.pick_file">Chọn file JSON Appsample (.json)</span>
-            <span class="dropzone-hint" data-i18n="importer.appsample.pick_hint">Hỗ trợ file { found_ids, markers } hoặc bản sao lưu tiến độ</span>
+            <span class="dropzone-title" data-i18n="importer.appsample.pick_file">Choose Appsample JSON file (.json)</span>
+            <span class="dropzone-hint" data-i18n="importer.appsample.pick_hint">Supports { found_ids, markers } or exported marker progress</span>
           </label>
         </div>
 
         <!-- Kongying Panel -->
         <div id="panel-kongying" class="source-panel" hidden>
-          <p class="panel-desc" data-i18n="importer.kongying.desc">
-            Chọn file backup JSON xuất từ Kongying Tavern (Desktop App hoặc Web — chứa Data_KYJG), hoặc đọc trực tiếp từ tab yuanshen.site đang mở.
-          </p>
+          <p class="panel-desc" data-i18n="importer.kongying.desc">Upload a Kongying Tavern JSON backup exported from Kongying Desktop App or Web (containing Data_KYJG), or read directly from an open yuanshen.site tab.</p>
           <label class="dropzone" for="input-kongying-file">
             <input id="input-kongying-file" type="file" accept=".json,application/json" hidden>
-            <span class="dropzone-title" data-i18n="importer.kongying.pick_file">Chọn file backup Kongying (.json — Data_KYJG)</span>
-            <span class="dropzone-hint" data-i18n="importer.kongying.pick_hint">Trong Kongying: Lưu trữ / Archive → Xuất file JSON cục bộ</span>
+            <span class="dropzone-title" data-i18n="importer.kongying.pick_file">Choose Kongying Backup (.json — Data_KYJG)</span>
+            <span class="dropzone-hint" data-i18n="importer.kongying.pick_hint">In Kongying: Archive / Storage → Export local JSON backup</span>
           </label>
-          <div class="divider-or"><span data-i18n="importer.or_read_tab">hoặc đọc trực tiếp tab Web</span></div>
+          <div class="divider-or"><span data-i18n="importer.or_read_tab">or read open Web tab</span></div>
           <div class="action-row">
             <button id="btn-read-kongying" type="button" class="btn btn-secondary btn-full">
-              <span class="btn-label" data-i18n="importer.kongying.read_tab_btn">Đọc từ tab Kongying Web (yuanshen.site)</span>
+              <span class="btn-label" data-i18n="importer.kongying.read_tab_btn">Read from Open Kongying Web Tab (yuanshen.site)</span>
             </button>
           </div>
         </div>
@@ -119,37 +111,37 @@
       <section class="card preview-card">
         <div class="section-head">
           <span class="step-badge">2</span>
-          <h2 data-i18n="importer.step2.title">Xem trước &amp; Đồng bộ sang HoYoLAB</h2>
+          <h2 data-i18n="importer.step2.title">Preview &amp; Sync to HoYoLAB</h2>
         </div>
 
         <div id="preview-empty" class="empty-state">
-          <div class="empty-title" data-i18n="importer.preview.empty_title">Chưa có bản xem trước</div>
-          <p class="empty-desc" data-i18n="importer.preview.empty_desc">Hãy chọn dữ liệu Appsample hoặc Kongying ở bên trái để đối chiếu tọa độ trên cả 7 bản đồ trước khi ghi vào HoYoLAB.</p>
+          <div class="empty-title" data-i18n="importer.preview.empty_title">No preview yet</div>
+          <p class="empty-desc" data-i18n="importer.preview.empty_desc">Pick your Appsample or Kongying progress on the left to calibrate and preview matches across all 7 permanent maps before writing to HoYoLAB.</p>
         </div>
 
         <div id="preview-loading" class="empty-state" hidden>
           <div class="spinner" aria-hidden="true"></div>
-          <div id="preview-loading-text" class="empty-title" data-i18n="importer.preview.loading">Đang hiệu chỉnh tọa độ &amp; đối chiếu 7 bản đồ...</div>
-          <p class="empty-desc" data-i18n="importer.preview.loading_sub">Lần đầu với Kongying có thể mất 10–25 giây để tải mốc tham chiếu và lưu cache cục bộ.</p>
+          <div id="preview-loading-text" class="empty-title" data-i18n="importer.preview.loading">Calibrating coordinates &amp; matching across 7 maps...</div>
+          <p class="empty-desc" data-i18n="importer.preview.loading_sub">First run with Kongying may take 10–25s to fetch and cache reference anchors locally.</p>
         </div>
 
         <div id="preview-body" class="preview-body" hidden>
           <!-- KPI Strip -->
           <div class="kpi-grid">
             <div class="kpi-box">
-              <span class="kpi-label" data-i18n="importer.kpi.source">Ghim nguồn</span>
+              <span class="kpi-label" data-i18n="importer.kpi.source">Source Pins</span>
               <strong id="kpi-source" class="kpi-val">0</strong>
             </div>
             <div class="kpi-box">
-              <span class="kpi-label" data-i18n="importer.kpi.already">Đã có sẵn (bỏ qua)</span>
+              <span class="kpi-label" data-i18n="importer.kpi.already">Already Marked (Skipped)</span>
               <strong id="kpi-already" class="kpi-val is-muted">0</strong>
             </div>
             <div class="kpi-box is-accent">
-              <span class="kpi-label" data-i18n="importer.kpi.selected">Sẽ đánh dấu mới</span>
+              <span class="kpi-label" data-i18n="importer.kpi.selected">New to Mark</span>
               <strong id="kpi-selected" class="kpi-val is-emerald">0</strong>
             </div>
             <div class="kpi-box">
-              <span class="kpi-label" data-i18n="importer.kpi.unmatched">Chưa khớp</span>
+              <span class="kpi-label" data-i18n="importer.kpi.unmatched">Unmatched</span>
               <strong id="kpi-unmatched" class="kpi-val is-amber">0</strong>
             </div>
           </div>
@@ -159,24 +151,24 @@
 
           <!-- Confidence Tier Toggles -->
           <div class="tier-box">
-            <div class="tier-box-title" data-i18n="importer.tiers.title">Mức tin cậy được phép đồng bộ</div>
+            <div class="tier-box-title" data-i18n="importer.tiers.title">Confidence tiers to sync</div>
             <label class="tier-row">
               <input id="chk-tier-exact" type="checkbox" checked>
-              <span class="tier-pill is-emerald" data-i18n="importer.tiers.exact_high">Chuẩn xác / Tin cậy cao</span>
+              <span class="tier-pill is-emerald" data-i18n="importer.tiers.exact_high">Exact / High Confidence</span>
               <span id="cnt-tier-exact" class="tier-cnt">0</span>
-              <span class="tier-hint" data-i18n="importer.tiers.exact_hint">Appsample 0.05px · Kongying &lt;=12px (~99.7% chuẩn)</span>
+              <span class="tier-hint" data-i18n="importer.tiers.exact_hint">Appsample 0.05px · Kongying &lt;=12px (~99.7% precision)</span>
             </label>
             <label class="tier-row">
               <input id="chk-tier-medium" type="checkbox" checked>
-              <span class="tier-pill is-sky" data-i18n="importer.tiers.medium">Tin cậy trung bình</span>
+              <span class="tier-pill is-sky" data-i18n="importer.tiers.medium">Medium Confidence</span>
               <span id="cnt-tier-medium" class="tier-cnt">0</span>
-              <span class="tier-hint" data-i18n="importer.tiers.medium_hint">Kongying 12–16px &amp; Thần Đồng đơn nhất (không tranh chấp)</span>
+              <span class="tier-hint" data-i18n="importer.tiers.medium_hint">Kongying 12–16px &amp; unambiguous Oculi</span>
             </label>
             <label class="tier-row">
               <input id="chk-tier-ambig" type="checkbox">
-              <span class="tier-pill is-amber" data-i18n="importer.tiers.ambig">Mơ hồ (mặc định tắt)</span>
+              <span class="tier-pill is-amber" data-i18n="importer.tiers.ambig">Ambiguous (OFF by default)</span>
               <span id="cnt-tier-ambig" class="tier-cnt">0</span>
-              <span class="tier-hint" data-i18n="importer.tiers.ambig_hint">Có &gt;=2 ghim HoYoLAB nằm rất sát nhau — nên bỏ qua để tránh tick nhầm</span>
+              <span class="tier-hint" data-i18n="importer.tiers.ambig_hint">&gt;=2 HoYoLAB pins very close together — skip to avoid mis-marking</span>
             </label>
           </div>
 
@@ -186,11 +178,11 @@
               <thead>
                 <tr>
                   <th></th>
-                  <th data-i18n="importer.table.map">Bản đồ</th>
-                  <th data-i18n="importer.table.source">Nguồn</th>
-                  <th data-i18n="importer.table.ready">Mới</th>
-                  <th data-i18n="importer.table.already">Có sẵn</th>
-                  <th data-i18n="importer.table.unmatched">Chưa khớp</th>
+                  <th data-i18n="importer.table.map">Map</th>
+                  <th data-i18n="importer.table.source">Source</th>
+                  <th data-i18n="importer.table.ready">New</th>
+                  <th data-i18n="importer.table.already">Existing</th>
+                  <th data-i18n="importer.table.unmatched">Unmatched</th>
                   <th>RMSE</th>
                 </tr>
               </thead>
@@ -201,13 +193,13 @@
           <!-- Sync Controls & Progress -->
           <div class="sync-controls">
             <button id="btn-start-sync" type="button" class="btn btn-primary">
-              <span class="btn-label" data-i18n="importer.sync.start_btn">Đồng bộ sang HoYoLAB</span>
+              <span class="btn-label" data-i18n="importer.sync.start_btn">Sync to HoYoLAB</span>
             </button>
             <button id="btn-cancel-sync" type="button" class="btn btn-danger" hidden>
-              <span class="btn-label" data-i18n="importer.sync.cancel_btn">Dừng lại</span>
+              <span class="btn-label" data-i18n="importer.sync.cancel_btn">Cancel</span>
             </button>
             <button id="btn-reload-map" type="button" class="btn btn-secondary" hidden>
-              <span class="btn-label" data-i18n="importer.sync.reload_map_btn">Tải lại tab HoYoLAB</span>
+              <span class="btn-label" data-i18n="importer.sync.reload_map_btn">Reload HoYoLAB Tab</span>
             </button>
           </div>
 
@@ -230,11 +222,9 @@
     <section class="card history-card">
       <div class="section-head">
         <span class="step-badge is-brass">↺</span>
-        <h2 data-i18n="importer.history.title">Lịch sử nhập &amp; Hoàn tác 1-Click (Undo Rollback)</h2>
+        <h2 data-i18n="importer.history.title">Import History &amp; 1-Click Undo Rollback</h2>
       </div>
-      <p class="panel-desc" data-i18n="importer.history.desc">
-        Mỗi lần đồng bộ chỉ lưu đúng các ghim MỚI thêm vào (không đụng ghim bạn đã tick trước đó), nên bạn có thể hoàn tác sạch 100% bất cứ lúc nào.
-      </p>
+      <p class="panel-desc" data-i18n="importer.history.desc">Each sync records ONLY the newly marked pins (never touching pre-existing HoYoLAB marks), so you can cleanly undo 100% anytime.</p>
       <div id="history-list" class="history-list"></div>
     </section>
   </div>

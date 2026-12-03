@@ -1379,7 +1379,7 @@ async function main() {
     })()`);
     record('appsample_diagnostic_captured_modal', asDiagRes.ok, JSON.stringify(asDiagRes));
 
-    // (h6) AppSample LANGUAGE_UPDATED: live VI <-> EN re-render across all overlays
+    // (h6) AppSample LANGUAGE_UPDATED: a legacy or unknown language value still renders English across all overlays
     const asLangRes = await page.eval(`(async () => {
       const h = window.__ghFixtureHandles;
       const CT = window.GHCoordTransform;
@@ -1420,10 +1420,10 @@ async function main() {
       });
       await new Promise((r) => setTimeout(r, 150));
 
-      // Switch EN -> VI
-      window.__ghSendServerEvent({ type: 'LANGUAGE_UPDATED', language: 'vi' });
+      // Legacy value from an old app config: must behave as English
+      window.__ghSendServerEvent({ type: 'LANGUAGE_UPDATED', language: 'xx' });
       await new Promise((r) => setTimeout(r, 60));
-      const viSnap = {
+      const legacySnap = {
         lang: window.__GH_BRIDGE__.getLanguage(),
         recenter: document.getElementById('gh-recenter-btn')?.textContent || '',
         lockCancel: document.querySelector('#gh-target-lock-pill button')?.textContent || '',
@@ -1434,19 +1434,19 @@ async function main() {
         modalTag: document.querySelector('#gh-note-tags button')?.textContent || '',
         toast: document.getElementById('gh-mini-toast')?.textContent || ''
       };
-      const viOk = (
-        viSnap.lang === 'vi' &&
-        viSnap.recenter.includes('Bám lại vị trí') &&
-        viSnap.lockCancel === 'Hủy' &&
-        viSnap.navBtn.includes('Dẫn đường') &&
-        viSnap.routeBar.includes('Xem tuyến') &&
-        viSnap.modalTitle.includes('Chụp Chẩn Đoán Thành Công') &&
-        viSnap.modalSaveOnly === 'Lưu ghi chú' &&
-        viSnap.modalTag === '[Sai vị trí]' &&
-        viSnap.toast.includes('Đã chụp chẩn đoán')
+      const legacyOk = (
+        legacySnap.lang === 'en' &&
+        legacySnap.recenter.includes('Re-center') &&
+        legacySnap.lockCancel === 'Cancel' &&
+        legacySnap.navBtn.includes('Navigate') &&
+        legacySnap.routeBar.includes('View Route') &&
+        legacySnap.modalTitle.includes('Diagnostic Capture Saved') &&
+        legacySnap.modalSaveOnly === 'Save Note' &&
+        legacySnap.modalTag === '[Wrong Position]' &&
+        legacySnap.toast.includes('Diagnostic captured')
       );
 
-      // Switch VI -> EN
+      // Explicit English
       window.__ghSendServerEvent({ type: 'LANGUAGE_UPDATED', language: 'en' });
       await new Promise((r) => setTimeout(r, 60));
       const enSnap = {
@@ -1479,9 +1479,9 @@ async function main() {
       h.renderInfoWindow(null);
       window.__GH_BRIDGE__.recenter();
 
-      return { ok: viOk && enOk, viOk, enOk, viSnap, enSnap };
+      return { ok: legacyOk && enOk, legacyOk, enOk, legacySnap, enSnap };
     })()`);
-    record('appsample_language_updated', asLangRes.ok, JSON.stringify({ viOk: asLangRes.viOk, enOk: asLangRes.enOk }));
+    record('appsample_language_updated', asLangRes.ok, JSON.stringify({ legacyOk: asLangRes.legacyOk, enOk: asLangRes.enOk }));
 
     // =========================================================================
     // 2. Kongying v3 Offline Fixture Suite (b, c, e, f, g)
@@ -1734,14 +1734,14 @@ async function main() {
       await new Promise((r) => setTimeout(r, 40));
       const redrawnOnAreaReturn = Boolean(document.querySelector('#gh-tsp-route-svg .gh-route-leg'));
 
-      // LANGUAGE_UPDATED VI <-> EN while route bar, lock pill & recenter btn are visible
+      // LANGUAGE_UPDATED (unknown value, then 'en') while route bar, lock pill & recenter btn are visible
       window.__ghSendServerEvent({ type: 'TARGET_LOCK_UPDATED', locked_target: { id: 'kongying:1288', name: 'Chest', map_id: 2, lat: -500, lng: 1000 } });
-      window.__ghSendServerEvent({ type: 'LANGUAGE_UPDATED', language: 'vi' });
+      window.__ghSendServerEvent({ type: 'LANGUAGE_UPDATED', language: 'xx' });
       await new Promise((r) => setTimeout(r, 50));
-      const langViOk = Boolean(
-        document.getElementById('gh-route-bar')?.textContent.includes('Xem tuyến') &&
-        document.getElementById('gh-recenter-btn')?.textContent.includes('Bám lại vị trí') &&
-        document.querySelector('#gh-target-lock-pill button')?.textContent === 'Hủy'
+      const langLegacyOk = Boolean(
+        document.getElementById('gh-route-bar')?.textContent.includes('View Route') &&
+        document.getElementById('gh-recenter-btn')?.textContent.includes('Re-center') &&
+        document.querySelector('#gh-target-lock-pill button')?.textContent === 'Cancel'
       );
       window.__ghSendServerEvent({ type: 'LANGUAGE_UPDATED', language: 'en' });
       await new Promise((r) => setTimeout(r, 50));
@@ -1789,8 +1789,8 @@ async function main() {
       const diagEscClosed = !document.getElementById('gh-diag-note-modal');
 
       return {
-        ok: routeSwapOk && clearedOnAreaSwitch && redrawnOnAreaReturn && langViOk && langEnOk && exportOk && clearOk && importOk && diagShown && diagEscClosed,
-        routeSwapOk, clearedOnAreaSwitch, redrawnOnAreaReturn, langViOk, langEnOk, exportOk, clearOk, importOk, diagShown, diagEscClosed
+        ok: routeSwapOk && clearedOnAreaSwitch && redrawnOnAreaReturn && langLegacyOk && langEnOk && exportOk && clearOk && importOk && diagShown && diagEscClosed,
+        routeSwapOk, clearedOnAreaSwitch, redrawnOnAreaReturn, langLegacyOk, langEnOk, exportOk, clearOk, importOk, diagShown, diagEscClosed
       };
     })()`);
     record('kongying_language_route_commands_and_diagnostic', kyParityRes.ok, JSON.stringify(kyParityRes));

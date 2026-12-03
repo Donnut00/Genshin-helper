@@ -34,10 +34,9 @@
   const STORAGE_KEY_LANG = 'gh_lang';
   const STORAGE_KEY_COMPACT = 'gh_compact_ui';
 
-  // Stored languages are written already normalised ('vi' / 'en'); anything else is "no
-  // preference" and is left to the MAIN-world i18n.js (browser language / desktop app).
+  // English-only: any stored language code (including legacy values) maps to 'en'.
   function storedLang(raw) {
-    return raw === 'vi' || raw === 'en' ? raw : null;
+    return typeof raw === 'string' && raw ? 'en' : null;
   }
 
   function storageGet(keys) {
@@ -102,21 +101,18 @@
   }
 
   async function ensureBundlesLoaded() {
-    if (cachedBundles && (Object.keys(cachedBundles.vi).length > 0 || Object.keys(cachedBundles.en).length > 0)) {
+    if (cachedBundles && Object.keys(cachedBundles.en || {}).length > 0) {
       return cachedBundles;
     }
     // Prefer Service Worker delivery first (100% immune to Brave Shields & cross-origin page CSP)
     const bgBundles = await requestBundlesFromBg();
-    if (bgBundles && (Object.keys(bgBundles.vi || {}).length > 0 || Object.keys(bgBundles.en || {}).length > 0)) {
+    if (bgBundles && Object.keys(bgBundles.en || {}).length > 0) {
       cachedBundles = bgBundles;
       return cachedBundles;
     }
-    const [vi, en] = await Promise.all([
-      fetchJsonSafe(chrome.runtime.getURL('locales/vi.json')),
-      fetchJsonSafe(chrome.runtime.getURL('locales/en.json'))
-    ]);
-    const fetched = { vi, en };
-    if (Object.keys(vi).length > 0 || Object.keys(en).length > 0) {
+    const en = await fetchJsonSafe(chrome.runtime.getURL('locales/en.json'));
+    const fetched = { en };
+    if (Object.keys(en).length > 0) {
       cachedBundles = fetched;
     }
     return cachedBundles || fetched;

@@ -149,7 +149,7 @@ async function main() {
     if (!port) throw new Error('Chromium did not expose a DevTools port');
     const http = (p, method = 'GET') => fetch(`http://127.0.0.1:${port}${p}`, { method, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) }).then((r) => r.json());
 
-    // Mock desktop app (language vi) inside the extension service worker. Chromium stops an idle
+    // Mock desktop app (language en) inside the extension service worker. Chromium stops an idle
     // MV3 service worker even with a DevTools session attached (seen in ~1 of 4 runs right after
     // install), and a session on a stopped worker never answers. So the mock does not hold one
     // worker session: a browser-level auto-attach pauses every (re)started extension worker,
@@ -210,7 +210,7 @@ async function main() {
       } else if (m.method === 'Fetch.requestPaused' && swSessions.has(m.sessionId)) {
         const path = new URL(m.params.request.url).pathname;
         const body = path === '/status'
-          ? { ok: true, language: 'vi', engine_active: true, latest_seq: 0 }
+          ? { ok: true, language: 'en', engine_active: true, latest_seq: 0 }
           : path === '/poll' ? { events: [], latest_seq: 0 } : { ok: true };
         browser.send('Fetch.fulfillRequest', {
           requestId: m.params.requestId,
@@ -359,18 +359,18 @@ async function main() {
       return s;
     };
 
-    console.log(`[1] no user choice, app = vi, browser = en, stale page localStorage gh_lang = en (build ${SCRIPT_BUILD})`);
+    console.log(`[1] no user choice, app = en, stale page localStorage gh_lang = en (build ${SCRIPT_BUILD})`);
     await setChoice(null);
     await page.send('Page.navigate', { url: MAP_URL });
-    let s = await waitFor((x) => x.build === SCRIPT_BUILD && x.lang === 'vi');
+    let s = await waitFor((x) => x.build === SCRIPT_BUILD && x.lang === 'en');
     check('current SCRIPT_BUILD booted in the page', s && s.build === SCRIPT_BUILD, s);
     check('window.GHI18n exists in the page MAIN world', s && s.i18n === 'object', s);
-    check('desktop app language applies (stale page value ignored)', s && s.lang === 'vi' && s.explicit === false, s);
-    check('page labels translated (vi)', s && s.focus === 'Xem tuyến', s);
+    check('desktop app language applies (stale page value ignored)', s && s.lang === 'en' && s.explicit === false, s);
+    check('page labels are English', s && s.focus === 'View Route', s);
     s = await dragUntilRecenter();
-    check('re-center button follows vi', s && s.recenter === 'Bám lại vị trí', s);
+    check('re-center button is English', s && s.recenter === 'Re-center', s);
 
-    console.log('[2] user picked EN in the popup (chrome.storage gh_lang = en), app = vi');
+    console.log('[2] user picked EN in the popup (chrome.storage gh_lang = en), app = en');
     await setChoice('en');
     await reload();
     s = await waitFor((x) => x.build === SCRIPT_BUILD && x.explicit === true);
@@ -378,10 +378,10 @@ async function main() {
     s = await dragUntilRecenter();
     check('re-center button follows en', s && s.recenter === 'Re-center', s);
 
-    console.log('[3] user switches to VI while the re-center button is visible');
-    await setChoice('vi');
-    s = await waitFor((x) => x.lang === 'vi' && x.recenter === 'Bám lại vị trí', 8000);
-    check('live switch re-renders the re-center button', s && s.lang === 'vi' && s.recenter === 'Bám lại vị trí', s);
+    console.log('[3] a language re-sync while the re-center button is visible keeps English');
+    await setChoice('en');
+    s = await waitFor((x) => x.lang === 'en' && x.recenter === 'Re-center', 8000);
+    check('language re-sync keeps the re-center button English', s && s.lang === 'en' && s.recenter === 'Re-center', s);
 
     console.log('[4] MV3 service worker restart does not re-inject live open map tabs');
     const AS_URL = 'https://genshin-impact-map.appsample.com/';
@@ -600,11 +600,11 @@ async function main() {
       Boolean(hlAfterForce && hlAfterForce.i18nToken !== 'initial' && hlAfterForce.i18nToken !== 'missing'),
       hlAfterForce
     );
-    await setChoice('vi');
-    const recenterAfterI18nRerun = await waitFor((x) => x.lang === 'vi' && x.recenter === 'Bám lại vị trí', 8000);
+    await setChoice('en');
+    const recenterAfterI18nRerun = await waitFor((x) => x.lang === 'en' && x.recenter === 'Re-center', 8000);
     check(
-      'HoYoLAB re-center button still follows a live language switch after i18n.js re-runs',
-      Boolean(recenterAfterI18nRerun && recenterAfterI18nRerun.lang === 'vi' && recenterAfterI18nRerun.recenter === 'Bám lại vị trí'),
+      'HoYoLAB re-center button still renders after i18n.js re-runs',
+      Boolean(recenterAfterI18nRerun && recenterAfterI18nRerun.lang === 'en' && recenterAfterI18nRerun.recenter === 'Re-center'),
       recenterAfterI18nRerun
     );
 

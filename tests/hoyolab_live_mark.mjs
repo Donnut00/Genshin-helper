@@ -210,7 +210,7 @@ async function main() {
       if (m.method !== 'Fetch.requestPaused') return;
       const url = new URL(m.params.request.url);
       const rid = m.params.requestId;
-      if (url.pathname === '/status') return fulfill(rid, { ok: true, language: LANG.startsWith('vi') ? 'vi' : 'en', engine_active: true, latest_seq: seq });
+      if (url.pathname === '/status') return fulfill(rid, { ok: true, language: 'en', engine_active: true, latest_seq: seq });
       if (url.pathname === '/poll') {
         const since = Number(url.searchParams.get('since') || -1);
         const ev = queue.find((e) => e._seq > since);

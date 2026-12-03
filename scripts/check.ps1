@@ -1591,8 +1591,8 @@ function Invoke-SelfTest {
             RecWb    = $false
         }
         @{
-            Name     = 'assets/locales/vi.json (locale-only) -> ext-i18n, clippy, nextest (no qa)'
-            Paths    = @('assets/locales/vi.json')
+            Name     = 'assets/locales/en.json (locale-only) -> ext-i18n, clippy, nextest (no qa)'
+            Paths    = @('assets/locales/en.json')
             Expected = @('guards', 'audit', 'ext-i18n', 'clippy', 'nextest')
             RecWb    = $false
         }

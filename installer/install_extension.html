@@ -73,39 +73,6 @@
       font-size: 13px;
       color: var(--muted);
     }
-    .lang-switch {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      padding: 3px 4px 3px 8px;
-      border-radius: 999px;
-      background: rgba(2, 6, 23, 0.92);
-      border: 2px solid rgba(56, 189, 248, 0.65);
-      box-shadow: 0 0 16px rgba(56, 189, 248, 0.22);
-    }
-    .lang-globe {
-      font-size: 13px;
-      line-height: 1;
-      margin-right: 2px;
-    }
-    .lang-pill {
-      padding: 5px 11px;
-      border-radius: 999px;
-      border: none;
-      background: transparent;
-      color: #cbd5e1;
-      font-size: 12px;
-      font-weight: 700;
-      cursor: pointer;
-      transition: background 0.15s ease, color 0.15s ease;
-    }
-    .lang-pill:hover {
-      color: #ffffff;
-    }
-    .lang-pill.is-active {
-      background: #38bdf8;
-      color: #0b1120;
-    }
     .status-chip {
       display: inline-flex;
       align-items: center;
@@ -247,80 +214,6 @@
       pointer-events: none;
     }
     .toast.show { opacity: 1; transform: translateY(0); }
-    .support-card {
-      background: linear-gradient(110deg, rgba(245, 158, 11, 0.12), rgba(17, 24, 39, 0.94) 55%, rgba(236, 72, 153, 0.12));
-      border: 1px solid rgba(251, 191, 36, 0.38);
-      border-radius: 14px;
-      padding: 18px 22px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 18px;
-      flex-wrap: wrap;
-    }
-    .support-copy {
-      flex: 1;
-      min-width: 260px;
-    }
-    .support-copy h2 {
-      margin: 0 0 6px;
-      font-size: 15px;
-      color: #fcd34d;
-    }
-    .support-copy p {
-      margin: 0 0 12px;
-      font-size: 12.5px;
-      color: #cbd5e1;
-    }
-    .support-actions {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-    .btn-kofi {
-      background: #ff5e5b;
-      color: #ffffff;
-    }
-    .btn-kofi:hover {
-      background: #ff4743;
-    }
-    .sponsor-note {
-      font-size: 11.5px;
-      color: var(--muted);
-    }
-    .momo-box {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-      background: rgba(2, 6, 23, 0.78);
-      border: 1px solid rgba(244, 114, 182, 0.4);
-      border-radius: 12px;
-      padding: 12px 14px;
-    }
-    .momo-qr {
-      width: 164px;
-      height: 164px;
-      object-fit: contain;
-      border-radius: 10px;
-      background: #ffffff;
-      padding: 5px;
-      flex-shrink: 0;
-    }
-    .momo-meta {
-      max-width: 155px;
-    }
-    .momo-title {
-      font-size: 12.5px;
-      font-weight: 700;
-      color: #f9a8d4;
-      margin-bottom: 3px;
-    }
-    .momo-desc {
-      font-size: 11.5px;
-      color: #cbd5e1;
-      line-height: 1.35;
-    }
     .mode-bar {
       display: inline-flex;
       align-items: center;
@@ -418,11 +311,6 @@
         </div>
       </div>
       <div class="hero-right">
-        <div class="lang-switch" role="group" aria-label="Language switcher">
-          <span class="lang-globe" aria-hidden="true">🌐</span>
-          <button id="lang-btn-vi" class="lang-pill" type="button">Tiếng Việt</button>
-          <button id="lang-btn-en" class="lang-pill" type="button">English</button>
-        </div>
         <button id="server-chip" class="status-chip" type="button" title="Click to re-check Desktop Server">
           <span id="server-dot" class="dot"></span>
           <span id="server-label">Checking Desktop App...</span>
@@ -505,23 +393,6 @@
       </ul>
     </section>
 
-    <section class="support-card">
-      <div class="support-copy">
-        <h2 id="support-heading">☕ Enjoying Genshin-Helper? Buy the author a coffee!</h2>
-        <p id="support-body">100% free, open-source, and ad-free. Any voluntary support helps keep this project going.</p>
-        <div class="support-actions">
-          <a id="btn-kofi" class="btn btn-kofi" href="https://ko-fi.com/minmories" target="_blank" rel="noopener noreferrer">☕ Buy me a coffee on Ko-fi</a>
-          <span id="sponsor-note" class="sponsor-note">GitHub Sponsors (@tuanminh26596): Pending review</span>
-        </div>
-      </div>
-      <div class="momo-box">
-        <img class="momo-qr" src="extension/icons/momo_qr.jpg" alt="MoMo VietQR" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='../assets/donate/momo_qr.jpg';}else{var box=this.closest('.momo-box');if(box)box.style.display='none';else this.style.display='none';}">
-        <div class="momo-meta">
-          <div class="momo-title">MoMo / VietQR</div>
-          <div id="momo-desc" class="momo-desc">Scan with MoMo or any VN banking app</div>
-        </div>
-      </div>
-    </section>
   </div>
 
   <div id="toast" class="toast"></div>
@@ -565,64 +436,14 @@
           u2b: 'Find the Genshin Helper card and click the circular Reload (↻) icon — or simply close and reopen your browser. The Extension will immediately switch to v5.8.6.',
           updateFootPrefix: 'Never installed the Extension on this browser before? ',
           updateFootBtn: 'Switch to First-Time Install steps',
-          supportHead: '☕ Enjoying Genshin-Helper? Buy the author a coffee!',
-          supportBody: '100% free, open-source, and ad-free. Any voluntary support helps keep this project going.',
-          kofiBtn: '☕ Buy me a coffee on Ko-fi',
-          sponsorNote: 'GitHub Sponsors (@tuanminh26596): Pending review',
-          momoDesc: 'Scan with MoMo or any VN banking app',
           copiedPath: 'Extension path copied to clipboard!',
           copiedUrl: 'Copied URL — paste into the address bar and press Enter!'
-        },
-        vi: {
-          title: 'Genshin Helper — Cài đặt Browser Extension (v5.8.6)',
-          sub: 'Cài 1 lần duy nhất (Off-Store) • Hỗ trợ Chrome, Microsoft Edge & Brave',
-          chipTitle: 'Nhấn để kiểm tra lại Desktop Server',
-          checking: 'Đang kiểm tra Desktop App...',
-          running: 'Desktop App: Đang chạy',
-          offline: 'Desktop App: Chưa khởi động (hoặc đang tải dữ liệu map lần đầu)',
-          pathHead: 'Đường dẫn thư mục Extension trên máy của bạn',
-          copyPath: 'Copy đường dẫn',
-          openMap: 'Mở HoYoLAB Interactive Map',
-          stepsHead: '3 Bước hoàn tất cài đặt (chỉ mất ~20 giây)',
-          s1t: 'Mở trang Extensions',
-          s1b: 'Nhấn nút copy phía trên (vd chrome://extensions), dán vào thanh địa chỉ trình duyệt và nhấn Enter.',
-          s2t: 'Bật Developer mode',
-          s2b: 'Gạt công tắc Developer mode (Chế độ nhà phát triển) ở góc trên phải (Chrome/Brave) hoặc thanh bên trái (Edge).',
-          s3t: 'Chọn Load unpacked',
-          s3b: 'Nhấn Load unpacked (Tải tiện ích đã giải nén), dán đường dẫn vừa copy, nhấn Select Folder rồi ghim biểu tượng Genshin Helper lên thanh công cụ.',
-          notesHead: 'Lưu ý quan trọng khi sử dụng',
-          n1: 'Lần chạy đầu tiên: Desktop App sẽ tự tải dữ liệu bản đồ công khai của HoYoLAB (~15 MB) về %LOCALAPPDATA%\\GenshinHelper\\data trong vài giây.',
-          n2: 'Không xóa hay di chuyển thư mục extension — Extension giữ ID cố định để kết nối Native Messaging với nút Bật/Tắt Server trong Popup.',
-          n3: 'Khuyên dùng Borderless Windowed trong Genshin Impact để Mini-HUD la bàn 360° và thông báo nổi hiển thị đè lên game.',
-          n4: 'Phím tắt tay trái (không dùng Shift): Alt + F (ghim mục tiêu), Alt + T (hoàn tác), Alt + H (thẻ hướng dẫn), Alt + E (mục tiêu kế), Alt + F6 (hủy khóa), Alt + ` (Radar), Alt + F7 (sửa bố cục), Alt + F11 (sync & ghim), Alt + F12 (chụp báo lỗi).',
-          modeUpdate: 'Cập nhật Extension (v5.8.6)',
-          modeFresh: 'Cài mới lần đầu',
-          quickUrlHead: 'Lối tắt nhanh — mở trang Quản lý Tiện ích (Extensions) của trình duyệt để tải lại Genshin Helper:',
-          updateBadge: 'CẬP NHẬT HOÀN TẤT',
-          updateHead: 'Đã cập nhật lên v5.8.6 — Chỉ cần bấm Tải lại (↻) trong 5 giây',
-          updateHeadFrom: 'Đã cập nhật v{prev} → v5.8.6 — Chỉ cần bấm Tải lại (↻) trong 5 giây',
-          updateLead: 'Bộ cài đã tự động cập nhật sẵn toàn bộ file Extension mới đè vào thư mục cũ. Bạn KHÔNG cần gỡ bỏ hay Load unpacked lại — mọi phím tắt, vị trí HUD và dữ liệu bản đồ đều giữ nguyên 100%. (Bản nâng cấp từ v5.6.0+ tự tải lại Extension; riêng bản cũ hơn hoặc cài đè cùng bản, hãy bấm Tải lại 1 lần bên dưới.)',
-          u1t: '1. Mở trang Extensions',
-          u1b: 'Nhấn nút Copy phía trên (chrome://extensions, edge://extensions hoặc brave://extensions), dán vào thanh địa chỉ trình duyệt rồi nhấn Enter.',
-          u2t: '2. Bấm Tải lại (↻) hoặc tắt mở lại trình duyệt',
-          u2b: 'Tìm thẻ Genshin Helper và bấm biểu tượng mũi tên xoay ↻ (Reload) ở góc dưới thẻ — hoặc đơn giản tắt mở lại trình duyệt. Extension sẽ lên ngay v5.8.6.',
-          updateFootPrefix: 'Chưa từng cài Extension trên trình duyệt này trước đây? ',
-          updateFootBtn: 'Chuyển sang hướng dẫn Cài mới lần đầu',
-          supportHead: '☕ Công cụ giúp ích cho bạn? Mời tác giả một ly cà phê!',
-          supportBody: 'Hoàn toàn miễn phí, mã nguồn mở và không quảng cáo. Mọi sự ủng hộ tự nguyện đều là động lực để mình tiếp tục duy trì dự án.',
-          kofiBtn: '☕ Ủng hộ qua Ko-fi',
-          sponsorNote: 'GitHub Sponsors (@tuanminh26596): Đang chờ duyệt',
-          momoDesc: 'Quét bằng MoMo hoặc app ngân hàng (VietQR)',
-          copiedPath: 'Đã copy đường dẫn thư mục Extension!',
-          copiedUrl: 'Đã copy địa chỉ — dán vào thanh địa chỉ và nhấn Enter!'
         }
       };
 
       var params = new URLSearchParams(window.location.search);
-      var rawLang = String(params.get('lang') || window.__GH_INSTALL_LANG || '').toLowerCase();
-      var lang = (rawLang === 'vi' || rawLang === 'en')
-        ? rawLang
-        : (((navigator.language || '').toLowerCase().indexOf('vi') === 0) ? 'vi' : 'en');
+      // English-only: a lang query/param from older setups is accepted but ignored.
+      var lang = 'en';
       var rawMode = (params.get('mode') || window.__GH_INSTALL_MODE || 'fresh').toLowerCase();
       var installMode = rawMode === 'update' ? 'update' : 'fresh';
       var prevVersion = String(params.get('prev') || window.__GH_PREV_VERSION || '').trim();
@@ -692,15 +513,6 @@
         document.getElementById('n2').textContent = L.n2;
         document.getElementById('n3').textContent = L.n3;
         document.getElementById('n4').textContent = L.n4;
-        document.getElementById('support-heading').textContent = L.supportHead;
-        document.getElementById('support-body').textContent = L.supportBody;
-        document.getElementById('btn-kofi').textContent = L.kofiBtn;
-        document.getElementById('sponsor-note').textContent = L.sponsorNote;
-        document.getElementById('momo-desc').textContent = L.momoDesc;
-        var btnVi = document.getElementById('lang-btn-vi');
-        var btnEn = document.getElementById('lang-btn-en');
-        if (btnVi) btnVi.classList.toggle('is-active', lang === 'vi');
-        if (btnEn) btnEn.classList.toggle('is-active', lang === 'en');
         applyMode();
       }
 
@@ -715,19 +527,6 @@
       document.getElementById('btn-switch-fresh').addEventListener('click', function () {
         installMode = 'fresh';
         applyMode();
-      });
-
-      document.getElementById('lang-btn-vi').addEventListener('click', function () {
-        if (lang === 'vi') return;
-        lang = 'vi';
-        applyLang();
-        checkServer();
-      });
-      document.getElementById('lang-btn-en').addEventListener('click', function () {
-        if (lang === 'en') return;
-        lang = 'en';
-        applyLang();
-        checkServer();
       });
 
       var toastTimer = null;

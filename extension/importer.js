@@ -10,7 +10,6 @@
 
   const $ = (id) => document.getElementById(id);
 
-  const btnLangToggle = $('btn-lang-toggle');
   const dotEngine = $('dot-engine');
   const textEngine = $('text-engine');
   const dotHoyolab = $('dot-hoyolab');
@@ -98,15 +97,6 @@
     el.hidden = false;
     el.textContent = text;
     el.className = `banner is-${kind}`;
-  }
-
-  function updateLangToggleUi() {
-    if (!btnLangToggle || !window.GHI18n) return;
-    const lang = window.GHI18n.getLang();
-    btnLangToggle.dataset.lang = lang;
-    for (const opt of btnLangToggle.querySelectorAll('.lang-opt')) {
-      opt.classList.toggle('is-active', opt.dataset.langOpt === lang);
-    }
   }
 
   async function requestOptionalOrigins(origins) {
@@ -810,24 +800,10 @@
     await loadAndRenderHistory();
   });
 
-  if (btnLangToggle) {
-    btnLangToggle.addEventListener('click', async () => {
-      if (!window.GHI18n) return;
-      const next = window.GHI18n.getLang() === 'vi' ? 'en' : 'vi';
-      await window.GHI18n.setLang(next);
-      window.GHI18n.applyDom(document);
-      updateLangToggleUi();
-      if (currentPreview) renderPreview(currentPreview);
-      await loadAndRenderHistory();
-      await refreshReadiness();
-    });
-  }
-
   async function init() {
     if (window.GHI18n && typeof window.GHI18n.init === 'function') {
       await window.GHI18n.init();
       window.GHI18n.applyDom(document);
-      updateLangToggleUi();
     }
     await refreshReadiness();
     await loadAndRenderHistory();
