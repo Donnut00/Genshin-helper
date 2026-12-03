@@ -498,6 +498,243 @@ mod tests {
     use super::*;
     use ndarray::array;
 
+    // Baseline implementation retained for bitwise parity and timing.
+    #[rustfmt::skip]
+    fn gaussian_blur_f32_reference(
+        src: ArrayView2<'_, f32>,
+        kx: usize,
+        ky: usize,
+        sigma_x: f64,
+        sigma_y: f64,
+    ) -> CvResult<Array2<f32>> {
+        let (h, w) = src.dim();
+        if h == 0 || w == 0 {
+            return Err(CvError::EmptyInput("gaussian_blur_f32 empty".into()));
+        }
+        let kern_x: Vec<f32> = gaussian_kernel_1d(kx, sigma_x)?
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let kern_y: Vec<f32> = gaussian_kernel_1d(ky, if sigma_y <= 0.0 { sigma_x } else { sigma_y })?
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let rx = (kx / 2) as isize;
+        let ry = (ky / 2) as isize;
+        let rx_u = rx as usize;
+        let ry_u = ry as usize;
+
+        let src_contig;
+        let src_s = if let Some(s) = src.as_slice() {
+            s
+        } else {
+            src_contig = src.to_owned();
+            src_contig.as_slice().unwrap()
+        };
+
+        let mut tmp = vec![0.0f32; h * w];
+        let right_kx = &kern_x[rx_u + 1..];
+        let kc_x = kern_x[rx_u];
+        let blur_horiz_row = |y: usize, trow: &mut [f32]| {
+            let srow = &src_s[y * w..(y + 1) * w];
+            if w > kx {
+                for (x, dst) in trow.iter_mut().enumerate().take(rx_u) {
+                    let mut acc = 0.0f32;
+                    for (i, &kv) in kern_x.iter().enumerate() {
+                        acc += srow[border_reflect_101(x as isize + i as isize - rx, w)] * kv;
+                    }
+                    *dst = acc;
+                }
+                for x in rx_u..(w - rx_u) {
+                    let mut acc = srow[x] * kc_x;
+                    for (d, &kd) in right_kx.iter().enumerate() {
+                        let dist = d + 1;
+                        acc += (srow[x - dist] + srow[x + dist]) * kd;
+                    }
+                    trow[x] = acc;
+                }
+                for x in (w - rx_u)..w {
+                    let mut acc = 0.0f32;
+                    for (i, &kv) in kern_x.iter().enumerate() {
+                        acc += srow[border_reflect_101(x as isize + i as isize - rx, w)] * kv;
+                    }
+                    trow[x] = acc;
+                }
+            } else {
+                for (x, dst) in trow.iter_mut().enumerate() {
+                    let mut acc = 0.0f32;
+                    for (i, &kv) in kern_x.iter().enumerate() {
+                        acc += srow[border_reflect_101(x as isize + i as isize - rx, w)] * kv;
+                    }
+                    *dst = acc;
+                }
+            }
+        };
+        if h * w >= 16_384 {
+            tmp.par_chunks_mut(w).enumerate().for_each(|(y, trow)| {
+                blur_horiz_row(y, trow);
+            });
+        } else {
+            for (y, trow) in tmp.chunks_exact_mut(w).enumerate() {
+                blur_horiz_row(y, trow);
+            }
+        }
+
+        let mut out = Array2::<f32>::zeros((h, w));
+        let out_s = out.as_slice_mut().unwrap();
+        let right_ky = &kern_y[ry_u + 1..];
+        let kc_y = kern_y[ry_u];
+        let blur_vert_row = |y: usize, out_row: &mut [f32]| {
+            if y >= ry_u && y + ry_u < h {
+                let r_mid = &tmp[y * w..(y + 1) * w];
+                for (dst, &v) in out_row.iter_mut().zip(r_mid.iter()) {
+                    *dst = v * kc_y;
+                }
+                for (d, &kd) in right_ky.iter().enumerate() {
+                    let dist = d + 1;
+                    let r_up = &tmp[(y - dist) * w..(y - dist + 1) * w];
+                    let r_dn = &tmp[(y + dist) * w..(y + dist + 1) * w];
+                    for ((dst, &u), &b) in out_row.iter_mut().zip(r_up.iter()).zip(r_dn.iter()) {
+                        *dst += (u + b) * kd;
+                    }
+                }
+            } else {
+                for (j, &kv) in kern_y.iter().enumerate() {
+                    let sy = border_reflect_101(y as isize + j as isize - ry, h);
+                    let trow = &tmp[sy * w..(sy + 1) * w];
+                    for (dst, &v) in out_row.iter_mut().zip(trow.iter()) {
+                        *dst += v * kv;
+                    }
+                }
+            }
+        };
+        if h * w >= 16_384 {
+            out_s.par_chunks_mut(w).enumerate().for_each(|(y, out_row)| {
+                blur_vert_row(y, out_row);
+            });
+        } else {
+            for (y, out_row) in out_s.chunks_exact_mut(w).enumerate() {
+                blur_vert_row(y, out_row);
+            }
+        }
+        Ok(out)
+    }
+
+    const SIFT_BLUR_SIZES: [usize; 5] = [88, 120, 180, 256, 768];
+
+    fn sift_blur_schedule() -> [(usize, f64); 6] {
+        // SIFT's doubled base image, then the five incremental Gaussian layers.
+        let sigma = 1.6f64;
+        let k = 2.0f64.powf(1.0 / 3.0);
+        std::array::from_fn(|i| {
+            let sig = if i == 0 {
+                (sigma * sigma - 1.0).max(0.01).sqrt()
+            } else {
+                let prev = sigma * k.powi((i - 1) as i32);
+                let total = prev * k;
+                (total * total - prev * prev).max(1e-6).sqrt()
+            };
+            (((sig * 6.0).ceil() as usize | 1).max(3), sig)
+        })
+    }
+
+    fn blur_patch(h: usize, w: usize, mut seed: u32) -> Array2<f32> {
+        Array2::from_shape_fn((h, w), |_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / 16_777_216.0 - 0.5
+        })
+    }
+
+    fn assert_gaussian_bits(src: ArrayView2<'_, f32>, kx: usize, ky: usize, sigma: f64) {
+        let old = gaussian_blur_f32_reference(src, kx, ky, sigma, sigma).unwrap();
+        let new = gaussian_blur_f32(src, kx, ky, sigma, sigma).unwrap();
+        assert_eq!(old.dim(), new.dim());
+        for (pos, value) in old.indexed_iter() {
+            assert_eq!(
+                value.to_bits(),
+                new[pos].to_bits(),
+                "shape={:?} kernel=({kx},{ky}) sigma={sigma} at {pos:?}",
+                src.dim()
+            );
+        }
+    }
+
+    #[test]
+    fn gaussian_f32_matches_original_bits_for_sift_schedule() {
+        for size in SIFT_BLUR_SIZES {
+            for (w, seed) in [(size, 689), (size + 1, 23775)] {
+                let src = blur_patch(size, w, seed);
+                for (k, sigma) in sift_blur_schedule() {
+                    assert_gaussian_bits(src.view(), k, k, sigma);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gaussian_f32_matches_original_bits_on_edge_cases() {
+        let flat = Array2::from_elem((7, 9), -0.0);
+        assert_gaussian_bits(flat.view(), 5, 3, 0.0);
+        assert_gaussian_bits(flat.view(), 1, 1, 0.0);
+        let src = blur_patch(7, 18, 8264);
+        let strided = src.slice(ndarray::s![.., ..;-2]);
+        assert_gaussian_bits(strided, 7, 3, 1.3);
+        assert_gaussian_bits(strided, 9, 3, 1.3);
+        assert_gaussian_bits(array![[1.0]].view(), 7, 9, 1.3);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_cv3_gaussian_f32() {
+        use std::{hint::black_box, time::Instant};
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let schedule = sift_blur_schedule();
+            for (size, iterations) in SIFT_BLUR_SIZES.into_iter().zip([16, 12, 8, 4, 2]) {
+                let src = blur_patch(size, size, 689);
+                for (k, sigma) in schedule {
+                    assert_gaussian_bits(src.view(), k, k, sigma);
+                }
+                let kernels = [gaussian_blur_f32_reference, gaussian_blur_f32];
+                let measure = |i: usize, repeats: usize| {
+                    let f = kernels[i];
+                    let start = Instant::now();
+                    for _ in 0..repeats {
+                        for (k, sigma) in schedule {
+                            black_box(
+                                f(black_box(src.view()), k, k, sigma, sigma).unwrap(),
+                            );
+                        }
+                    }
+                    start.elapsed().as_nanos() / (repeats * schedule.len()) as u128
+                };
+                for i in 0..2 {
+                    measure(i, 2);
+                }
+                let mut samples = [[0; 2]; 11];
+                for (s, sample) in samples.iter_mut().enumerate() {
+                    for i in [s % 2, 1 - s % 2] {
+                        sample[i] = measure(i, iterations);
+                    }
+                }
+                for (i, name) in ["reference", "production"].into_iter().enumerate() {
+                    let mut times = samples.map(|sample| sample[i]);
+                    times.sort_unstable();
+                    println!(
+                        "CV3 {size}x{size} {name}: median={} min={} p95={} ns/call (4 Rayon threads)",
+                        times[5], times[0], times[10]
+                    );
+                }
+            }
+        });
+    }
+
     #[test]
     fn box_filter_constant_preserves_value() {
         let a = Array2::<f32>::from_elem((8, 10), 42.5);
