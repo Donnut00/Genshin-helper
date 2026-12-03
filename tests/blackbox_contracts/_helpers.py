@@ -62,6 +62,8 @@ NAV_EXTENDED_STATUS_KEYS = (
     "display_name_nav_undo",
     "hotkey_nav_guide",
     "display_name_nav_guide",
+    "hotkey_nav_guide_source",
+    "display_name_nav_guide_source",
     "hotkey_nav_next",
     "display_name_nav_next",
     "hotkey_nav_layout",

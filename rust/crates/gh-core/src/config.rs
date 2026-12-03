@@ -19,6 +19,7 @@ pub const DEFAULT_HOTKEY_NAV_UNDO: &str = "alt+t";
 pub const DEFAULT_HOTKEY_NAV_GUIDE: &str = "alt+h";
 /// Next community guide suggestion (N = next). `alt+g` is out: Genshin opens Tutorials on G even with Alt held.
 pub const DEFAULT_HOTKEY_NAV_GUIDE_NEXT: &str = "alt+n";
+pub const DEFAULT_HOTKEY_NAV_GUIDE_SOURCE: &str = "alt+k";
 pub const DEFAULT_HOTKEY_NAV_NEXT: &str = "alt+e";
 pub const DEFAULT_HOTKEY_NAV_PREV: &str = "alt+r";
 pub const DEFAULT_HOTKEY_NAV_RESET: &str = "alt+f8";
@@ -320,6 +321,7 @@ pub struct AppConfig {
     pub hotkey_nav_undo: String,
     pub hotkey_nav_guide: String,
     pub hotkey_nav_guide_next: String,
+    pub hotkey_nav_guide_source: String,
     pub hotkey_nav_next: String,
     /// Previous target (counterpart of `hotkey_nav_next`).
     pub hotkey_nav_prev: String,
@@ -379,6 +381,7 @@ impl Default for AppConfig {
             hotkey_nav_undo: DEFAULT_HOTKEY_NAV_UNDO.to_owned(),
             hotkey_nav_guide: DEFAULT_HOTKEY_NAV_GUIDE.to_owned(),
             hotkey_nav_guide_next: DEFAULT_HOTKEY_NAV_GUIDE_NEXT.to_owned(),
+            hotkey_nav_guide_source: DEFAULT_HOTKEY_NAV_GUIDE_SOURCE.to_owned(),
             hotkey_nav_next: DEFAULT_HOTKEY_NAV_NEXT.to_owned(),
             hotkey_nav_prev: DEFAULT_HOTKEY_NAV_PREV.to_owned(),
             hotkey_nav_reset: DEFAULT_HOTKEY_NAV_RESET.to_owned(),
@@ -448,6 +451,10 @@ impl AppConfig {
         cfg.hotkey_nav_guide = parse_string_or(map.get("hotkey_nav_guide"), &cfg.hotkey_nav_guide);
         cfg.hotkey_nav_guide_next =
             parse_string_or(map.get("hotkey_nav_guide_next"), &cfg.hotkey_nav_guide_next);
+        cfg.hotkey_nav_guide_source = parse_string_or(
+            map.get("hotkey_nav_guide_source"),
+            &cfg.hotkey_nav_guide_source,
+        );
         cfg.hotkey_nav_next = parse_string_or(map.get("hotkey_nav_next"), &cfg.hotkey_nav_next);
         cfg.hotkey_nav_prev = parse_string_or(map.get("hotkey_nav_prev"), &cfg.hotkey_nav_prev);
         cfg.hotkey_nav_reset = parse_string_or(map.get("hotkey_nav_reset"), &cfg.hotkey_nav_reset);
@@ -569,6 +576,10 @@ impl AppConfig {
         self.hotkey_nav_guide = non_empty_or(&self.hotkey_nav_guide, DEFAULT_HOTKEY_NAV_GUIDE);
         self.hotkey_nav_guide_next =
             non_empty_or(&self.hotkey_nav_guide_next, DEFAULT_HOTKEY_NAV_GUIDE_NEXT);
+        self.hotkey_nav_guide_source = non_empty_or(
+            &self.hotkey_nav_guide_source,
+            DEFAULT_HOTKEY_NAV_GUIDE_SOURCE,
+        );
         self.hotkey_nav_next = non_empty_or(&self.hotkey_nav_next, DEFAULT_HOTKEY_NAV_NEXT);
         self.hotkey_nav_prev = non_empty_or(&self.hotkey_nav_prev, DEFAULT_HOTKEY_NAV_PREV);
         self.hotkey_nav_reset = non_empty_or(&self.hotkey_nav_reset, DEFAULT_HOTKEY_NAV_RESET);
@@ -1115,6 +1126,32 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn guide_source_hotkey_and_opt_in_r5_round_trip() {
+        let defaults = AppConfig::default();
+        assert_eq!(defaults.hotkey_nav_guide_source, "alt+k");
+        assert!(defaults.steam_controller.r5_double_tap.is_empty());
+        assert_eq!(defaults.steam_controller.double_tap_ms, 300);
+        let cfg = AppConfig::from_json_str(
+            r#"{
+            "hotkey_nav_guide_source": "alt+i",
+            "steam_controller": { "r5_double_tap": " NAV_GUIDE_SOURCE ", "double_tap_ms": 1 }
+        }"#,
+        )
+        .unwrap();
+        let saved = serde_json::to_string(&cfg).unwrap();
+        let loaded = AppConfig::from_json_str(&saved).unwrap();
+        assert_eq!(loaded.hotkey_nav_guide_source, "alt+i");
+        assert_eq!(loaded.steam_controller.r5_double_tap, "nav_guide_source");
+        assert_eq!(loaded.steam_controller.double_tap_ms, 100);
+        assert_eq!(
+            AppConfig::from_json_str(r#"{"hotkey_nav_guide_source": ""}"#)
+                .unwrap()
+                .hotkey_nav_guide_source,
+            "alt+k"
+        );
     }
 
     #[test]

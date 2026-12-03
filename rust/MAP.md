@@ -71,6 +71,7 @@
 |---|---|---|---|---|
 | `src/nav_hud.py` (layered host + fonts) | `gh-hud::{layered,fonts}` | `done` | `M4` | `WM_APP_CAPTURE_AFFINITY` (`0x8015`), 2s WDA refresh; `35/35 gh-hud nextest (<0.4ms HUD), clippy -D warnings, audit_release PASS` |
 | `src/nav_hud.py` (renderer + Guide Card) | `gh-hud::nav_hud` | `done` | `M4` | `verify_nav_hud_v5.py`, `verify_nav_ux_v54.py` (headless pixel assertions); `35/35 gh-hud nextest (<0.4ms HUD), clippy -D warnings, audit_release PASS` |
+| none (native feature) | `gh-app::guide_source` | `done` | — | Alt+K / opt-in R5 double tap, bounded provider candidates, and a transient HUD guide override. |
 | `src/single_monitor.py` (toast) | `gh-hud::toast` | `done` | `M4` | `verify_single_monitor.py`; `35/35 gh-hud nextest (<0.4ms HUD), clippy -D warnings, audit_release PASS` |
 | `src/diagnostics.py` (image annotation) | `gh-hud::diag_annotate` | `done` | `M4` | UTF-8 PNG render test; `35/35 gh-hud nextest (<0.4ms HUD), clippy -D warnings, audit_release PASS` |
 

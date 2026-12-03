@@ -145,6 +145,10 @@ pub trait ServerCallbacks: Send + Sync {
     fn on_set_nav_hud(&self, payload: &Value) -> CoreResult<Value>;
     fn on_set_audio(&self, payload: &Value) -> CoreResult<Value>;
     fn on_nearby_pins(&self, payload: &Value) -> CoreResult<usize>;
+
+    fn on_guide_candidates(&self, _payload: &Value) -> CoreResult<Value> {
+        Ok(serde_json::json!({"ok": true, "stored": 0}))
+    }
     fn on_nav_command(&self, payload: &Value) -> CoreResult<Value>;
     fn on_plan_tsp_route(&self, payload: &Value) -> CoreResult<Value>;
     fn on_lan_companion(&self, payload: &Value) -> CoreResult<Value>;

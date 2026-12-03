@@ -211,6 +211,7 @@ def default_sandbox_config(
         "hotkey_nav_mark": "alt+k",
         "hotkey_nav_undo": "alt+shift+k",
         "hotkey_nav_guide": "alt+h",
+        "hotkey_nav_guide_source": "alt+i",
         "hotkey_nav_next": "alt+n",
         "hotkey_nav_layout": "alt+shift+h",
         "hotkey_nav_toggle": "alt+x",

@@ -192,7 +192,18 @@ impl ServerCallbacks for AppServerCallbacks {
         });
         // Insert update fields directly to stay under serde_json::json!'s default recursion limit.
         if let Value::Object(ref mut m) = out {
-            m.insert("hotkey_nav_prev".into(), Value::String(cfg.hotkey_nav_prev.clone()));
+            m.insert(
+                "hotkey_nav_guide_source".into(),
+                Value::String(cfg.hotkey_nav_guide_source.clone()),
+            );
+            m.insert(
+                "display_name_nav_guide_source".into(),
+                Value::String(self.state.hotkey_mgr.get_display_name("nav_guide_source")),
+            );
+            m.insert(
+                "hotkey_nav_prev".into(),
+                Value::String(cfg.hotkey_nav_prev.clone()),
+            );
             m.insert(
                 "display_name_nav_prev".into(),
                 Value::String(self.state.hotkey_mgr.get_display_name("nav_prev")),
@@ -442,6 +453,10 @@ impl ServerCallbacks for AppServerCallbacks {
             "audio_enabled": audio_enabled,
             "audio_volume": audio_volume,
         }))
+    }
+
+    fn on_guide_candidates(&self, payload: &Value) -> CoreResult<Value> {
+        Ok(self.state.store_guide_candidates(payload))
     }
 
     fn on_nearby_pins(&self, payload: &Value) -> CoreResult<usize> {
@@ -1925,6 +1940,110 @@ mod tests {
         state.audio.close();
         state.capturer.close();
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn guide_candidates_from_secondary_tabs_switch_only_the_guide() {
+        use crate::state::{dispatch_hotkey_action, make_test_state_with_guide_fetcher};
+        use std::time::{Duration, Instant};
+
+        let tmp =
+            std::env::temp_dir().join(format!("gh_app_guide_candidates_{}", std::process::id()));
+        let fetcher = PinGuideFetcher::new_offline(Arc::new(|| "en".to_owned()));
+        let state = make_test_state_with_guide_fetcher(&tmp, fetcher);
+        state
+            .server
+            .set_callbacks(Some(Arc::new(AppServerCallbacks::new(Arc::clone(&state)))));
+        let port = state.server.start().await.unwrap();
+        let post = |path: &'static str, body: Value| async move {
+            tokio::task::spawn_blocking(move || {
+                http_request(port, "POST", path, Some(&body.to_string()))
+            })
+            .await
+            .unwrap()
+        };
+        let native = json!({"id":"101", "lat":100.0, "lng":200.0, "description":"Native guide", "category":"Test chest"});
+        let (status, _) = post(
+            "/nearby_pins",
+            json!({
+                "tab_id":"owner", "provider_id":"hoyolab", "tab_visible":true, "tab_focused":true,
+                "map_id":2, "pins":[native],
+            }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        state
+            .nav_controller
+            .lock()
+            .unwrap()
+            .compute_guidance(100.0, 200.5, None, 2, None, false, "TRACKING", "");
+        let payload = json!({
+            "tab_id":"secondary", "provider_id":"appsample", "tab_visible":true, "tab_focused":true,
+            "map_id":2, "target_id":"101", "lat":100.0, "lng":200.0, "radius":60,
+            "pins":[null, {"id":"appsample:0", "lat":"bogus", "lng":200},
+                {"id":"appsample:", "lat":100.0, "lng":200.0},
+                {"id":"kongying:1", "lat":100.0, "lng":200.0},
+                {"id":"appsample:1", "lat":100.0, "lng":200.0, "map_id":9},
+                {"id":"appsample:2", "lat":100.0, "lng":200.0, "category":"Test chest", "description":"Foreign guide"}]
+        });
+        for id in ["", "100", "appsample:2", "101 "] {
+            let mut other = payload.clone();
+            other["target_id"] = json!(id);
+            let (code, body) = post("/guide_candidates", other).await;
+            assert_eq!(code, 200);
+            assert_eq!(
+                body,
+                json!({"ok":true, "stored":0, "ignored":"target_mismatch"})
+            );
+        }
+        let (code, body) = post("/guide_candidates", payload.clone()).await;
+        assert_eq!(code, 200);
+        assert_eq!(body, json!({"ok":true, "stored":1, "provider":"appsample"}));
+        assert_eq!(state.server.active_provider(), "hoyolab");
+        dispatch_hotkey_action(&state, "nav_guide_source");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.nav_hud.flash_text().as_deref() != Some("Guide source: AppSample (2/3)") {
+            assert!(
+                Instant::now() < deadline,
+                "foreign guide never shown: {:?}",
+                state.nav_hud.flash_text()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(state.nav_hud.is_guide_open());
+        let target = state.build_active_target_payload();
+        assert_eq!(target["id"], "101");
+        assert_eq!(target["description"], "Native guide");
+        dispatch_hotkey_action(&state, "nav_guide_next");
+        assert_eq!(
+            state.nav_hud.flash_text(),
+            Some(t("hud.flash.guide_single", &[]))
+        );
+        dispatch_hotkey_action(&state, "nav_guide_source"); // Kongying, pending.
+        dispatch_hotkey_action(&state, "nav_guide_source"); // Return to HoYoLAB before it resolves.
+        assert_eq!(
+            state.nav_hud.flash_text().as_deref(),
+            Some("Guide source: HoYoLAB (1/3)")
+        );
+        dispatch_hotkey_action(&state, "nav_guide");
+        dispatch_hotkey_action(&state, "nav_guide");
+        assert!(!state.nav_hud.is_guide_open());
+        state.set_engine_active(false);
+        let (code, body) = post("/guide_candidates", payload).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            body,
+            json!({"ok":true, "stored":0, "ignored":"engine_inactive"})
+        );
+
+        state.server.stop().await;
+        state.server.set_callbacks(None);
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// End-to-end over the real sync server: the user follows a locked HoYoLAB pin, closes the

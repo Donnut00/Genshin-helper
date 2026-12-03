@@ -1,0 +1,609 @@
+//! Transient guide-source overrides; the selected navigation pin stays native.
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, MutexGuard};
+use std::time::{Duration, Instant};
+
+use gh_core::guide_cycle::{
+    Avail, AvailMap, CycleState, FlashIntent, badge_position, cycle_next, cycle_resolved,
+};
+use gh_core::guide_xref::{GuideSource, find_counterpart, hoyolab_point_to_pin};
+use gh_core::map_bridge::{CategoryRegistry, MatchOptions};
+use gh_core::nav_controller::{NavPin, normalize_raw_nav_pin};
+use gh_hud::nav_hud::{GuideOverride, HudPalette, guide_source_name};
+use gh_net::cross_map_service::{load_cached_hoyolab_points, refresh_hoyolab_points};
+use gh_net::pin_guide::{PinGuide, PinGuideFetcher};
+use serde_json::{Value, json};
+
+use crate::state::AppState;
+
+const CANDIDATE_TTL: Duration = Duration::from_secs(120);
+const NEGATIVE_TTL: Duration = Duration::from_secs(60);
+const CANDIDATE_WAIT: Duration = Duration::from_millis(1500);
+
+struct Candidates {
+    target_id: String,
+    map_id: i32,
+    pins: Arc<Vec<NavPin>>,
+    received_at: Instant,
+}
+
+#[derive(Default)]
+pub struct GuideSourceState {
+    cycle: Option<(String, CycleState)>,
+    // These maps are scoped to one target (at most three entries each).
+    misses: [Option<Instant>; 3],
+    foreign: [Option<PinGuide>; 3],
+    candidates: HashMap<GuideSource, Candidates>,
+    hoyo_pts: HashMap<i32, Arc<Vec<NavPin>>>,
+    generation: u64,
+}
+
+impl GuideSourceState {
+    fn clear(&mut self, keep_candidates_for: Option<&str>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cycle = None;
+        self.misses = Default::default();
+        self.foreign = Default::default();
+        self.candidates
+            .retain(|_, entry| keep_candidates_for == Some(entry.target_id.as_str()));
+    }
+
+    fn availability(&self, native: GuideSource, now: Instant) -> AvailMap {
+        GuideSource::ALL.map(|source| {
+            let index = source as usize;
+            if source == native || self.foreign[index].is_some() {
+                Avail::Yes
+            } else if self.misses[index].is_some_and(|at| now.duration_since(at) < NEGATIVE_TTL) {
+                Avail::No
+            } else {
+                Avail::Unknown
+            }
+        })
+    }
+
+    fn candidates(&self, target: &NavPin, source: GuideSource) -> Option<Arc<Vec<NavPin>>> {
+        let entry = self.candidates.get(&source)?;
+        (entry.target_id == target.id
+            && entry.map_id == target.map_id
+            && entry.received_at.elapsed() < CANDIDATE_TTL)
+            .then(|| Arc::clone(&entry.pins))
+    }
+}
+
+#[derive(Clone)]
+struct Lookup {
+    target: NavPin,
+    source: GuideSource,
+    generation: u64,
+}
+
+impl Lookup {
+    fn is_current(&self, session: &GuideSourceState) -> bool {
+        session.generation == self.generation
+            && session
+                .cycle
+                .as_ref()
+                .is_some_and(|(id, cycle)| *id == self.target.id && cycle.current == self.source)
+    }
+}
+
+enum Found {
+    Guide(PinGuide),
+    Missing,
+    Offline,
+}
+
+impl AppState {
+    fn guide_session(&self) -> MutexGuard<'_, GuideSourceState> {
+        self.guide_source.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn sync_guide_source_target(&self, target: Option<&str>) {
+        let mut session = self.guide_session();
+        if session
+            .cycle
+            .as_ref()
+            .is_some_and(|(id, _)| Some(id.as_str()) != target)
+        {
+            session.clear(target);
+            self.nav_hud.set_guide_override(None);
+        } else {
+            session
+                .candidates
+                .retain(|_, entry| Some(entry.target_id.as_str()) == target);
+        }
+    }
+
+    pub(crate) fn clear_guide_source(&self) {
+        let mut session = self.guide_session();
+        session.clear(None);
+        self.nav_hud.set_guide_override(None);
+    }
+
+    pub(crate) fn native_guide_selected(&self, pin_id: &str) -> bool {
+        self.guide_session()
+            .cycle
+            .as_ref()
+            .is_none_or(|(id, cycle)| id != pin_id || cycle.native == cycle.current)
+    }
+
+    pub(crate) fn store_guide_candidates(&self, payload: &Value) -> Value {
+        let ignored = |reason| json!({"ok": true, "stored": 0, "ignored": reason});
+        if !self.engine_active.load(Ordering::Acquire) {
+            return ignored("engine_inactive");
+        }
+        let provider = payload["provider_id"].as_str().unwrap_or_default();
+        let source = match provider {
+            "appsample" => GuideSource::AppSample,
+            "kongying" => GuideSource::Kongying,
+            _ => return ignored("unsupported_provider"),
+        };
+        let Some(target_id) = payload["target_id"].as_str() else {
+            return ignored("target_mismatch");
+        };
+        let map_id = payload["map_id"]
+            .as_i64()
+            .and_then(|id| i32::try_from(id).ok());
+        let resolver = self.floor_resolver();
+        let pins = if let Some(map_id) = map_id {
+            payload["pins"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(12)
+                .filter_map(|raw| {
+                    let mut pin = normalize_raw_nav_pin(raw, map_id, Some(&resolver))?;
+                    if pin.map_id != map_id
+                        || !pin
+                            .id
+                            .strip_prefix(source.prefix())
+                            .is_some_and(|id| !id.is_empty())
+                    {
+                        return None;
+                    }
+                    if !gh_net::pin_guide::is_allowed_provider_image_url(&pin.image_url) {
+                        pin.image_url.clear();
+                    }
+                    pin.description = gh_net::pin_guide::clean_guide_text(&pin.description);
+                    Some(pin)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        // Always acquire navigation before the session when both are needed.
+        let nav = self
+            .nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(target) = nav.current_target_peek().filter(|pin| pin.id == target_id) else {
+            return ignored("target_mismatch");
+        };
+        if GuideSource::of_pin_id(&target.id) == Some(source) {
+            return ignored("provider_same_as_target");
+        }
+        if map_id != Some(target.map_id) {
+            return ignored("target_mismatch");
+        }
+        let mut session = self.guide_session();
+        if !self.engine_active.load(Ordering::Acquire) {
+            return ignored("engine_inactive");
+        }
+        let stored = pins.len();
+        session.candidates.insert(
+            source,
+            Candidates {
+                target_id: target_id.to_owned(),
+                map_id: target.map_id,
+                pins: Arc::new(pins),
+                received_at: Instant::now(),
+            },
+        );
+        json!({"ok": true, "stored": stored, "provider": provider})
+    }
+
+    pub fn handle_nav_guide_source_hotkey(self: &Arc<Self>) {
+        if !self.engine_active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut nav = self
+            .nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(target) = nav.current_target().cloned() else {
+            self.nav_flash("hud.flash.no_target", HudPalette::Warning, 2.6, &[]);
+            return;
+        };
+        let Some(native) = GuideSource::of_pin_id(&target.id) else {
+            self.nav_flash(
+                "hud.flash.guide_source_none",
+                HudPalette::Warning,
+                2.6,
+                &[("source", guide_source_name(&target.id))],
+            );
+            return;
+        };
+        let mut session = self.guide_session();
+        if !self.engine_active.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.nav_hud.is_guide_open()
+            || session
+                .cycle
+                .as_ref()
+                .is_some_and(|(id, _)| *id != target.id)
+        {
+            // Candidate pushes may precede the very first opening of this target's guide.
+            session.clear(Some(&target.id));
+            self.nav_hud.set_guide_override(None);
+        }
+        if !self.nav_hud.is_guide_open() {
+            self.nav_hud.set_guide_open(true, None);
+        }
+        let avail = session.availability(native, Instant::now());
+        let initial = session.cycle.as_ref().map_or(
+            CycleState {
+                native,
+                current: native,
+            },
+            |(_, cycle)| *cycle,
+        );
+        let (cycle, intent) = cycle_next(initial, &avail);
+        session.cycle = Some((target.id.clone(), cycle));
+        let lookup = match intent {
+            FlashIntent::Switched {
+                source,
+                index,
+                total,
+            } => {
+                session.generation = session.generation.wrapping_add(1);
+                self.reset_guide_suggestion(&target);
+                self.apply_foreign_guide(
+                    &target.id,
+                    source,
+                    session.foreign[source as usize].as_ref(),
+                    index,
+                    total,
+                );
+                None
+            }
+            FlashIntent::Pending { source } => {
+                session.generation = session.generation.wrapping_add(1);
+                self.reset_guide_suggestion(&target);
+                self.nav_hud.set_guide_override(None);
+                self.nav_flash(
+                    "hud.flash.guide_source_pending",
+                    HudPalette::Info,
+                    2.6,
+                    &[("source", source.display())],
+                );
+                let request =
+                    source != GuideSource::HoyoLab && session.candidates(&target, source).is_none();
+                Some((
+                    Lookup {
+                        target,
+                        source,
+                        generation: session.generation,
+                    },
+                    request,
+                ))
+            }
+            FlashIntent::NoneAvailable { tried } | FlashIntent::NoGuide { source: tried } => {
+                self.flash_missing_guide(tried);
+                None
+            }
+        };
+        drop(session);
+        drop(nav);
+        if let Some((lookup, request)) = lookup {
+            if request {
+                self.broadcast_active_target();
+            }
+            let weak = Arc::downgrade(self);
+            std::thread::spawn(move || {
+                if let Some(state) = weak.upgrade() {
+                    let result = state.lookup_guide(&lookup);
+                    state.resolve_guide(lookup, result);
+                }
+            });
+        }
+    }
+
+    fn reset_guide_suggestion(&self, target: &NavPin) {
+        self.nav_hud.set_guide_suggestion(None);
+        if GuideSource::of_pin_id(&target.id) == Some(GuideSource::AppSample) {
+            self.guide_fetcher.reset_community_position(&target.id);
+        }
+    }
+
+    fn flash_missing_guide(&self, source: GuideSource) {
+        self.nav_flash(
+            "hud.flash.guide_source_none",
+            HudPalette::Warning,
+            2.6,
+            &[("source", source.display())],
+        );
+    }
+
+    fn apply_foreign_guide(
+        &self,
+        target_id: &str,
+        source: GuideSource,
+        guide: Option<&PinGuide>,
+        index: usize,
+        total: usize,
+    ) {
+        self.nav_hud
+            .set_guide_override(guide.map(|guide| GuideOverride {
+                target_id: target_id.to_owned(),
+                source,
+                description: guide.description.clone(),
+                image_url: guide.image_url.clone(),
+                index,
+                total,
+            }));
+        self.nav_flash(
+            "hud.flash.guide_source",
+            HudPalette::Info,
+            2.6,
+            &[
+                ("source", source.display()),
+                ("index", &index.to_string()),
+                ("total", &total.to_string()),
+            ],
+        );
+    }
+
+    fn lookup_guide(&self, lookup: &Lookup) -> Found {
+        let target = &lookup.target;
+        let source = lookup.source;
+        let pins = if source == GuideSource::HoyoLab {
+            let Some(pins) = self.hoyolab_guide_points(target.map_id) else {
+                return if self.guide_fetcher.is_offline() {
+                    Found::Offline
+                } else {
+                    Found::Missing
+                };
+            };
+            pins
+        } else {
+            let deadline = Instant::now() + CANDIDATE_WAIT;
+            loop {
+                {
+                    let session = self.guide_session();
+                    if !lookup.is_current(&session) {
+                        return Found::Missing;
+                    }
+                    if let Some(pins) = session.candidates(target, source) {
+                        break pins;
+                    }
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Found::Missing;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+        };
+        let registry = CategoryRegistry::embedded();
+        let counterpart = find_counterpart(target, &pins, registry, MatchOptions::default());
+        let Some(counterpart) = counterpart else {
+            return Found::Missing;
+        };
+        if !lookup.is_current(&self.guide_session()) {
+            return Found::Missing;
+        }
+        let guide = if source == GuideSource::HoyoLab {
+            if !PinGuideFetcher::is_fetchable_id(&counterpart.id) {
+                return Found::Missing;
+            }
+            if let Some(guide) = self.guide_fetcher.get_cached(&counterpart.id, None) {
+                guide
+            } else if self.guide_fetcher.is_offline() {
+                return Found::Offline;
+            } else {
+                // Already on a dedicated worker. Do not displace or get displaced by the
+                // native HUD fetcher's single pending job slot.
+                self.guide_fetcher
+                    .fetch_sync(&counterpart.id, target.map_id, None)
+            }
+        } else {
+            let Some(pin) = pins.iter().find(|pin| pin.id == counterpart.id) else {
+                return Found::Missing;
+            };
+            self.guide_fetcher
+                .load_inline_override(&pin.id, &pin.description, &pin.image_url)
+        };
+        if guide.ok && (!guide.description.is_empty() || guide.image_bytes.is_some()) {
+            Found::Guide(guide)
+        } else {
+            Found::Missing
+        }
+    }
+
+    fn hoyolab_guide_points(&self, map_id: i32) -> Option<Arc<Vec<NavPin>>> {
+        if let Some(pins) = self.guide_session().hoyo_pts.get(&map_id).cloned() {
+            return Some(pins);
+        }
+        let points =
+            load_cached_hoyolab_points(&self.paths.cache_dir, i64::from(map_id)).or_else(|| {
+                if self.guide_fetcher.is_offline() {
+                    return None;
+                }
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()?
+                    .block_on(async {
+                        tokio::time::timeout(
+                            Duration::from_secs(10),
+                            refresh_hoyolab_points(&self.paths.cache_dir, i64::from(map_id)),
+                        )
+                        .await
+                        .ok()?
+                        .ok()
+                    })
+            })?;
+        if points.is_empty() {
+            return None;
+        }
+        let pins = Arc::new(
+            points
+                .iter()
+                .map(|p| hoyolab_point_to_pin(p, map_id))
+                .collect(),
+        );
+        Some(
+            self.guide_session()
+                .hoyo_pts
+                .entry(map_id)
+                .or_insert(pins)
+                .clone(),
+        )
+    }
+
+    fn resolve_guide(&self, lookup: Lookup, result: Found) {
+        if let Found::Guide(guide) = &result
+            && let Some(bytes) = &guide.image_bytes
+        {
+            self.nav_hud.put_guide_image(&guide.image_url, bytes);
+        }
+        let nav = self
+            .nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut session = self.guide_session();
+        if !lookup.is_current(&session)
+            || !self.engine_active.load(Ordering::Acquire)
+            || !self.nav_hud.is_guide_open()
+            || !nav
+                .current_target_peek()
+                .is_some_and(|pin| pin.id == lookup.target.id && pin.map_id == lookup.target.map_id)
+        {
+            return;
+        }
+        let Some((_, cycle)) = session.cycle.as_mut() else {
+            return;
+        };
+        let (next, _) = cycle_resolved(*cycle, lookup.source, matches!(result, Found::Guide(_)));
+        *cycle = next;
+        match result {
+            Found::Guide(guide) => {
+                let (index, total) = badge_position(
+                    next.native,
+                    lookup.source,
+                    &session.availability(next.native, Instant::now()),
+                );
+                self.apply_foreign_guide(
+                    &lookup.target.id,
+                    lookup.source,
+                    Some(&guide),
+                    index,
+                    total,
+                );
+                session.foreign[lookup.source as usize] = Some(guide);
+            }
+            Found::Missing => {
+                session.misses[lookup.source as usize] = Some(Instant::now());
+                self.flash_missing_guide(lookup.source);
+            }
+            Found::Offline => self.nav_flash(
+                "hud.flash.guide_source_offline",
+                HudPalette::Warning,
+                2.6,
+                &[("source", lookup.source.display())],
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{dispatch_hotkey_action, make_test_state_with_guide_fetcher};
+    use gh_net::pin_guide::PinGuideConfig;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn guide_source_worker_uses_disk_points_and_reuses_the_matched_guide() {
+        let root = std::env::temp_dir().join(format!("gh_guide_worker_{}", std::process::id()));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(move |url| {
+                assert!(url.contains("point_id=4321"));
+                if url.contains("lang=en-us") {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(json!({"retcode":0, "data":{"info":{"content":"HoYoLAB hint"}}}))
+            })),
+            ..Default::default()
+        });
+        let state = make_test_state_with_guide_fetcher(&root, fetcher);
+        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_pts_map2_v1.json"),
+            r#"{"data":{"label_list":[{"id":99999,"name":"Cache test chest"}],"point_list":[{"id":4321,"label_id":99999,"x_pos":200.0,"y_pos":100.0}]}}"#,
+        ).unwrap();
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(
+                vec![NavPin {
+                    id: "kongying:9".into(),
+                    description: "Native hint".into(),
+                    category: "Cache test chest".into(),
+                    map_id: 2,
+                    lat: 100.0,
+                    lng: 200.0,
+                    ..Default::default()
+                }],
+                true,
+                None,
+            );
+            nav.compute_guidance(100.0, 200.5, None, 2, None, false, "TRACKING", "");
+        }
+        assert_eq!(
+            state.store_guide_candidates(&json!({
+                "provider_id":"kongying", "target_id":"kongying:9", "map_id":2, "pins":[]
+            }))["ignored"],
+            "provider_same_as_target"
+        );
+
+        let await_flash = |expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while state.nav_hud.flash_text().as_deref() != Some(expected) {
+                assert!(
+                    Instant::now() < deadline,
+                    "expected {expected:?}; got {:?}",
+                    state.nav_hud.flash_text()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        dispatch_hotkey_action(&state, "nav_guide_source");
+        await_flash("Guide source: HoYoLAB (1/3)");
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        state.store_guide_candidates(&json!({
+            "provider_id":"appsample", "target_id":"kongying:9", "map_id":2, "pins":[]
+        }));
+        dispatch_hotkey_action(&state, "nav_guide_source");
+        await_flash("No guide on AppSample for this pin");
+        dispatch_hotkey_action(&state, "nav_guide_source");
+        await_flash("Guide source: HoYoLAB (1/2)");
+        dispatch_hotkey_action(&state, "nav_guide_source");
+        await_flash("Guide source: Kongying (2/2)");
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            state.build_active_target_payload()["description"],
+            "Native hint"
+        );
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

@@ -1692,6 +1692,16 @@ impl NavHudImageCache {
 pub type LabelResolver = Arc<dyn Fn(i32, Option<i32>, &str) -> Option<String> + Send + Sync>;
 
 #[derive(Debug, Clone)]
+pub struct GuideOverride {
+    pub target_id: String,
+    pub source: gh_core::guide_xref::GuideSource,
+    pub description: String,
+    pub image_url: String,
+    pub index: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct NavRenderOptions<'a> {
     pub delta_deg: Option<f64>,
     pub lang: Option<&'a str>,
@@ -1710,6 +1720,7 @@ pub struct NavRenderOptions<'a> {
     pub guide_frame_index: usize,
     /// `(index, total)` of the community guide suggestion shown for the target, if any.
     pub guide_suggestion: Option<(usize, usize)>,
+    pub guide_override: Option<&'a GuideOverride>,
     /// Display name of the "next guide suggestion" hotkey.
     pub guide_next_hotkey_label: &'a str,
     pub flash_text: &'a str,
@@ -1737,6 +1748,7 @@ impl Default for NavRenderOptions<'_> {
             guide_status: "",
             guide_frame_index: 0,
             guide_suggestion: None,
+            guide_override: None,
             guide_next_hotkey_label: "",
             flash_text: "",
             flash_kind: HudPalette::Info,
@@ -3470,7 +3482,32 @@ impl NavHudRenderer {
         let mut palette = resolved.palette;
         let mut expanded = resolved.expanded;
         let dist_int = resolved.dist_int;
-        let spot_desc = resolved.description;
+        let target = guidance.target.as_ref();
+        let has_target =
+            target.is_some() && !matches!(guidance.state, NavState::Lost | NavState::Idle);
+        let show_guide = opts.guide_open && has_target;
+        let show_spot = guidance.show_spot_card && target.is_some() && !show_guide;
+        let guide_override = opts
+            .guide_override
+            .filter(|guide| show_guide && target.is_some_and(|pin| pin.id == guide.target_id));
+        let guide_image_url = guide_override.map_or_else(
+            || target.map_or("", |pin| pin.image_url.as_str()),
+            |guide| guide.image_url.as_str(),
+        );
+        let spot_desc =
+            guide_override.map_or(resolved.description, |guide| guide.description.clone());
+        if let Some(guide) = guide_override {
+            let badge = t_lang(
+                "hud.guide.source_badge",
+                Some(&eff_lang),
+                &[
+                    ("source", guide.source.display()),
+                    ("index", &guide.index.to_string()),
+                    ("total", &guide.total.to_string()),
+                ],
+            );
+            title_text = format!("{badge} • {title_text}");
+        }
 
         if !opts.flash_text.is_empty() {
             subtitle_text = opts.flash_text.to_owned();
@@ -3489,12 +3526,6 @@ impl NavHudRenderer {
                 title_text = t_lang("hud.edit.title", Some(&eff_lang), &[]);
             }
         }
-
-        let target = guidance.target.as_ref();
-        let has_target =
-            target.is_some() && !matches!(guidance.state, NavState::Lost | NavState::Idle);
-        let show_guide = opts.guide_open && has_target;
-        let show_spot = guidance.show_spot_card && target.is_some() && !show_guide;
 
         let mut spot_thumb: Option<Arc<Pixmap>> = None;
         let mut guide_media: Option<GuideMedia> = None;
@@ -3518,12 +3549,12 @@ impl NavHudRenderer {
                     spot_thumb = Some(pm);
                     thumb_token = Some((false, gen_id));
                 }
-            } else if show_guide && !t.image_url.is_empty() {
+            } else if show_guide && !guide_image_url.is_empty() {
                 let mut cache = self
                     .image_cache
                     .lock()
                     .expect("nav hud image cache lock poisoned");
-                if let Some((media, gen_id)) = cache.get_guide(&t.image_url) {
+                if let Some((media, gen_id)) = cache.get_guide(guide_image_url) {
                     guide_media = Some(media);
                     thumb_token = Some((true, gen_id));
                 }
@@ -3534,9 +3565,21 @@ impl NavHudRenderer {
         let mut guide_footer = String::new();
         let eff_guide_zoomed = show_guide && opts.guide_zoomed;
         if show_guide && let Some(t) = target {
-            if t.description.is_empty() && guide_media.is_none() {
-                let source = [("source", guide_source_name(&t.id))];
-                if opts.guide_status == "error" {
+            if guide_override.map_or(t.description.is_empty(), |guide| {
+                guide.description.is_empty()
+            }) && guide_media.is_none()
+            {
+                let source = [(
+                    "source",
+                    guide_override
+                        .map_or_else(|| guide_source_name(&t.id), |guide| guide.source.display()),
+                )];
+                let status = if guide_override.is_some() {
+                    "error"
+                } else {
+                    opts.guide_status
+                };
+                if status == "error" {
                     guide_placeholder = t_lang("hud.guide.image_failed", Some(&eff_lang), &source);
                 } else if opts.guide_status == "loading"
                     || (!t.image_url.is_empty() && opts.guide_status.is_empty())
@@ -3564,7 +3607,8 @@ impl NavHudRenderer {
             }
             // Several community suggestions: say which one this is and how to see the next.
             // It goes first because the footer is cut to one line.
-            if let Some((index, total)) = opts.guide_suggestion
+            if guide_override.is_none()
+                && let Some((index, total)) = opts.guide_suggestion
                 && total > 1
                 && !opts.guide_next_hotkey_label.is_empty()
             {
@@ -4020,6 +4064,7 @@ struct NavHudShared {
     guide_status: String,
     /// `(pin_id, index, total)` of the community guide suggestion currently shown.
     guide_suggestion: Option<(String, usize, usize)>,
+    guide_override: Option<Arc<GuideOverride>>,
     guide_next_hotkey_label: String,
     flash: Option<FlashState>,
     edit_mode: bool,
@@ -4049,6 +4094,7 @@ struct NavTickSnapshot {
     flash: Option<FlashState>,
     guide_status: String,
     guide_suggestion_raw: Option<(String, usize, usize)>,
+    guide_override: Option<Arc<GuideOverride>>,
     guide_next_label: String,
 }
 
@@ -4247,6 +4293,7 @@ impl NavHandler {
                         flash: g.flash.clone(),
                         guide_status: g.guide_status.clone(),
                         guide_suggestion_raw: g.guide_suggestion.clone(),
+                        guide_override: g.guide_override.clone(),
                         guide_next_label: g.guide_next_hotkey_label.clone(),
                     });
                     self.snapshot = Some(Arc::clone(&fresh));
@@ -4428,7 +4475,11 @@ impl NavHandler {
             max_guide_h: Some(max_guide_h),
             guide_status: &snap.guide_status,
             guide_frame_index,
-            guide_suggestion: guide_suggestion_for_target(snap.guide_suggestion_raw.as_ref(), guidance),
+            guide_suggestion: guide_suggestion_for_target(
+                snap.guide_suggestion_raw.as_ref(),
+                guidance,
+            ),
+            guide_override: snap.guide_override.as_deref(),
             guide_next_hotkey_label: &snap.guide_next_label,
             flash_text: flash.map(|f| f.text.as_str()).unwrap_or(""),
             flash_kind: flash.map(|f| f.kind).unwrap_or(HudPalette::Info),
@@ -4653,6 +4704,7 @@ impl NavMiniHud {
             guide_zoom_mode: config.guide_zoom_mode,
             guide_status: String::new(),
             guide_suggestion: None,
+            guide_override: None,
             guide_next_hotkey_label: String::new(),
             flash: None,
             edit_mode: false,
@@ -5112,12 +5164,22 @@ impl NavMiniHud {
         let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
     }
 
+    /// Shows a foreign guide without changing the target pin or its native guide.
+    pub fn set_guide_override(&self, guide: Option<GuideOverride>) {
+        let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+        g.guide_override = guide.filter(|_| g.guide_open).map(Arc::new);
+        g.state_version += 1;
+        drop(g);
+        let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+    }
+
     pub fn set_guide_open(&self, opened: bool, zoomed: Option<bool>) -> bool {
         let res = {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
             g.guide_open = opened;
             if !g.guide_open {
                 g.guide_zoomed = false;
+                g.guide_override = None;
             } else if let Some(z) = zoomed {
                 g.guide_zoomed = z;
             } else if g.guide_zoom_mode == GuideZoomMode::Large {
@@ -5161,6 +5223,9 @@ impl NavMiniHud {
                     g.guide_open = !g.guide_open;
                     g.guide_zoomed = false;
                 }
+            }
+            if !g.guide_open {
+                g.guide_override = None;
             }
             g.state_version += 1;
             g.force_invalidate = true;
@@ -5252,6 +5317,14 @@ impl NavMiniHud {
         };
         {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            if g.guide_override.as_ref().is_some_and(|guide| {
+                guidance
+                    .target
+                    .as_ref()
+                    .is_none_or(|pin| pin.id != guide.target_id)
+            }) {
+                g.guide_override = None;
+            }
             g.guidance = Some(guidance);
             if let Some(wr) = window_rect {
                 g.window_rect = Some(wr);
@@ -7323,6 +7396,55 @@ mod tests {
         assert_eq!(plain, single, "a single guide needs no position hint");
         assert_ne!(plain, second, "several suggestions show the position hint");
         assert_ne!(second, third, "the hint follows the shown suggestion");
+    }
+
+    #[test]
+    fn guide_override_renders_only_for_its_open_target() {
+        let guidance = NavGuidance {
+            state: NavState::Tracking,
+            target: Some(NavPin {
+                id: "101".into(),
+                name: "Pin".into(),
+                description: "Native guide".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut renderer = NavHudRenderer::new();
+        let mut draw = |open, guide| {
+            renderer
+                .render(
+                    &guidance,
+                    &NavRenderOptions {
+                        guide_open: open,
+                        guide_override: guide,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .data()
+                .to_vec()
+        };
+        let guide = GuideOverride {
+            target_id: "101".into(),
+            source: gh_core::guide_xref::GuideSource::AppSample,
+            description: "Foreign guide".into(),
+            image_url: String::new(),
+            index: 2,
+            total: 3,
+        };
+        let native = draw(true, None);
+        assert_ne!(native, draw(true, Some(&guide)));
+        assert_eq!(draw(false, None), draw(false, Some(&guide)));
+        let other = GuideOverride {
+            target_id: "102".into(),
+            ..guide.clone()
+        };
+        assert_eq!(native, draw(true, Some(&other)));
+        assert_eq!(
+            guidance.target.as_ref().unwrap().description,
+            "Native guide"
+        );
     }
 
     #[test]

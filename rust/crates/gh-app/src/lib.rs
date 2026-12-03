@@ -10,6 +10,8 @@ pub mod callbacks;
 pub mod capture_backend;
 pub mod config_watcher;
 pub mod diagnostics;
+#[doc(hidden)]
+pub mod guide_source;
 pub mod log_buffer;
 pub mod minimap_recorder;
 pub mod mmap_guide;

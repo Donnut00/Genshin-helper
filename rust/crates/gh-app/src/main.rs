@@ -579,6 +579,7 @@ async fn main() {
         steam_controller: Some(Arc::clone(&steam_controller)),
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher,
+        guide_source: Default::default(),
         label_catalog,
         maps_db: Arc::clone(&maps_db),
         affine_registry: PerMapAffineRegistry::new(),

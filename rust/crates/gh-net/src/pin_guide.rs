@@ -846,6 +846,53 @@ impl PinGuideFetcher {
         true
     }
 
+    /// Shows the first community suggestion again after a guide-source switch.
+    pub fn reset_community_position(&self, pin_id: &str) {
+        let key = (self.active_lang_tag(None).to_owned(), pin_id.to_owned());
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(thread) = st.community_threads.get_mut(&key) {
+            thread.index = 0;
+        }
+    }
+
+    /// Loads a provider image through the normal allowlist on a dedicated override worker.
+    pub fn load_inline_override(
+        &self,
+        pin_id: &str,
+        description: &str,
+        image_url: &str,
+    ) -> PinGuide {
+        let lang = self.active_lang_tag(None);
+        let description = text_for_hud_lang(&clean_guide_text(description), lang);
+        if is_allowed_provider_image_url(image_url) {
+            if let Some(mut cached) = self.get_cached(pin_id, None)
+                && cached.image_url == image_url
+                && cached.image_bytes.is_some()
+            {
+                cached.description = description;
+                return cached;
+            }
+            if !self.is_offline() {
+                return fetch_inline_image_inner(
+                    &self.inner,
+                    pin_id,
+                    &description,
+                    image_url,
+                    lang,
+                );
+            }
+        }
+        PinGuide {
+            pin_id: pin_id.to_owned(),
+            description,
+            image_url: String::new(),
+            image_bytes: None,
+            ok: true,
+            lang: lang.to_owned(),
+            suggestion: None,
+        }
+    }
+
     pub fn stop(&self) {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.stopped = true;

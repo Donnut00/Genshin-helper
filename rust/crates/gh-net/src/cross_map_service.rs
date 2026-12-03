@@ -75,6 +75,24 @@ fn file_is_fresh(path: &Path, ttl_secs: u64) -> bool {
 // HoYoLAB Public Static Point/Tree Cache
 // ---------------------------------------------------------------------------
 
+/// Reads the existing point and label caches even when they are past the importer's TTL.
+pub fn load_cached_hoyolab_points(cache_dir: &Path, map_id: i64) -> Option<Vec<HoyolabPointLite>> {
+    let read = |kind| {
+        let path = cache_dir.join(format!("crossmap_hoyo_{kind}_map{map_id}_v1.json"));
+        serde_json::from_slice::<Value>(&std::fs::read(path).ok()?).ok()
+    };
+    parse_hoyolab_points_lite(&read("pts")?, read("tree").as_ref())
+        .ok()
+        .filter(|points| !points.is_empty())
+}
+
+pub async fn refresh_hoyolab_points(
+    cache_dir: &Path,
+    map_id: i64,
+) -> CoreResult<Vec<HoyolabPointLite>> {
+    fetch_hoyolab_map_points_cached(&build_http_client()?, cache_dir, map_id).await
+}
+
 async fn fetch_hoyolab_map_points_cached(
     client: &Client,
     cache_dir: &Path,

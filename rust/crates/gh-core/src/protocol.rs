@@ -116,6 +116,8 @@ pub struct StatusResponse {
     pub display_name_nav_guide: String,
     pub hotkey_nav_guide_next: String,
     pub display_name_nav_guide_next: String,
+    pub hotkey_nav_guide_source: String,
+    pub display_name_nav_guide_source: String,
     pub hotkey_nav_next: String,
     pub display_name_nav_next: String,
     pub hotkey_nav_prev: String,
@@ -190,6 +192,8 @@ impl StatusResponse {
             display_name_nav_guide: format_hotkey_display_name(&cfg.hotkey_nav_guide),
             hotkey_nav_guide_next: cfg.hotkey_nav_guide_next.clone(),
             display_name_nav_guide_next: format_hotkey_display_name(&cfg.hotkey_nav_guide_next),
+            hotkey_nav_guide_source: cfg.hotkey_nav_guide_source.clone(),
+            display_name_nav_guide_source: format_hotkey_display_name(&cfg.hotkey_nav_guide_source),
             hotkey_nav_next: cfg.hotkey_nav_next.clone(),
             display_name_nav_next: format_hotkey_display_name(&cfg.hotkey_nav_next),
             hotkey_nav_prev: cfg.hotkey_nav_prev.clone(),
@@ -384,7 +388,9 @@ mod tests {
         let status = StatusResponse::default();
         let val = serde_json::to_value(&status).expect("serialize StatusResponse");
         let obj = val.as_object().expect("json object");
-        assert_eq!(obj.len(), 60);
+        assert_eq!(obj.len(), 62);
+        assert_eq!(obj["hotkey_nav_guide_source"], "alt+k");
+        assert_eq!(obj["display_name_nav_guide_source"], "Alt + K");
         assert_eq!(obj["hotkey_nav_guide_next"], "alt+n");
         assert_eq!(obj["display_name_nav_guide_next"], "Alt + N");
         assert_eq!(obj["radar_enabled"], false);

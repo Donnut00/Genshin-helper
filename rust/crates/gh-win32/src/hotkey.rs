@@ -28,8 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub type HotkeyCallback = Arc<dyn Fn() + Send + Sync>;
 pub type ShouldSuppressFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// Canonical 9 `AppConfig` hotkey action names in registration order.
-pub const HOTKEY_ACTION_NAMES: [&str; 9] = [
+/// AppConfig actions exercised by the Win32 registration smoke test.
+pub const HOTKEY_ACTION_NAMES: [&str; 10] = [
     "sync",
     "debug",
     "switch",
@@ -39,6 +39,7 @@ pub const HOTKEY_ACTION_NAMES: [&str; 9] = [
     "nav_next",
     "nav_layout",
     "nav_toggle",
+    "nav_guide_source",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1600,18 +1601,19 @@ mod tests {
     }
 
     #[test]
-    fn all_9_action_bindings_register_cleanly() {
+    fn all_sample_action_bindings_register_cleanly() {
         let mgr = UnifiedHotkeyManager::with_os_hooks(true, None, true);
         let defaults = [
             ("sync", "alt+f11", true),
             ("debug", "alt+f12", true),
             ("switch", "alt+q", false),
-            ("nav_mark", "alt+k", true),
+            ("nav_mark", "alt+f", true),
             ("nav_undo", "alt+shift+k", true),
             ("nav_guide", "alt+h", true),
             ("nav_next", "alt+n", true),
             ("nav_layout", "alt+shift+h", true),
             ("nav_toggle", "alt+x", true),
+            ("nav_guide_source", "alt+k", true),
         ];
         for (idx, &(name, hk, enabled)) in defaults.iter().enumerate() {
             assert_eq!(name, HOTKEY_ACTION_NAMES[idx]);

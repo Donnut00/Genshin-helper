@@ -26,6 +26,7 @@ CONFIG_26_KEYS = (
     "hotkey_nav_mark",
     "hotkey_nav_undo",
     "hotkey_nav_guide",
+    "hotkey_nav_guide_source",
     "hotkey_nav_next",
     "hotkey_nav_layout",
     "hotkey_nav_toggle",

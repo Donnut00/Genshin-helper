@@ -17,7 +17,7 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::any;
+use axum::routing::{any, post};
 use axum::Router;
 use gh_core::atomic_io::{write_json_atomic, write_str_atomic};
 use gh_core::config::{AppConfig, VALID_MMAP_OVERLAY_MODES};
@@ -63,7 +63,7 @@ pub const TAB_VISIBLE_TTL_SECS: f64 = 20.0;
 /// Upper bound on tracked tab ids (oldest entries are pruned first).
 pub const TAB_VISIBILITY_MAXLEN: usize = 16;
 
-pub const HOTKEY_ACTIONS: [&str; 14] = [
+pub const HOTKEY_ACTIONS: [&str; 15] = [
     "sync",
     "debug",
     "switch",
@@ -71,6 +71,7 @@ pub const HOTKEY_ACTIONS: [&str; 14] = [
     "nav_undo",
     "nav_guide",
     "nav_guide_next",
+    "nav_guide_source",
     "nav_next",
     "nav_prev",
     "nav_reset",
@@ -1273,6 +1274,7 @@ fn build_router(inner: Arc<SyncInner>) -> Router {
         .route("/set_radar", any(handle_set_radar))
         .route("/set_audio", any(handle_set_audio))
         .route("/nearby_pins", any(handle_nearby_pins))
+        .route("/guide_candidates", post(handle_guide_candidates))
         .route("/nav_command", any(handle_nav_command))
         .route("/route", any(handle_route))
         .route("/plan_tsp_route", any(handle_plan_tsp_route))
@@ -1922,6 +1924,7 @@ fn apply_standalone_hotkey(cfg: &mut AppConfig, action: &str, new_key: &str) -> 
         "nav_undo" => cfg.hotkey_nav_undo = norm.clone(),
         "nav_guide" => cfg.hotkey_nav_guide = norm.clone(),
         "nav_guide_next" => cfg.hotkey_nav_guide_next = norm.clone(),
+        "nav_guide_source" => cfg.hotkey_nav_guide_source = norm.clone(),
         "nav_next" => cfg.hotkey_nav_next = norm.clone(),
         "nav_prev" => cfg.hotkey_nav_prev = norm.clone(),
         "nav_reset" => cfg.hotkey_nav_reset = norm.clone(),
@@ -3090,6 +3093,51 @@ async fn handle_set_audio(
             "audio_volume": audio_volume,
         }),
     )
+}
+
+async fn handle_guide_candidates(State(inner): State<Arc<SyncInner>>, body: Bytes) -> Response {
+    mark_client_poll(&inner);
+    let too_large = || json_response(StatusCode::PAYLOAD_TOO_LARGE, &json!({"ok": false}));
+    if body.len() > 64 * 1024 {
+        return too_large();
+    }
+    let req = parse_lenient_json_map(&body);
+    if req
+        .get("pins")
+        .and_then(Value::as_array)
+        .is_some_and(|pins| pins.len() > 12)
+    {
+        return too_large();
+    }
+    let ignored = |reason| {
+        json_response(
+            StatusCode::OK,
+            &json!({"ok": true, "stored": 0, "ignored": reason}),
+        )
+    };
+    if !inner.engine_active.load(Ordering::Acquire) {
+        return ignored("engine_inactive");
+    }
+    if !matches!(
+        req.get("provider_id").and_then(Value::as_str),
+        Some("appsample" | "kongying")
+    ) {
+        return ignored("unsupported_provider");
+    }
+    let callback = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+    let Some(callback) = callback else {
+        return ignored("target_mismatch");
+    };
+    match tokio::task::spawn_blocking(move || callback.on_guide_candidates(&Value::Object(req)))
+        .await
+    {
+        Ok(Ok(reply)) => json_response(StatusCode::OK, &reply),
+        _ => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({"ok": false})),
+    }
 }
 
 async fn handle_nearby_pins(
@@ -4657,12 +4705,49 @@ mod tests {
             assert_eq!(j, json!({"ok": false, "error": "Forbidden"}));
         }
 
-        // 4. /status returns all 60 keys (Radar, nav_unlock, nav_guide_next, nav_prev/nav_reset)
-        let r_st = cli.get(format!("{base}/status")).send().await.expect("status");
+        let candidates_url = format!("{base}/guide_candidates");
+        for size in [65_536, 65_537, 66_000] {
+            let response = cli
+                .post(&candidates_url)
+                .body(" ".repeat(size))
+                .send()
+                .await
+                .unwrap();
+            if size > 65_536 {
+                assert_eq!(response.status(), 413);
+                assert_eq!(
+                    response.json::<Value>().await.unwrap(),
+                    json!({"ok": false})
+                );
+            } else {
+                assert_eq!(response.status(), 200);
+            }
+        }
+        for count in 0..=24 {
+            let response = cli
+                .post(&candidates_url)
+                .json(&json!({"pins": vec![Value::Null; count]}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status().as_u16(),
+                if count > 12 { 413 } else { 200 }
+            );
+        }
+
+        // /status returns all 62 protocol keys, including the guide-source hotkey.
+        let r_st = cli
+            .get(format!("{base}/status"))
+            .send()
+            .await
+            .expect("status");
         assert_eq!(r_st.status(), 200);
         assert_cors_pna(r_st.headers());
         let st_json: Value = r_st.json().await.expect("status json");
-        assert_eq!(st_json.as_object().expect("obj").len(), 60);
+        assert_eq!(st_json.as_object().expect("obj").len(), 62);
+        assert_eq!(st_json["hotkey_nav_guide_source"], "alt+k");
+        assert_eq!(st_json["display_name_nav_guide_source"], "Alt + K");
         assert_eq!(st_json["hotkey_nav_guide_next"], "alt+n");
         assert_eq!(st_json["version"], "5.8.6");
         assert_eq!(st_json["script_version"], "v5.8.6");

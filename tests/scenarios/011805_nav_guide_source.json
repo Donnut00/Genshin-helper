@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "name": "nav_guide_source",
+  "session": "sess_20261127_011805",
+  "description": "Guide source opens the compact guide card during offline replay; Alt+H can still zoom and close it.",
+  "inputs": [
+    {"frame": 6, "hotkey": "nav_guide_source"},
+    {"frame": 10, "hotkey": "nav_guide"},
+    {"frame": 14, "hotkey": "nav_guide"}
+  ],
+  "expect": [
+    {"frame": 4, "ui": {"guide_open": false, "guide_zoomed": false}},
+    {"frame": 6, "ui": {"guide_open": true, "guide_zoomed": false}},
+    {"frame": 10, "ui": {"guide_open": true, "guide_zoomed": true}},
+    {"frame": 14, "ui": {"guide_open": false, "guide_zoomed": false}}
+  ]
+}

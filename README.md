@@ -6,7 +6,8 @@
     <a href="https://github.com/Donnut00/Genshin-helper/releases"><img src="https://img.shields.io/github/v/release/Donnut00/Genshin-helper?style=flat-square" alt="Latest release"></a>
     <a href="https://github.com/Donnut00/Genshin-helper/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Donnut00/Genshin-helper/ci.yml?branch=main&label=CI&style=flat-square" alt="CI"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Windows 10/11 x64">
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License"></a>
+
   </p>
   <p>
     <img src="docs/media/demo-v57-en.gif" alt="Genshin-Helper v5.8.0 demo: 60 Hz Web Map Sync, M-Map Route Overlay, Live Radar + Guide Card, Mobile LAN Companion, and 100% Passive CV proof" width="800" />
@@ -97,11 +98,20 @@ Shift/Ctrl-free left-hand `Alt` combos — fully customizable in **Extension Pop
 | Action | Default | Purpose |
 | --- | --- | --- |
 | **Mark / Undo HUD Target** | `Alt + F` / `Alt + T` | Marks active target on Desktop App & HoYoLAB Web Map (>25 m asks double-tap) / reverts last mark. |
-| **Guide Card / Next Target** | `Alt + H` / `Alt + E` | Toggles HoYoLAB community tips & screenshot card / cycles to next nearby pin. |
+| **Guide Card / Next Target** | `Alt + H` / `Alt + E` | Toggles the guide card / cycles to the next nearby pin. |
+| **Guide Source / Next Suggestion** | `Alt + K` / `Alt + N` | Cycles guide providers without changing the target / advances suggestions on native AppSample guides. |
 | **Previous Target / Reset Selection** | `Alt + R` / `Alt + F8` | Goes back to the previous nearby pin / drops any manual choice and re-picks the nearest pins from your current position. |
 | **Live Radar / Mini-HUD** | ``Alt + ` `` / `Alt + X` | Toggles 60 fps Floating Live Radar (default OFF) / shows or hides Mini-HUD. |
 | **Edit Layout / Cancel Lock** | `Alt + F7` / `Alt + F6` | Drag/resize Mini-HUD & Radar layout / clears manually locked target. |
 | **Sync Map (`M`) / Switch / Debug** | `Alt + F11` / `Alt + Q` / `Alt + F12` | Sync Map (`M`) & mark nearest (<60 m) / switch Game ↔ Map / privacy-blurred diagnostics. |
+
+For an opt-in Steam Controller R5 double tap, add these settings under `steam_controller` in `%APPDATA%/GenshinHelper/config.json`:
+
+```json
+{"steam_controller":{"r5_double_tap":"nav_guide_source","double_tap_ms":250}}
+```
+
+This delays an R5 single tap by 250 ms so a second press can switch sources instead. The shipped R5 single tap stays immediate.
 
 > **Recording Tip:** Enable **Show HUD in screenshots & video** in Popup Control tab for OBS / `Win+Shift+S` / Share Screen. For NVIDIA `Alt + F9`, also enable **Desktop Capture** in NVIDIA Overlay (`Alt + Z`) → Settings → Privacy Control.
 

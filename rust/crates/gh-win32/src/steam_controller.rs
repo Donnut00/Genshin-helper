@@ -953,6 +953,39 @@ mod tests {
     }
 
     #[test]
+    fn r5_guide_source_double_tap_preserves_single_tap_and_l5() {
+        let mut engine = BackButtonGestureEngine::new(SteamControllerConfig {
+            r5_double_tap: "nav_guide_source".to_owned(),
+            double_tap_ms: 250,
+            ..Default::default()
+        });
+        let idle = BackButtonState::default();
+        let r5 = BackButtonState { r5: true, ..idle };
+        let l5 = BackButtonState { l5: true, ..idle };
+        assert!(engine.update(r5, 100, true).is_empty());
+        assert!(engine.update(idle, 150, true).is_empty());
+        assert_eq!(engine.update(r5, 200, true), vec!["nav_guide_source"]);
+        assert!(engine.poll_timers(600, true).is_empty());
+        assert!(engine.update(idle, 610, true).is_empty());
+        assert!(engine.update(r5, 640, true).is_empty());
+        assert!(engine.update(idle, 690, true).is_empty());
+        assert!(engine.poll_timers(939, true).is_empty());
+        assert_eq!(engine.poll_timers(940, true), vec!["nav_guide"]);
+        assert!(engine.update(l5, 1000, true).is_empty());
+        assert_eq!(engine.update(idle, 1060, true), vec!["nav_mark"]);
+        assert!(engine.update(l5, 1100, true).is_empty());
+        assert_eq!(engine.poll_timers(1450, true), vec!["nav_next"]);
+        assert!(engine.update(idle, 1500, true).is_empty());
+
+        for (buttons, ms) in [(r5, 1600), (idle, 1650), (r5, 1700)] {
+            assert!(engine.update(buttons, ms, false).is_empty());
+        }
+        assert!(engine.poll_timers(2100, true).is_empty());
+        assert!(engine.update(idle, 2150, true).is_empty());
+        assert!(engine.poll_timers(2500, true).is_empty());
+    }
+
+    #[test]
     fn listener_starts_and_stops_cleanly() {
         let cfg = SteamControllerConfig {
             enabled: false,

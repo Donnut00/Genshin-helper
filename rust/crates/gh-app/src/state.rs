@@ -70,6 +70,7 @@ pub const REPLAY_DISPATCHABLE_HOTKEYS: &[&str] = &[
     "nav_next",
     "nav_unlock",
     "nav_guide",
+    "nav_guide_source",
     "nav_layout",
     "nav_toggle",
     "nav_mark",
@@ -133,6 +134,7 @@ pub fn dispatch_hotkey_action(state: &Arc<AppState>, action: &str) {
         "nav_undo" => state.handle_nav_undo_hotkey(),
         "nav_guide" => state.handle_nav_guide_hotkey(),
         "nav_guide_next" => state.handle_nav_guide_next_hotkey(),
+        "nav_guide_source" => state.handle_nav_guide_source_hotkey(),
         "nav_next" => state.handle_nav_next_hotkey(),
         "nav_prev" => state.handle_nav_prev_hotkey(),
         "nav_reset" => state.handle_nav_reset_hotkey(),
@@ -256,6 +258,7 @@ pub fn get_hotkey_field(cfg: &AppConfig, action: &str) -> String {
         "nav_undo" => cfg.hotkey_nav_undo.clone(),
         "nav_guide" => cfg.hotkey_nav_guide.clone(),
         "nav_guide_next" => cfg.hotkey_nav_guide_next.clone(),
+        "nav_guide_source" => cfg.hotkey_nav_guide_source.clone(),
         "nav_next" => cfg.hotkey_nav_next.clone(),
         "nav_prev" => cfg.hotkey_nav_prev.clone(),
         "nav_reset" => cfg.hotkey_nav_reset.clone(),
@@ -283,6 +286,7 @@ pub fn set_hotkey_field(cfg: &mut AppConfig, action: &str, new_hk: &str) -> bool
         "nav_undo" => cfg.hotkey_nav_undo = norm,
         "nav_guide" => cfg.hotkey_nav_guide = norm,
         "nav_guide_next" => cfg.hotkey_nav_guide_next = norm,
+        "nav_guide_source" => cfg.hotkey_nav_guide_source = norm,
         "nav_next" => cfg.hotkey_nav_next = norm,
         "nav_prev" => cfg.hotkey_nav_prev = norm,
         "nav_reset" => cfg.hotkey_nav_reset = norm,
@@ -350,6 +354,7 @@ pub struct AppState {
     pub game_state: Mutex<GameState>,
     pub nav_state_snapshot: Mutex<Option<crate::tracking_loop::NavDiagSnapshot>>,
     pub nav_controller: Mutex<NavigationController>,
+    pub guide_source: Mutex<crate::guide_source::GuideSourceState>,
     pub route_state: Mutex<RouteState>,
     pub nav_mark_confirm: Mutex<NavMarkConfirm>,
     pub tracker: Mutex<Option<(HybridMinimapTracker, f64)>>,
@@ -1510,6 +1515,7 @@ impl AppState {
     }
 
     pub fn ensure_guide(self: &Arc<Self>, pin: Option<&NavPin>) {
+        self.sync_guide_source_target(pin.map(|pin| pin.id.as_str()));
         let Some(pin) = pin else {
             self.nav_hud.set_guide_status("");
             self.nav_hud.set_guide_suggestion(None);
@@ -1613,8 +1619,12 @@ impl AppState {
     pub fn build_active_target_payload(&self) -> Value {
         let lang = get_language();
         let (target_opt, is_locked, snap_dist_m, floor_mismatch) = {
-            let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+            let mut nav = self
+                .nav_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let tgt = nav.current_target().cloned();
+            self.sync_guide_source_target(tgt.as_ref().map(|pin| pin.id.as_str()));
             let locked_id = nav.locked_target_pin().map(|p| p.id.as_str());
             let is_locked = tgt
                 .as_ref()
@@ -1713,6 +1723,7 @@ impl AppState {
             "nav_undo",
             "nav_guide",
             "nav_guide_next",
+            "nav_guide_source",
             "nav_next",
             "nav_prev",
             "nav_reset",
@@ -1730,6 +1741,7 @@ impl AppState {
         if !active {
             self.nav_hud.set_edit_mode(false);
             self.nav_hud.set_guide_open(false, None);
+            self.clear_guide_source();
             self.set_radar_edit_mode(false);
             self.hide_radar();
             self.state_machine
@@ -2490,6 +2502,9 @@ impl AppState {
             return;
         }
         let opened = self.nav_hud.toggle_guide();
+        if !opened {
+            self.clear_guide_source();
+        }
         if opened {
             let cur = self
                 .nav_controller
@@ -2522,6 +2537,19 @@ impl AppState {
         };
         if !self.nav_hud.is_guide_open() {
             self.nav_hud.set_guide_open(true, None);
+        }
+        self.sync_guide_source_target(Some(&pin.id));
+        let native_selected = self.native_guide_selected(&pin.id);
+        let is_appsample = gh_core::guide_xref::GuideSource::of_pin_id(&pin.id)
+            == Some(gh_core::guide_xref::GuideSource::AppSample);
+        if !native_selected || !is_appsample || !self.guide_fetcher.has_community_source(&pin.id) {
+            let key = if native_selected && is_appsample {
+                "hud.flash.guide_no_suggestions"
+            } else {
+                "hud.flash.guide_single"
+            };
+            self.nav_flash(key, HudPalette::Info, 2.2, &[]);
+            return;
         }
         let state_weak = Arc::downgrade(self);
         let result = self.guide_fetcher.next_community_suggestion(
@@ -3303,6 +3331,7 @@ fn make_test_state_full(
         hotkey_mgr: Arc::new(UnifiedHotkeyManager::new(false, None)),
         steam_controller: None,
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
+        guide_source: Default::default(),
         guide_fetcher: custom_guide_fetcher
             .unwrap_or_else(|| PinGuideFetcher::new(Arc::new(get_language))),
         label_catalog: HoYoLABLabelCatalog::new(),
@@ -4555,6 +4584,19 @@ mod tests {
         "moves focus between the real game and browser windows; the focus change is the feedback \
          (toast only when no browser is found), and running it would move the tester's windows",
     )];
+
+    #[test]
+    fn guide_source_dispatch_flashes_when_no_target() {
+        let root =
+            std::env::temp_dir().join(format!("gh_guide_source_empty_{}", std::process::id()));
+        let state = make_test_state_with_capturer(&root, Arc::new(NoPixelsCapturer));
+        dispatch_hotkey_action(&state, "nav_guide_source");
+        let flash = state.nav_hud.flash_text();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.audio.close();
+        assert_eq!(flash, Some(t("hud.flash.no_target", &[])));
+    }
 
     /// Every hotkey the app registers must answer in game, with or without a target pin. A
     /// hotkey that only talks to the web page leaves the player guessing whenever the page is

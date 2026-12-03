@@ -817,6 +817,7 @@ fn build_offline_replay_state(
         steam_controller: None,
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher: PinGuideFetcher::new_offline(Arc::new(get_language)),
+        guide_source: Default::default(),
         label_catalog: offline_catalog,
         maps_db: stack.maps_db,
         affine_registry: PerMapAffineRegistry::new(),
