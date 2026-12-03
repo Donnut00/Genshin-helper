@@ -816,6 +816,204 @@ pub fn lowe_ratio_filter(pairs: &[Vec<DMatch>], ratio: f32) -> Vec<DMatch> {
 mod tests {
     use super::*;
 
+    #[inline]
+    fn l2_sq_128_before(a: &[f32; 128], b: &[f32; 128]) -> f32 {
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        for i in (0..128).step_by(4) {
+            let d0 = a[i] - b[i];
+            let d1 = a[i + 1] - b[i + 1];
+            let d2 = a[i + 2] - b[i + 2];
+            let d3 = a[i + 3] - b[i + 3];
+            s0 += d0 * d0;
+            s1 += d1 * d1;
+            s2 += d2 * d2;
+            s3 += d3 * d3;
+        }
+        (s0 + s1) + (s2 + s3)
+    }
+
+    fn bf_knn_match_l2_before(
+        queries: &[[f32; 128]],
+        train: &[[f32; 128]],
+        k: usize,
+    ) -> Vec<Vec<DMatch>> {
+        if queries.is_empty() || train.is_empty() || k == 0 {
+            return vec![Vec::new(); queries.len()];
+        }
+        queries
+            .par_iter()
+            .enumerate()
+            .map(|(qi, q)| {
+                let mut best: Vec<(f32, usize)> = Vec::with_capacity(k + 1);
+                for (ti, t) in train.iter().enumerate() {
+                    let d2 = l2_sq_128_before(q, t);
+                    if best.len() < k || d2 < best[k - 1].0 {
+                        best.push((d2, ti));
+                        best.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        if best.len() > k {
+                            best.truncate(k);
+                        }
+                    }
+                }
+                best.into_iter()
+                    .map(|(d2, train_idx)| DMatch {
+                        query_idx: qi,
+                        train_idx,
+                        distance: d2.sqrt(),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum MatchData {
+        Random,
+        Planted,
+        Clustered,
+    }
+
+    const MATCH_CASES: [MatchData; 3] =
+        [MatchData::Random, MatchData::Planted, MatchData::Clustered];
+
+    type DescriptorRows = Vec<[f32; 128]>;
+
+    fn match_data(
+        case: MatchData,
+        nq: usize,
+        nt: usize,
+        mut seed: u64,
+    ) -> (DescriptorRows, DescriptorRows) {
+        let mut random = || ((splitmix64(&mut seed) >> 40) as f32) / 16777216.0;
+        let centers: [[f32; 128]; 12] = std::array::from_fn(|_| std::array::from_fn(|_| random()));
+        let normalize = |mut row: [f32; 128]| {
+            let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+            row.iter_mut().for_each(|x| *x /= norm);
+            row
+        };
+        let mut make_row = |i: usize| {
+            normalize(std::array::from_fn(|j| {
+                if matches!(case, MatchData::Clustered) {
+                    centers[i % centers.len()][j] + 0.07 * random()
+                } else {
+                    random()
+                }
+            }))
+        };
+        let queries: Vec<_> = (0..nq).map(&mut make_row).collect();
+        let mut train: Vec<_> = (0..nt).map(&mut make_row).collect();
+        if matches!(case, MatchData::Planted) && nt >= 2 * nq {
+            for (i, q) in queries.iter().enumerate() {
+                for shift in [0, nq] {
+                    train[(i + shift) * nt / (2 * nq)] = normalize(q.map(|x| x + 0.008 * random()));
+                }
+            }
+        }
+        (queries, train)
+    }
+
+    fn assert_match_bits(actual: &[Vec<DMatch>], expected: &[Vec<DMatch>]) {
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            let bits = |m: &DMatch| (m.query_idx, m.train_idx, m.distance.to_bits());
+            assert_eq!(
+                actual.iter().map(bits).collect::<Vec<_>>(),
+                expected.iter().map(bits).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn bf_knn_preserves_descriptor_order_and_distance_bits() {
+        let check = |q: &[[f32; 128]], t: &[[f32; 128]], k| {
+            assert_match_bits(&bf_knn_match_l2(q, t, k), &bf_knn_match_l2_before(q, t, k));
+        };
+        let zeros = [0.0; 128];
+        let ones = [1.0; 128];
+        let neg_ones = [-1.0; 128];
+        let infinity = [f32::INFINITY; 128];
+        let nan = [f32::NAN; 128];
+        let huge = [f32::MAX; 128];
+        for k in [0, 1, 2, 3, 5] {
+            check(&[], &[ones], k);
+            check(&[zeros], &[], k);
+            check(&[zeros], &[ones], k);
+            check(&[zeros], &[ones, neg_ones, neg_ones, ones], k);
+            check(&[zeros], &[ones, zeros, zeros, zeros], k);
+            check(
+                &[zeros, infinity, nan],
+                &[infinity, ones, nan, huge, zeros, neg_ones, zeros],
+                k,
+            );
+            check(&[zeros], &[zeros, zeros, huge, infinity, nan], k);
+        }
+        for seed in [42, 0xab05, 0x7d36_dc38, 0x9cad_66b0] {
+            for case in MATCH_CASES {
+                let (q, t) = match_data(case, 23, 127, seed);
+                check(&q, &t, 2);
+            }
+        }
+    }
+
+    fn time_pair<T, U>(mut new: impl FnMut() -> T, mut old: impl FnMut() -> U) {
+        use std::{hint::black_box, time::Instant};
+        fn time<T>(f: &mut impl FnMut() -> T) -> u128 {
+            let start = Instant::now();
+            black_box(f());
+            start.elapsed().as_nanos()
+        }
+        for _ in 0..2 {
+            black_box(new());
+            black_box(old());
+        }
+        let mut new_times = [0; 9];
+        let mut old_times = [0; 9];
+        for i in 0..new_times.len() {
+            if i % 2 == 0 {
+                new_times[i] = time(&mut new);
+                old_times[i] = time(&mut old);
+            } else {
+                old_times[i] = time(&mut old);
+                new_times[i] = time(&mut new);
+            }
+        }
+        new_times.sort_unstable();
+        old_times.sort_unstable();
+        println!(
+            "production median={} min={} p95={} ns/iter; reference median={} min={} p95={} ns/iter",
+            new_times[4], new_times[0], new_times[8], old_times[4], old_times[0], old_times[8]
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_cv1_bf_knn() {
+        use std::hint::black_box;
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                for case in MATCH_CASES {
+                    let (q, t) = match_data(case, 300, 950, 0x4c0a_e119);
+                    assert_match_bits(
+                        &bf_knn_match_l2(&q, &t, 2),
+                        &bf_knn_match_l2_before(&q, &t, 2),
+                    );
+                    println!("{case:?}, {threads} threads, {} pairs", q.len() * t.len());
+                    time_pair(
+                        || bf_knn_match_l2(black_box(&q), black_box(&t), 2),
+                        || bf_knn_match_l2_before(black_box(&q), black_box(&t), 2),
+                    );
+                }
+            });
+        }
+    }
+
     #[test]
     fn kdtree_recalls_planted_neighbors_and_matches_bf() {
         let mut state = 123456789u64;
