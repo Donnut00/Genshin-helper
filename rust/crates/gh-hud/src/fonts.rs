@@ -3,8 +3,8 @@
 //! Vietnamese UTF-8 shaping (`Shaping::Advanced`), and premultiplied `tiny-skia` rasterization.
 
 use cosmic_text::{
-    Align, Attrs, Buffer, Color, Ellipsize, Family, FontSystem, Metrics, Shaping, Style,
-    SwashCache, SwashContent, Weight, Wrap, fontdb,
+    Align, Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Metrics,
+    Shaping, Style, SwashCache, SwashContent, Weight, Wrap, fontdb,
 };
 use gh_win32::locale::detect_windows_locale_name;
 use std::collections::{HashMap, HashSet};
@@ -157,9 +157,108 @@ pub struct TextMetricsBox {
     pub line_count: usize,
 }
 
+/// Max shaped layouts kept per `HudFonts`; the map is cleared when a miss finds it full.
+const LAYOUT_CACHE_CAP: usize = 256;
+
+/// Everything that influences shaping/layout of a `Buffer` (the draw colour does not: it is
+/// only stored in the glyph attrs and rasterization takes its colour from the call).
+/// The font set is fixed after `HudFonts::new`, so no font generation is needed.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LayoutKey {
+    text: String,
+    family: &'static str,
+    weight: u8,
+    size_bits: u32,
+    line_height_bits: u32,
+    max_width_bits: Option<u32>,
+    align: u8,
+    wrap: u8,
+    ellipsize: (u8, u64),
+}
+
+struct CachedLayout {
+    buffer: Buffer,
+    metrics: Option<TextMetricsBox>,
+}
+
+/// Effective (size, line height) exactly as handed to cosmic-text.
+fn effective_metrics(style: &TextStyle) -> (f32, f32) {
+    let size_px = if style.size_px.is_finite() {
+        style.size_px.max(1.0)
+    } else {
+        1.0
+    };
+    let line_height_px = if style.line_height_px.is_finite() {
+        style.line_height_px.max(1.0)
+    } else {
+        (size_px * 1.25).round().max(1.0)
+    };
+    (size_px, line_height_px)
+}
+
+impl LayoutKey {
+    fn new(
+        text: &str,
+        style: &TextStyle,
+        max_width: Option<f32>,
+        align: Align,
+        wrap: Wrap,
+        ellipsize: Ellipsize,
+    ) -> Self {
+        let (size_px, line_height_px) = effective_metrics(style);
+        let limit_bits = |l: EllipsizeHeightLimit| match l {
+            EllipsizeHeightLimit::Lines(n) => (0u8, n as u64),
+            EllipsizeHeightLimit::Height(h) => (1u8, u64::from(h.to_bits())),
+        };
+        Self {
+            text: text.to_owned(),
+            family: style.family,
+            weight: match style.weight {
+                FontWeightRole::Regular => 0,
+                FontWeightRole::Semibold => 1,
+                FontWeightRole::Bold => 2,
+            },
+            size_bits: size_px.to_bits(),
+            line_height_bits: line_height_px.to_bits(),
+            max_width_bits: sanitize_max_width(max_width).map(f32::to_bits),
+            align: match align {
+                Align::Left => 0,
+                Align::Right => 1,
+                Align::Center => 2,
+                Align::Justified => 3,
+                Align::End => 4,
+            },
+            wrap: match wrap {
+                Wrap::None => 0,
+                Wrap::Glyph => 1,
+                Wrap::Word => 2,
+                Wrap::WordOrGlyph => 3,
+            },
+            ellipsize: match ellipsize {
+                Ellipsize::None => (0, 0),
+                Ellipsize::Start(l) => {
+                    let (k, v) = limit_bits(l);
+                    (1 + k * 3, v)
+                }
+                Ellipsize::Middle(l) => {
+                    let (k, v) = limit_bits(l);
+                    (2 + k * 3, v)
+                }
+                Ellipsize::End(l) => {
+                    let (k, v) = limit_bits(l);
+                    (3 + k * 3, v)
+                }
+            },
+        }
+    }
+}
+
 pub struct HudFonts {
     font_system: FontSystem,
     swash_cache: SwashCache,
+    layout_cache: HashMap<LayoutKey, CachedLayout>,
+    /// Always `true` in production; tests flip it to get the uncached reference path.
+    layout_cache_enabled: bool,
     loaded_files: usize,
     used_system_fallback: bool,
     sans_serif_family: String,
@@ -221,6 +320,8 @@ impl HudFonts {
         Self {
             font_system,
             swash_cache,
+            layout_cache: HashMap::new(),
+            layout_cache_enabled: true,
             loaded_files,
             used_system_fallback,
             sans_serif_family,
@@ -267,16 +368,7 @@ impl HudFonts {
         wrap: Wrap,
         ellipsize: Ellipsize,
     ) -> Buffer {
-        let size_px = if style.size_px.is_finite() {
-            style.size_px.max(1.0)
-        } else {
-            1.0
-        };
-        let line_height_px = if style.line_height_px.is_finite() {
-            style.line_height_px.max(1.0)
-        } else {
-            (size_px * 1.25).round().max(1.0)
-        };
+        let (size_px, line_height_px) = effective_metrics(&style);
         let metrics = Metrics::new(size_px, line_height_px);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_wrap(wrap);
@@ -286,6 +378,52 @@ impl HudFonts {
         buffer.set_text(text, &attrs, Shaping::Advanced, Some(align));
         buffer.shape_until_scroll(&mut self.font_system, false);
         buffer
+    }
+
+    /// Takes the shaped layout for these inputs out of the cache (or shapes it on a miss).
+    /// Hand it back with `release_layout` so the next identical call skips shaping.
+    fn acquire_layout(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        max_width: Option<f32>,
+        align: Align,
+        wrap: Wrap,
+        ellipsize: Ellipsize,
+    ) -> (LayoutKey, CachedLayout) {
+        let key = LayoutKey::new(text, &style, max_width, align, wrap, ellipsize);
+        if self.layout_cache_enabled
+            && let Some(hit) = self.layout_cache.remove(&key)
+        {
+            return (key, hit);
+        }
+        let buffer = self.shape_buffer(text, style, max_width, align, wrap, ellipsize);
+        (
+            key,
+            CachedLayout {
+                buffer,
+                metrics: None,
+            },
+        )
+    }
+
+    fn release_layout(&mut self, key: LayoutKey, layout: CachedLayout) {
+        if !self.layout_cache_enabled {
+            return;
+        }
+        if self.layout_cache.len() >= LAYOUT_CACHE_CAP {
+            self.layout_cache.clear();
+        }
+        self.layout_cache.insert(key, layout);
+    }
+
+    fn layout_metrics(&mut self, layout: &mut CachedLayout) -> TextMetricsBox {
+        if let Some(m) = layout.metrics {
+            return m;
+        }
+        let m = self.inspect_buffer_metrics(&layout.buffer);
+        layout.metrics = Some(m);
+        m
     }
 
     fn inspect_buffer_metrics(&mut self, buffer: &Buffer) -> TextMetricsBox {
@@ -347,25 +485,25 @@ impl HudFonts {
         if text.is_empty() {
             return TextMetricsBox::default();
         }
-        let buffer = self.shape_buffer(text, style, max_width, Align::Left, wrap, ellipsize);
-        self.inspect_buffer_metrics(&buffer)
+        let (key, mut layout) =
+            self.acquire_layout(text, style, max_width, Align::Left, wrap, ellipsize);
+        let metrics = self.layout_metrics(&mut layout);
+        self.release_layout(key, layout);
+        metrics
     }
 
     fn measure_single_line_width(&mut self, text: &str, style: TextStyle) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
-        let buffer = self.shape_buffer(
-            text,
-            style,
-            None,
-            Align::Left,
-            Wrap::None,
-            Ellipsize::None,
-        );
-        buffer
+        let (key, layout) =
+            self.acquire_layout(text, style, None, Align::Left, Wrap::None, Ellipsize::None);
+        let width = layout
+            .buffer
             .layout_runs()
-            .fold(0.0f32, |acc, run| acc.max(run.line_w))
+            .fold(0.0f32, |acc, run| acc.max(run.line_w));
+        self.release_layout(key, layout);
+        width
     }
 
     /// Normalizes whitespace and truncates `text` on UTF-8 char boundaries with `"..."`
@@ -663,9 +801,37 @@ impl HudFonts {
         } else {
             Align::Left
         };
-        let buffer = self.shape_buffer(text, style, max_width, cosmic_align, wrap, ellipsize);
-        let metrics = self.inspect_buffer_metrics(&buffer);
+        let (key, mut layout) =
+            self.acquire_layout(text, style, max_width, cosmic_align, wrap, ellipsize);
+        let metrics = self.layout_metrics(&mut layout);
+        self.draw_layout(
+            pixmap,
+            &layout.buffer,
+            metrics,
+            x,
+            y,
+            max_width,
+            align,
+            style,
+            effect,
+        );
+        self.release_layout(key, layout);
+        metrics
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_layout(
+        &mut self,
+        pixmap: &mut PixmapMut<'_>,
+        buffer: &Buffer,
+        metrics: TextMetricsBox,
+        x: f32,
+        y: f32,
+        max_width: Option<f32>,
+        align: TextAlign,
+        style: TextStyle,
+        effect: TextEffect,
+    ) {
         let draw_x = if max_width.is_none() {
             match align {
                 TextAlign::Left => x,
@@ -676,7 +842,7 @@ impl HudFonts {
             x
         };
         if !is_safe_draw_coord(draw_x) {
-            return metrics;
+            return;
         }
 
         match effect {
@@ -688,7 +854,7 @@ impl HudFonts {
             } => {
                 self.rasterize_buffer_pass(
                     pixmap,
-                    &buffer,
+                    buffer,
                     draw_x + offset_x as f32,
                     y + offset_y as f32,
                     color,
@@ -704,7 +870,7 @@ impl HudFonts {
                         }
                         self.rasterize_buffer_pass(
                             pixmap,
-                            &buffer,
+                            buffer,
                             draw_x + dx as f32,
                             y + dy as f32,
                             color,
@@ -714,8 +880,7 @@ impl HudFonts {
             }
         }
 
-        self.rasterize_buffer_pass(pixmap, &buffer, draw_x, y, style.color);
-        metrics
+        self.rasterize_buffer_pass(pixmap, buffer, draw_x, y, style.color);
     }
 
     /// Renders pre-wrapped lines onto `pixmap` spaced by `style.line_height_px`.
@@ -1340,12 +1505,11 @@ mod tests {
     #[test]
     #[ignore = "benchmark; run with --release -- --ignored --nocapture --test-threads=1"]
     fn bench_hw3_text_layout() {
-        use std::hint::black_box;
         use std::time::Instant;
         const ITERS: usize = 10_000;
         const SAMPLES: usize = 7;
 
-        fn report(name: &str, mut f: impl FnMut()) {
+        fn report(name: &str, f: &mut dyn FnMut()) {
             for _ in 0..500 {
                 f();
             }
@@ -1366,7 +1530,22 @@ mod tests {
             );
         }
 
-        let mut fonts = HudFonts::new();
+        // Paired in one process: cache on / cache off (old path), alternating, twice each.
+        for (tag, enabled) in [
+            ("cached", true),
+            ("UNCACHED", false),
+            ("cached", true),
+            ("UNCACHED", false),
+        ] {
+            println!("--- {tag} ---");
+            let mut fonts = HudFonts::new();
+            fonts.layout_cache_enabled = enabled;
+            bench_workloads(&mut fonts, &|n, f| report(n, f));
+        }
+    }
+
+    fn bench_workloads(fonts: &mut HudFonts, report: &dyn Fn(&str, &mut dyn FnMut())) {
+        use std::hint::black_box;
         let n_style = TextStyle::new(20.0, FontWeightRole::Bold, [255, 255, 255, 255]);
         let fx = TextEffect::Shadow {
             offset_x: 1,
@@ -1374,7 +1553,7 @@ mod tests {
             color: [0, 0, 0, 200],
         };
         let mut pm = Pixmap::new(64, 64).expect("pixmap");
-        report("draw_text 'N' size20", || {
+        report("draw_text 'N' size20", &mut || {
             let mut m = pm.as_mut();
             black_box(fonts.draw_text(
                 &mut m,
@@ -1393,7 +1572,7 @@ mod tests {
         let l_style = TextStyle::new(13.0, FontWeightRole::Semibold, [240, 240, 240, 255]);
         let label30 = "Floor: Underground B1 level 12";
         let mut pm2 = Pixmap::new(320, 40).expect("pixmap");
-        report("draw_text 30-char label", || {
+        report("draw_text 30-char label", &mut || {
             let mut m = pm2.as_mut();
             black_box(fonts.draw_text(
                 &mut m,
@@ -1408,7 +1587,7 @@ mod tests {
                 TextEffect::None,
             ));
         });
-        report("measure_text 30-char label", || {
+        report("measure_text 30-char label", &mut || {
             black_box(fonts.measure_text(
                 black_box(label30),
                 l_style,
@@ -1419,8 +1598,190 @@ mod tests {
         });
 
         let long60 = "Khu vực Đồng bằng Phong Khởi: Rương Hiếm trên mái nhà phía Đông";
-        report("truncate_line 60-char @160px", || {
+        report("truncate_line 60-char @160px", &mut || {
             black_box(fonts.truncate_line(black_box(long60), l_style, 160.0));
         });
+    }
+
+    // ---- HW3 cache tests: cached path vs the uncached reference path (flag off). ----
+
+    fn uncached_fonts() -> HudFonts {
+        let mut f = HudFonts::new();
+        f.layout_cache_enabled = false;
+        f
+    }
+
+    #[test]
+    fn hw3_cached_matches_uncached_reference_cold_and_warm() {
+        let mut table = case_table();
+        let mut rng = Rng(0x1357_9BDF_2468_ACE0);
+        for _ in 0..16 {
+            let mut c = mk_case(
+                &random_text(&mut rng),
+                [11.0, 14.0, 18.0][rng.below(3)],
+                FontWeightRole::Regular,
+            );
+            c.align = [TextAlign::Left, TextAlign::Center, TextAlign::Right][rng.below(3)];
+            c.max_width = [None, Some(90.0), Some(240.0)][rng.below(3)];
+            c.wrap = [Wrap::None, Wrap::Word][rng.below(2)];
+            table.push(c);
+        }
+        let mut reference = uncached_fonts();
+        let expected: Vec<CaseOut> = table.iter().map(|c| run_case(&mut reference, c)).collect();
+        assert!(
+            reference.layout_cache.is_empty(),
+            "disabled cache must stay empty"
+        );
+
+        let mut cached = HudFonts::new();
+        for pass in 0..3 {
+            for (i, c) in table.iter().enumerate() {
+                assert!(
+                    run_case(&mut cached, c) == expected[i],
+                    "cached diverged: case {i} pass {pass}"
+                );
+            }
+        }
+        assert!(!cached.layout_cache.is_empty());
+        assert!(cached.layout_cache.len() <= LAYOUT_CACHE_CAP);
+    }
+
+    #[test]
+    fn hw3_truncate_and_wrap_match_uncached_reference() {
+        let style = TextStyle::new(13.0, FontWeightRole::Semibold, [255; 4]);
+        let mut reference = uncached_fonts();
+        let mut cached = HudFonts::new();
+        let texts = [
+            "Khu vực Đồng bằng Phong Khởi: Rương Hiếm trên mái nhà phía Đông",
+            "Floor: Underground B1",
+            "漢字漢字漢字漢字漢字漢字漢字漢字",
+            "",
+        ];
+        for round in 0..3 {
+            for t in texts {
+                for w in [0.0, 40.0, 160.0, 400.0] {
+                    assert_eq!(
+                        cached.truncate_line(t, style, w),
+                        reference.truncate_line(t, style, w),
+                        "truncate round {round} {t:?} {w}"
+                    );
+                    assert_eq!(
+                        cached.wrap_lines(t, style, w, 3),
+                        reference.wrap_lines(t, style, w, 3),
+                        "wrap round {round} {t:?} {w}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hw3_key_covers_every_layout_input_no_collisions() {
+        // Same text, one input varied at a time, interleaved so a key collision would serve
+        // the wrong layout. Each variant must equal the uncached reference.
+        let base = mk_case(
+            "Collision probe text with several words",
+            14.0,
+            FontWeightRole::Regular,
+        );
+        let mut variants: Vec<Case> = vec![base.clone()];
+        let mut v = base.clone();
+        v.style.size_px = 22.0;
+        variants.push(v);
+        let mut v = base.clone();
+        v.style.weight = FontWeightRole::Bold;
+        variants.push(v);
+        let mut v = base.clone();
+        v.style = v.style.with_line_height(40.0);
+        variants.push(v);
+        let mut v = base.clone();
+        v.style = v.style.with_family("Arial");
+        variants.push(v);
+        let mut v = base.clone();
+        v.style.color = [10, 200, 30, 255];
+        variants.push(v);
+        for w in [Some(60.0), Some(61.0), Some(300.0)] {
+            let mut v = base.clone();
+            v.max_width = w;
+            v.wrap = Wrap::Word;
+            variants.push(v);
+        }
+        let mut v = base.clone();
+        v.max_width = Some(60.0);
+        v.wrap = Wrap::Glyph;
+        variants.push(v);
+        for a in [TextAlign::Center, TextAlign::Right] {
+            let mut v = base.clone();
+            v.max_width = Some(300.0);
+            v.align = a;
+            variants.push(v);
+        }
+        for e in [
+            Ellipsize::End(cosmic_text::EllipsizeHeightLimit::Lines(1)),
+            Ellipsize::End(cosmic_text::EllipsizeHeightLimit::Lines(2)),
+            Ellipsize::Start(cosmic_text::EllipsizeHeightLimit::Lines(1)),
+            Ellipsize::Middle(cosmic_text::EllipsizeHeightLimit::Height(20.0)),
+            Ellipsize::Middle(cosmic_text::EllipsizeHeightLimit::Height(21.0)),
+        ] {
+            let mut v = base.clone();
+            v.max_width = Some(120.0);
+            v.wrap = Wrap::Word;
+            v.ellipsize = e;
+            variants.push(v);
+        }
+
+        let mut reference = uncached_fonts();
+        let expected: Vec<CaseOut> = variants
+            .iter()
+            .map(|c| run_case(&mut reference, c))
+            .collect();
+        // Layout-relevant variants must really differ from the base (otherwise the probe is vacuous).
+        for i in [1usize, 2, 3] {
+            assert!(expected[i].0 != expected[0].0 || expected[i].1 != expected[0].1);
+        }
+
+        let mut cached = HudFonts::new();
+        for pass in 0..3 {
+            for i in (0..variants.len()).rev().chain(0..variants.len()) {
+                assert!(
+                    run_case(&mut cached, &variants[i]) == expected[i],
+                    "variant {i} pass {pass} served a wrong layout"
+                );
+            }
+        }
+        // colour must not split layouts: base and colour variant share one shaped entry.
+        let mut probe = HudFonts::new();
+        run_case(&mut probe, &variants[0]);
+        let n = probe.layout_cache.len();
+        run_case(&mut probe, &variants[5]);
+        assert_eq!(
+            probe.layout_cache.len(),
+            n,
+            "colour must not be part of the key"
+        );
+    }
+
+    #[test]
+    fn hw3_eviction_is_bounded_and_results_stay_exact() {
+        let style = TextStyle::new(12.0, FontWeightRole::Regular, [255; 4]);
+        let mut reference = uncached_fonts();
+        let mut cached = HudFonts::new();
+        let total = LAYOUT_CACHE_CAP * 2 + 37;
+        for i in 0..total {
+            let text = format!("entry number {i} Đ");
+            let a = cached.measure_text(&text, style, None, Wrap::None, Ellipsize::None);
+            let b = reference.measure_text(&text, style, None, Wrap::None, Ellipsize::None);
+            assert!(bits(a) == bits(b), "entry {i}");
+            assert!(cached.layout_cache.len() <= LAYOUT_CACHE_CAP);
+        }
+        // Re-query the whole range (older ones were evicted, recent ones may hit).
+        for i in (0..total).rev() {
+            let text = format!("entry number {i} Đ");
+            let a = cached.measure_text(&text, style, None, Wrap::None, Ellipsize::None);
+            let b = reference.measure_text(&text, style, None, Wrap::None, Ellipsize::None);
+            assert!(bits(a) == bits(b), "re-query entry {i}");
+        }
+        assert!(cached.layout_cache.len() <= LAYOUT_CACHE_CAP);
+        assert!(!cached.layout_cache.is_empty());
     }
 }
