@@ -290,6 +290,47 @@ pub struct FloorOverlayRecord {
     pub ry: f64,
 }
 
+struct FloorOverlayRef<'a> {
+    group_id: i32,
+    index: usize,
+    floor: &'a FloorEntry,
+    overlay: &'a FloorOverlayMeta,
+}
+
+impl FloorOverlayRef<'_> {
+    fn raw_bounds(&self) -> [f64; 4] {
+        // Unlike FloorOverlayMeta::bounds(), these queries use the raw image corners.
+        let ov = self.overlay;
+        [
+            ov.l_x.min(ov.r_x),
+            ov.l_x.max(ov.r_x),
+            ov.l_y.min(ov.r_y),
+            ov.l_y.max(ov.r_y),
+        ]
+    }
+
+    fn to_record(&self, map_id: i32, [lx, rx, ly, ry]: [f64; 4]) -> FloorOverlayRecord {
+        let floor_index = if self.floor.index <= 0 && self.index > 0 {
+            self.index
+        } else {
+            self.floor.index.max(0) as usize
+        };
+        FloorOverlayRecord {
+            map_id,
+            group_id: self.group_id,
+            floor_id: self.floor.id,
+            floor_index,
+            floor_short: self.floor.overlay_label(),
+            floor_name: self.floor.floor_name.clone(),
+            overlay: self.overlay.clone(),
+            lx,
+            rx,
+            ly,
+            ry,
+        }
+    }
+}
+
 fn deserialize_maps_compat<'de, D>(deserializer: D) -> Result<BTreeMap<i32, MapMeta>, D::Error>
 where
     D: Deserializer<'de>,
@@ -436,44 +477,32 @@ impl MultimapDb {
         out
     }
 
+    fn floor_overlay_entries(&self, map_id: i32) -> impl Iterator<Item = FloorOverlayRef<'_>> {
+        self.maps
+            .get(&map_id)
+            .into_iter()
+            .flat_map(|meta| &meta.point_groups)
+            .flat_map(|group| {
+                group
+                    .floors
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(index, floor)| {
+                        let overlay = floor.overlay.as_ref()?;
+                        (!overlay.url.trim().is_empty()).then_some(FloorOverlayRef {
+                            group_id: group.id,
+                            index,
+                            floor,
+                            overlay,
+                        })
+                    })
+            })
+    }
+
     pub fn floor_overlays_for_map(&self, map_id: i32) -> Vec<FloorOverlayRecord> {
-        let Some(meta) = self.maps.get(&map_id) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for grp in &meta.point_groups {
-            for (idx, fl) in grp.floors.iter().enumerate() {
-                let Some(ov) = &fl.overlay else {
-                    continue;
-                };
-                if ov.url.trim().is_empty() {
-                    continue;
-                }
-                let lx = ov.l_x.min(ov.r_x);
-                let rx = ov.l_x.max(ov.r_x);
-                let ly = ov.l_y.min(ov.r_y);
-                let ry = ov.l_y.max(ov.r_y);
-                let floor_index = if fl.index <= 0 && idx > 0 {
-                    idx
-                } else {
-                    fl.index.max(0) as usize
-                };
-                out.push(FloorOverlayRecord {
-                    map_id,
-                    group_id: grp.id,
-                    floor_id: fl.id,
-                    floor_index,
-                    floor_short: fl.overlay_label(),
-                    floor_name: fl.floor_name.clone(),
-                    overlay: ov.clone(),
-                    lx,
-                    rx,
-                    ly,
-                    ry,
-                });
-            }
-        }
-        out
+        self.floor_overlay_entries(map_id)
+            .map(|entry| entry.to_record(map_id, entry.raw_bounds()))
+            .collect()
     }
 
     pub fn find_overlapping_floors(
@@ -486,13 +515,14 @@ impl MultimapDb {
         if !wx.is_finite() || !wy.is_finite() || !pad.is_finite() {
             return Vec::new();
         }
-        self.floor_overlays_for_map(map_id)
-            .into_iter()
-            .filter(|rec| {
-                (rec.lx - pad) <= wx
-                    && wx <= (rec.rx + pad)
-                    && (rec.ly - pad) <= wy
-                    && wy <= (rec.ry + pad)
+        self.floor_overlay_entries(map_id)
+            .filter_map(|entry| {
+                let bounds @ [lx, rx, ly, ry] = entry.raw_bounds();
+                if (lx - pad) <= wx && wx <= (rx + pad) && (ly - pad) <= wy && wy <= (ry + pad) {
+                    Some(entry.to_record(map_id, bounds))
+                } else {
+                    None
+                }
             })
             .collect()
     }
@@ -503,15 +533,17 @@ impl MultimapDb {
         floor_id: i32,
         group_id: Option<i32>,
     ) -> Option<FloorOverlayRecord> {
-        let records = self.floor_overlays_for_map(map_id);
-        if let Some(gid) = group_id
-            && let Some(found) = records
-                .iter()
-                .find(|r| r.group_id == gid && r.floor_id == floor_id)
-        {
-            return Some(found.clone());
-        }
-        records.into_iter().find(|r| r.floor_id == floor_id)
+        let mut matches = self
+            .floor_overlay_entries(map_id)
+            .filter(|entry| entry.floor.id == floor_id);
+        let first = matches.next()?;
+        let selected = match group_id {
+            Some(gid) if gid != first.group_id => {
+                matches.find(|entry| entry.group_id == gid).unwrap_or(first)
+            }
+            _ => first,
+        };
+        Some(selected.to_record(map_id, selected.raw_bounds()))
     }
 
     pub fn get_floor_overlay_str(&self, map_id: i32, floor_id: &str) -> Option<FloorOverlayRecord> {
