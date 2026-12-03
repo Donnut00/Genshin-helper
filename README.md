@@ -56,6 +56,17 @@
 
 ---
 
+## What's new in 5.8.7
+
+- **Alt+K switches the guide source.** While you follow a pin, Alt+K flips the Alt+H guide description between the interactive maps: HoYoLAB, AppSample and Kongying.
+- **From an AppSample or Kongying pin**, Alt+K shows the matching HoYoLAB description, even if HoYoLAB is not open.
+- **From a HoYoLAB pin**, AppSample and Kongying descriptions appear when that map is open in your browser with the extension.
+- **The HUD shows which source you are reading.** Alt+N still cycles community tips.
+- **Steam Controller:** a double tap on R5 can do the same. Add this to your config: `"steam_controller": {"r5_double_tap": "nav_guide_source", "double_tap_ms": 250}`. A double-tap binding delays that button's single tap by `double_tap_ms`.
+- **English only:** the app, the extension and the installer are now English-only.
+- **Map data refresh:** if you downloaded map data in another language, it is replaced in the background with the English data and used from the next launch. The old data stays until the new set is complete and verified.
+- **Fixes:** a rare crash in screen capture when a capture thread exits, and faster Alt+K lookup.
+
 ## Quick Start
 
 1. Download **`GenshinHelper-Setup-v5.8.0.exe`** (`~8.5 MB`, `0` external DLLs) from [**GitHub Releases**](https://github.com/Donnut00/Genshin-helper/releases/latest) and run as **Administrator** (required by Windows UIPI so hotkeys/HUD work over Genshin).
