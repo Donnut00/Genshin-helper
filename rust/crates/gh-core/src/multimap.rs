@@ -1029,3 +1029,369 @@ mod nearest_area_perf_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod floor_overlay_perf_tests {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    fn overlay_floor(id: i32, index: i32, x: f64, reversed: bool) -> FloorEntry {
+        let (l_x, r_x, l_y, r_y) = if reversed {
+            (x + 5.0, x - 5.0, 5.0, -5.0)
+        } else {
+            (x - 5.0, x + 5.0, -5.0, 5.0)
+        };
+        FloorEntry {
+            id,
+            index,
+            floor_name: format!(
+                "Floor {id} {}",
+                "depth ".repeat(id.unsigned_abs() as usize % 5)
+            ),
+            floor_name_short: format!(" B{} ", index + 1),
+            overlay: Some(FloorOverlayMeta {
+                url: format!(
+                    "https://example.invalid/{id}/{}",
+                    "tile/".repeat(id.unsigned_abs() as usize % 8)
+                ),
+                l_x,
+                r_x,
+                l_y,
+                r_y,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn floor_db(groups: Vec<PointGroupEntry>) -> MultimapDb {
+        MultimapDb {
+            maps: [(
+                2,
+                MapMeta {
+                    point_groups: groups,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    fn assert_same_record(actual: &FloorOverlayRecord, old: &FloorOverlayRecord) {
+        assert_eq!(
+            (
+                actual.map_id,
+                actual.group_id,
+                actual.floor_id,
+                actual.floor_index
+            ),
+            (old.map_id, old.group_id, old.floor_id, old.floor_index)
+        );
+        assert_eq!(
+            (
+                &actual.floor_short,
+                &actual.floor_name,
+                &actual.overlay.url,
+                actual.overlay.reflect_y
+            ),
+            (
+                &old.floor_short,
+                &old.floor_name,
+                &old.overlay.url,
+                old.overlay.reflect_y
+            )
+        );
+        let real_bits = |r: &FloorOverlayRecord| {
+            [
+                r.lx,
+                r.rx,
+                r.ly,
+                r.ry,
+                r.overlay.l_x,
+                r.overlay.r_x,
+                r.overlay.l_y,
+                r.overlay.r_y,
+            ]
+            .map(f64::to_bits)
+        };
+        let optional_bits = |r: &FloorOverlayRecord| {
+            let o = &r.overlay;
+            [
+                o.min_lng, o.max_lng, o.min_lat, o.max_lat, o.width, o.height,
+            ]
+            .map(|value| value.map(f64::to_bits))
+        };
+        assert_eq!(real_bits(actual), real_bits(old));
+        assert_eq!(optional_bits(actual), optional_bits(old));
+    }
+
+    fn assert_same_records(actual: &[FloorOverlayRecord], old: &[FloorOverlayRecord]) {
+        assert_eq!(actual.len(), old.len());
+        for (a, b) in actual.iter().zip(old) {
+            assert_same_record(a, b);
+        }
+    }
+
+    #[test]
+    fn floor_queries_preserve_order_group_precedence_padding_and_raw_bounds() {
+        let mut blank = overlay_floor(7, 0, 0.0, false);
+        blank.overlay.as_mut().unwrap().url = " \t\n".into();
+        let mut first = overlay_floor(7, -1, 0.0, true);
+        first.floor_name_short.clear();
+        first.overlay.as_mut().unwrap().min_lng = Some(900.0);
+        first.overlay.as_mut().unwrap().max_lng = Some(901.0);
+        first.overlay.as_mut().unwrap().min_lat = Some(900.0);
+        first.overlay.as_mut().unwrap().max_lat = Some(901.0);
+        let db = floor_db(vec![
+            PointGroupEntry {
+                id: 8,
+                floors: vec![blank, first, FloorEntry::default()],
+                ..Default::default()
+            },
+            PointGroupEntry {
+                id: 3,
+                floors: vec![
+                    overlay_floor(7, 0, -0.0, false),
+                    overlay_floor(7, 0, 0.0, true),
+                ],
+                ..Default::default()
+            },
+            PointGroupEntry {
+                id: 3,
+                floors: vec![overlay_floor(7, 0, 50.0, false)],
+                ..Default::default()
+            },
+        ]);
+        let result = db.find_overlapping_floors(2, 6.0, 0.0, 1.0);
+        assert_eq!(
+            result
+                .iter()
+                .map(|r| (r.group_id, r.floor_index))
+                .collect::<Vec<_>>(),
+            [(8, 1), (3, 0), (3, 1)]
+        );
+        assert!(db.find_overlapping_floors(2, 5.0, 0.0, -1.0).is_empty());
+        assert_eq!(db.get_floor_overlay(2, 7, Some(99)).unwrap().group_id, 8);
+        assert_eq!(db.get_floor_overlay(2, 7, Some(3)).unwrap().floor_index, 0);
+        assert_same_records(
+            &result,
+            &db.legacy_find_overlapping_floors(2, 6.0, 0.0, 1.0),
+        );
+    }
+
+    #[test]
+    fn floor_queries_match_legacy_on_seeded_overlays() {
+        let mut state = 0xc476_ea8c_u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let db = floor_db(
+            (0..7)
+                .map(|id| PointGroupEntry {
+                    id: id % 4,
+                    floors: (0..13)
+                        .map(|index| {
+                            let mut floor = overlay_floor(
+                                (next() % 9) as i32 - 1,
+                                index % 4 - 1,
+                                f64::from(next() % 51) - 25.0,
+                                next() & 1 == 0,
+                            );
+                            match next() % 7 {
+                                0 => floor.overlay = None,
+                                1 => floor.overlay.as_mut().unwrap().url = " \t".into(),
+                                2 => floor.overlay.as_mut().unwrap().l_y = f64::NAN,
+                                3 => floor.overlay.as_mut().unwrap().l_y = -0.0,
+                                4 => floor.overlay.as_mut().unwrap().r_x = f64::INFINITY,
+                                _ => {}
+                            }
+                            floor
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        for map in [2, 99] {
+            assert_same_records(
+                &db.floor_overlays_for_map(map),
+                &db.legacy_floor_overlays_for_map(map),
+            );
+            for id in -2..9 {
+                for group in [None, Some(0), Some(1), Some(2), Some(3), Some(99)] {
+                    let actual = db.get_floor_overlay(map, id, group);
+                    let old = db.legacy_get_floor_overlay(map, id, group);
+                    assert_same_records(actual.as_slice(), old.as_slice());
+                }
+            }
+            let mut queries: Vec<_> = (0..256)
+                .map(|_| {
+                    (
+                        f64::from(next() % 81) - 40.0,
+                        f64::from(next() % 17) - 8.0,
+                        f64::from(next() % 17) - 8.0,
+                    )
+                })
+                .collect();
+            queries.extend([
+                (f64::NAN, 0.0, 0.0),
+                (0.0, f64::INFINITY, 0.0),
+                (0.0, 0.0, f64::NEG_INFINITY),
+            ]);
+            for (x, y, pad) in queries {
+                assert_same_records(
+                    &db.find_overlapping_floors(map, x, y, pad),
+                    &db.legacy_find_overlapping_floors(map, x, y, pad),
+                );
+            }
+        }
+    }
+
+    fn time_floor_probes(mut probe: impl FnMut(usize)) -> [u128; 5] {
+        const PROBES: usize = 1_000;
+        for i in 0..50 {
+            probe(i);
+        }
+        let mut samples = [0; 5];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for i in 0..PROBES {
+                probe(i);
+            }
+            *sample = start.elapsed().as_nanos() / PROBES as u128;
+        }
+        samples.sort_unstable();
+        samples
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_ap6() {
+        for count in [64, 512, 2_048] {
+            let db = floor_db(
+                (0..count / 8)
+                    .map(|id| PointGroupEntry {
+                        id,
+                        floors: (0..8)
+                            .map(|idx| {
+                                let n = 8 * id + idx;
+                                let x = match n {
+                                    0 => 10.0,
+                                    1..=10 => 30.0,
+                                    _ => f64::from(n) * 20.0,
+                                };
+                                overlay_floor(n, idx, x, n % 2 == 0)
+                            })
+                            .collect(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            );
+            for (expected, x) in [(0, -10.0), (1, 10.0), (10, 30.0)] {
+                assert_eq!(db.find_overlapping_floors(2, x, 0.0, 0.0).len(), expected);
+                let samples = time_floor_probes(|i| {
+                    black_box(db.find_overlapping_floors(2, black_box(x), (i % 5) as f64, 0.0));
+                });
+                println!(
+                    "AP6 overlays={count} overlaps={expected}: median={} min={} ns/probe",
+                    samples[2], samples[0]
+                );
+            }
+            let samples = time_floor_probes(|i| {
+                let fid = match i % 3 {
+                    0 => 0,
+                    1 => count - 1,
+                    _ => count,
+                };
+                black_box(db.get_floor_overlay(2, black_box(fid), Some(fid / 8)));
+            });
+            println!(
+                "AP6 overlays={count} lookup: median={} min={} ns/probe",
+                samples[2], samples[0]
+            );
+        }
+    }
+
+    impl MultimapDb {
+        fn legacy_floor_overlays_for_map(&self, map_id: i32) -> Vec<FloorOverlayRecord> {
+            let Some(meta) = self.maps.get(&map_id) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for grp in &meta.point_groups {
+                for (idx, fl) in grp.floors.iter().enumerate() {
+                    let Some(ov) = &fl.overlay else {
+                        continue;
+                    };
+                    if ov.url.trim().is_empty() {
+                        continue;
+                    }
+                    let lx = ov.l_x.min(ov.r_x);
+                    let rx = ov.l_x.max(ov.r_x);
+                    let ly = ov.l_y.min(ov.r_y);
+                    let ry = ov.l_y.max(ov.r_y);
+                    let floor_index = if fl.index <= 0 && idx > 0 {
+                        idx
+                    } else {
+                        fl.index.max(0) as usize
+                    };
+                    out.push(FloorOverlayRecord {
+                        map_id,
+                        group_id: grp.id,
+                        floor_id: fl.id,
+                        floor_index,
+                        floor_short: fl.overlay_label(),
+                        floor_name: fl.floor_name.clone(),
+                        overlay: ov.clone(),
+                        lx,
+                        rx,
+                        ly,
+                        ry,
+                    });
+                }
+            }
+            out
+        }
+
+        fn legacy_find_overlapping_floors(
+            &self,
+            map_id: i32,
+            wx: f64,
+            wy: f64,
+            pad: f64,
+        ) -> Vec<FloorOverlayRecord> {
+            if !wx.is_finite() || !wy.is_finite() || !pad.is_finite() {
+                return Vec::new();
+            }
+            self.legacy_floor_overlays_for_map(map_id)
+                .into_iter()
+                .filter(|rec| {
+                    (rec.lx - pad) <= wx
+                        && wx <= (rec.rx + pad)
+                        && (rec.ly - pad) <= wy
+                        && wy <= (rec.ry + pad)
+                })
+                .collect()
+        }
+
+        fn legacy_get_floor_overlay(
+            &self,
+            map_id: i32,
+            floor_id: i32,
+            group_id: Option<i32>,
+        ) -> Option<FloorOverlayRecord> {
+            let records = self.legacy_floor_overlays_for_map(map_id);
+            if let Some(gid) = group_id
+                && let Some(found) = records
+                    .iter()
+                    .find(|r| r.group_id == gid && r.floor_id == floor_id)
+            {
+                return Some(found.clone());
+            }
+            records.into_iter().find(|r| r.floor_id == floor_id)
+        }
+    }
+}
