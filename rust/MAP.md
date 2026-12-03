@@ -1,7 +1,7 @@
 # Migration Map (`rust/MAP.md`)
 
 > Single source of truth for wave progress, unit ownership, and exit gates across `/teamwork` sessions.
-> Full architecture, HTTP/WS/Native-Messaging contracts, invariants, and crate pins live in [docs/rust-migration-plan.md](../docs/rust-migration-plan.md).
+> Architecture, contracts, and invariants live in this file and in [AGENTS.md](../AGENTS.md).
 
 ## Global Invariants (Quick Reminder for Every Worker)
 - **Untouched**: `extension/**` (100% immutable), `scratch/**` (preserve all offline fixtures). Legacy Python runtime is archived at tag `v5.4.0-python-final` (`940543f`) and retired post-cutover (`Test-Path src == False`).
@@ -19,7 +19,6 @@
 
 | Unit | Target | Status | Gate |
 |---|---|---|---|
-| Architecture & contract spec | `docs/rust-migration-plan.md` | `done` | `audit_release.py --dir docs --strict-ip` PASS |
 | Workspace + release hygiene + nextest profiles | `rust/Cargo.toml`, `rust/.cargo/config.toml`, `rust/.config/nextest.toml`, `/.cargo/config.toml` | `done` | `cargo nextest` + `cargo clippy -- -D warnings` PASS; 0 bytes in `rust/target` |
 | Shared constants, `AppConfig` + `HoyolabSyncConfig`, `FrameBuf`, `protocol` DTOs, acyclic `traits` | `gh-core::{lib,config,paths,frame,ui_layout,nav_controller,protocol,traits}` | `done` | 7/7 `gh-core` tests PASS |
 | Crate skeletons | `gh-win32`, `gh-net`, `gh-cv`, `gh-hud`, `gh-host`, `gh-app` | `done` | Acyclic DAG verified via `cargo metadata` |

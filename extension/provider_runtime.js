@@ -2651,7 +2651,7 @@
         if (discordHintEl) discordHintEl.textContent = tr('page.diag.modal.discord_hint', null, 'Screenshots & logs are saved to the folder.');
         if (shortcutEl) shortcutEl.textContent = tr('page.diag.modal.shortcut_hint', null, 'Ctrl + Enter: save note only • Esc: close');
         if (openFolderBtn) openFolderBtn.textContent = tr('page.diag.modal.open_folder', null, 'Open Folder');
-        if (copyDiscordBtn) copyDiscordBtn.textContent = tr('page.diag.modal.copy_discord', null, 'Copy Discord Form');
+        if (copyDiscordBtn) copyDiscordBtn.textContent = tr('page.diag.modal.copy_discord', null, 'Copy Report Template');
         textarea.placeholder = tr('page.diag.modal.placeholder', null, 'Describe the issue here...');
         skipBtn.textContent = noteSavedOnce
           ? tr('page.diag.modal.close', null, 'Close')
@@ -2721,7 +2721,7 @@
           errEl.textContent = '';
           const ok = await copyTextCompat(formatModalDiscordTemplate());
           if (ok) {
-            const msg = tr('page.diag.modal.copied_discord', null, 'Discord template copied.');
+            const msg = tr('page.diag.modal.copied_discord', null, 'Report template copied.');
             statusEl.textContent = msg;
             showLocalizedToast('page.diag.modal.copied_discord', null, msg);
           }

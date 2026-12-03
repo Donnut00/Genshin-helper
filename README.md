@@ -6,8 +6,7 @@
     <a href="https://github.com/Donnut00/Genshin-helper/releases"><img src="https://img.shields.io/github/v/release/Donnut00/Genshin-helper?style=flat-square" alt="Latest release"></a>
     <a href="https://github.com/Donnut00/Genshin-helper/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Donnut00/Genshin-helper/ci.yml?branch=main&label=CI&style=flat-square" alt="CI"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Windows 10/11 x64">
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License"></a>
-    <a href="https://discord.gg/DdA4qyvqH3"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord Community"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License"></a>
   </p>
   <p>
     <img src="docs/media/demo-v57-en.gif" alt="Genshin-Helper v5.8.0 demo: 60 Hz Web Map Sync, M-Map Route Overlay, Live Radar + Guide Card, Mobile LAN Companion, and 100% Passive CV proof" width="800" />
@@ -19,7 +18,7 @@
     &nbsp;·&nbsp;
     <a href="#quick-start">Quick Start</a>
     &nbsp;·&nbsp;
-    <a href="https://discord.gg/DdA4qyvqH3">Discord Support</a>
+    <a href="https://github.com/Donnut00/Genshin-helper/issues">Support</a>
   </p>
 </div>
 
@@ -140,7 +139,7 @@ Shift/Ctrl-free left-hand `Alt` combos — fully customizable in **Extension Pop
 +----------------------------------+
 ```
 
-- **Community (Discord):** [Join Discord Server](https://discord.gg/DdA4qyvqH3)
+- **Support:** [GitHub Issues](https://github.com/Donnut00/Genshin-helper/issues)
 - **Docs:** [extension/README.md](extension/README.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 </details>
