@@ -363,7 +363,7 @@ fn e3_view_registration_measurement_report() {
         let arrow_masked = mask_arrow(&img, gt.arrow.0, gt.arrow.1);
         let half_masked = mask_player_half(&arrow_masked, gt.arrow.0);
         let mut row = json!({"name": name, "w": w, "h": h, "gt_map": gt.map_id, "gt_scale": gt.scale});
-        for (vi, variant) in variants.iter().enumerate() {
+        for (vidx, variant) in variants.iter().enumerate() {
             let (frame, hint) = match *variant {
                 "full" => (&img, ViewHint::None),
                 "arrow_masked" => (&arrow_masked, ViewHint::None),
@@ -387,9 +387,9 @@ fn e3_view_registration_measurement_report() {
             };
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let (outcome, err) = classify(r.as_ref(), &gt, w, h);
-            tallies[vi].add(outcome, ms);
+            tallies[vidx].add(outcome, ms);
             let confident = r.as_ref().is_some_and(ViewRegistration::is_confident);
-            gated[vi].add(if confident { outcome } else { "miss" }, ms);
+            gated[vidx].add(if confident { outcome } else { "miss" }, ms);
             row[*variant] = json!({"outcome": outcome, "err_px_1440": err, "ms": ms, "reg": reg_json(r.as_ref())});
         }
         rows.push(row);

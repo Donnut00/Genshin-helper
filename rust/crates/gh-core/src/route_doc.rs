@@ -824,11 +824,7 @@ fn classify_stop_kind(
     let name_low = name.to_ascii_lowercase();
     let lbl_low = label_name.unwrap_or("").to_ascii_lowercase();
     let combined = format!("{name_low} {lbl_low}");
-    if combined.contains("teleport")
-        || combined.contains("dịch chuyển")
-        || combined.contains("statue of the seven")
-        || combined.contains("thất thiên thần tượng")
-    {
+    if combined.contains("teleport") || combined.contains("statue of the seven") {
         return RouteStopKind::Teleport;
     }
 
@@ -839,8 +835,6 @@ fn classify_stop_kind(
         })
         || (point_type == 2 && label_id == 0)
         || combined.contains("cave entrance")
-        || combined.contains("lối vào hang")
-        || combined.contains("cửa hang")
         || combined.contains("underground entrance")
         || combined.contains("waverider")
     {

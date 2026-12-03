@@ -247,9 +247,7 @@ pub fn extract_puzzle_chest_label_ids(label_tree_envelope: &Value) -> HashSet<i6
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let is_puzzle = name.contains("puzzle chest")
-                || name.contains("rương giải đố")
-                || name.contains("解谜");
+            let is_puzzle = name.contains("puzzle chest") || name.contains("解谜");
             if !is_puzzle {
                 continue;
             }

@@ -1,5 +1,5 @@
 {
-    "policy": "Agent KHÔNG được chạy --bless, sửa baseline hay nới ngưỡng khi chưa có người dùng đồng ý. / Agents MUST NOT run --bless, modify this baseline, or relax thresholds without explicit user approval.",
+    "policy": "Agents MUST NOT run --bless, modify this baseline, or relax thresholds without explicit user approval.",
     "schema_version": 1,
     "sessions": {
         "sess_20261127_005004": {

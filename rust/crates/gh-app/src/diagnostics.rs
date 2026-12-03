@@ -1330,11 +1330,7 @@ impl DiagnosticManager {
             (false, 0)
         };
 
-        let default_reason = if get_language() == "vi" {
-            "Đã chụp chẩn đoán thành công."
-        } else {
-            "Captured successfully"
-        };
+        let default_reason = "Captured successfully";
         let reason_raw = cv_telemetry
             .get("reason")
             .and_then(Value::as_str)
@@ -1626,7 +1622,7 @@ mod tests {
     fn temp_diag_paths(tag: &str) -> (PathBuf, AppPaths) {
         let seq = DIAG_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "gh_app_diag_{tag}_{}_{seq}_tiếng_việt",
+            "gh_app_diag_{tag}_{}_{seq}_accents_é日本",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -1731,7 +1727,7 @@ mod tests {
         let profile_sample = concat!("C:\\", "Users\\", "TestPlayer");
         let appdata_sample = concat!("C:\\", "Users\\", "TestPlayer\\AppData\\Roaming");
         let raw = format!(
-            "{} | {} | {} | {} | {} | 192.168.1.42 | 127.0.0.1:8765 | Lỗi tiếng Việt",
+            "{} | {} | {} | {} | {} | 192.168.1.42 | 127.0.0.1:8765 | Erreur accentuée éèàùç",
             concat!("C:\\", "Users\\", "TestPlayer\\AppData\\Local\\GenshinHelper"),
             concat!("E:\\", "Dev ", "Soft\\Genshin-Helper"),
             concat!("ltoken", "_v2=supersecret123456"),
@@ -1757,7 +1753,7 @@ mod tests {
         assert!(clean.contains("<WORKSPACE>"));
         assert!(clean.contains("<REDACTED>"));
         assert!(clean.contains("<LAN_IP>"));
-        assert!(clean.contains("Lỗi tiếng Việt"));
+        assert!(clean.contains("Erreur accentuée éèàùç"));
     }
 
     #[test]
@@ -1783,7 +1779,7 @@ mod tests {
                 Some(&gf),
                 Some(&bf),
                 "unit_test",
-                "Ghi chú tiếng Việt kiểm tra",
+                "Note de test éèàùç 日本語",
                 true,
                 Some(json!({"state": "idle"})),
             )
@@ -1815,7 +1811,7 @@ mod tests {
         assert_eq!(report["uid_redacted"], Value::Bool(true));
         assert_eq!(
             report["user_note"],
-            Value::String("Ghi chú tiếng Việt kiểm tra".to_owned())
+            Value::String("Note de test éèàùç 日本語".to_owned())
         );
 
         // Verify saved 04_cv_annotated.png also has UID ROI opaquely masked (<20 energy)
@@ -1853,10 +1849,12 @@ mod tests {
         ));
 
         // Valid update -> updates 05_user_note.txt, 03_report.json, and rebuilds .zip
-        let upd = mgr.save_user_note(&folder, "Cập nhật tiếng Việt mới").unwrap();
+        let upd = mgr
+            .save_user_note(&folder, "Mise à jour éèàùç 日本語")
+            .unwrap();
         assert_eq!(upd["ok"], Value::Bool(true));
         let note_txt = std::fs::read_to_string(bdir.join("05_user_note.txt")).unwrap();
-        assert_eq!(note_txt.trim(), "Cập nhật tiếng Việt mới");
+        assert_eq!(note_txt.trim(), "Mise à jour éèàùç 日本語");
 
         // Attach browser PNG -> updates 02_browser.png, 03_report.json, and .zip
         let fake_png = make_minimal_png_bytes(1920, 1080);
@@ -1878,7 +1876,7 @@ mod tests {
             .unwrap()
             .read_to_string(&mut zip_note)
             .unwrap();
-        assert_eq!(zip_note.trim(), "Cập nhật tiếng Việt mới");
+        assert_eq!(zip_note.trim(), "Mise à jour éèàùç 日本語");
         assert!(archive.by_name(&format!("{folder}/02_browser.png")).is_ok());
         assert!(archive.by_name(&format!("{folder}/03_report.json")).is_ok());
 
@@ -1945,19 +1943,19 @@ mod tests {
 
         // Note-only save (create_zip = false) updates 05_user_note.txt WITHOUT creating .zip
         let note_only = mgr
-            .save_user_note_ex(&folder, "Sai 15m khi chạy ở Natlan", false)
+            .save_user_note_ex(&folder, "15m off while running in Natlan", false)
             .unwrap();
         assert_eq!(note_only["ok"], Value::Bool(true));
         assert_eq!(note_only["zip_created"], Value::Bool(false));
         assert!(!zip_path.exists());
         assert_eq!(
             std::fs::read_to_string(bdir.join("05_user_note.txt")).unwrap().trim(),
-            "Sai 15m khi chạy ở Natlan"
+            "15m off while running in Natlan"
         );
 
         // Save & ZIP on-demand (create_zip = true) creates .zip containing 05_user_note + 07_pre_lost_frames
         let with_zip = mgr
-            .save_user_note_ex(&folder, "Ghi chú đầy đủ gửi Discord", true)
+            .save_user_note_ex(&folder, "Full note to send on Discord", true)
             .unwrap();
         assert_eq!(with_zip["ok"], Value::Bool(true));
         assert_eq!(with_zip["zip_created"], Value::Bool(true));

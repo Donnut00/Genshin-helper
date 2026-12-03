@@ -1455,7 +1455,7 @@ impl RadarUiState {
             }
         }
 
-        // 7. Pins from `/lan_pins` + active Route stops (Phương án A), filtered live by `excluded_ids`.
+        // 7. Pins from `/lan_pins` + active Route stops (option A), filtered live by `excluded_ids`.
         let player_fid_str = scene.floor_id.map(|f| f.to_string());
         let target_id = scene.target.as_ref().map(|t| t.id.as_str());
         let target_accent = scene
@@ -2846,7 +2846,7 @@ fn draw_player_fov_and_arrow(
         pm.stroke_path(&arc_path, &gp, &gs, Transform::identity(), mask);
     }
 
-    // 2. Unified symmetrical Tinh Tú (Star Dart) player arrow.
+    // 2. Unified symmetrical Star Dart player arrow.
     crate::star_dart::draw_star_dart(
         pm,
         cx,

@@ -687,11 +687,7 @@ async fn main() {
                             HudPalette::Success,
                             6.0,
                         );
-                        let title = if get_language() == "en" {
-                            format!("Session saved ({frames} frames, {mb:.1} MB)")
-                        } else {
-                            format!("Đã lưu phiên ghi ({frames} frame, {mb:.1} MB)")
-                        };
+                        let title = format!("Session saved ({frames} frames, {mb:.1} MB)");
                         let sub = format!("{folder} · {hk_done}");
                         st_done.hud_toast.show_toast(
                             &title,
@@ -712,11 +708,8 @@ async fn main() {
                         {
                             tray.set_session_recording(true);
                         }
-                        let (title, sub) = if get_language() == "en" {
-                            ("REC started", format!("Press {hk_label} or Tray to stop"))
-                        } else {
-                            ("Đang ghi phiên gameplay", format!("Bấm {hk_label} hoặc Tray để dừng"))
-                        };
+                        let (title, sub) =
+                            ("REC started", format!("Press {hk_label} or Tray to stop"));
                         st_rec.hud_toast.show_toast(
                             title,
                             &sub,
@@ -753,11 +746,7 @@ async fn main() {
                     }
                 };
                 if let Some(srec) = active_srec {
-                    let title = if get_language() == "en" {
-                        "Stopping recording..."
-                    } else {
-                        "Đang dừng & lưu phiên ghi..."
-                    };
+                    let title = "Stopping recording...";
                     st_tog.hud_toast.show_toast(
                         title,
                         "ffmpeg",
@@ -859,14 +848,6 @@ async fn main() {
                         tracing::info!("[Tray] Borderless launch: {cb}");
                     }
                 })),
-                on_open_support: Some(Arc::new(|| {
-                    let url = if get_language() == "vi" {
-                        "https://github.com/tuanminh26596/Genshin-helper/blob/main/README.vi.md#%E1%BB%A7ng-h%E1%BB%99-t%C3%A1c-gi%E1%BA%A3-donate"
-                    } else {
-                        "https://ko-fi.com/minmories"
-                    };
-                    open_shell_target(url);
-                })),
                 on_check_update: Some(Arc::new(move || {
                     st_update.handle_tray_update_click();
                 })),
@@ -904,11 +885,10 @@ async fn main() {
                 tray.set_session_recording(true);
             } else if session_rec_spec.is_some() {
                 let hk_disp = args.record_hotkey.trim().to_ascii_uppercase();
-                let (title, sub) = if get_language() == "en" {
-                    ("Session recorder ready", format!("Press {hk_disp} to start / stop"))
-                } else {
-                    ("Sẵn sàng quay phiên", format!("Bấm {hk_disp} để bắt đầu / dừng"))
-                };
+                let (title, sub) = (
+                    "Session recorder ready",
+                    format!("Press {hk_disp} to start / stop"),
+                );
                 state.hud_toast.show_toast(
                     title,
                     &sub,

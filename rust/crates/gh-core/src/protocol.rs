@@ -8,7 +8,7 @@ use serde_json::Value;
 pub const MAX_NATIVE_MESSAGE_BYTES: usize = 1_048_576;
 
 /// Formats a normalized hotkey string into a human-friendly display label
-/// (e.g. `"alt+f11"` -> `"Alt + F11"`, `"alt+mouse4"` -> `"Alt + Mouse 4 (Chuột hông)"`).
+/// (e.g. `"alt+f11"` -> `"Alt + F11"`, `"alt+mouse4"` -> `"Alt + Mouse 4 (Side)"`).
 pub fn format_hotkey_display_name(hotkey_str: &str) -> String {
     let lower = hotkey_str.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -75,10 +75,10 @@ pub fn format_hotkey_display_name(hotkey_str: &str) -> String {
             mod_parts.push("Shift");
         }
         let main_name = match btn {
-            "mouse4" => "Mouse 4 (Chuột hông)",
-            "mouse5" => "Mouse 5 (Chuột hông)",
-            "middle" => "Chuột giữa (Con lăn)",
-            "right" => "Chuột phải",
+            "mouse4" => "Mouse 4 (Side)",
+            "mouse5" => "Mouse 5 (Side)",
+            "middle" => "Middle Click (Wheel)",
+            "right" => "Right Click",
             other => other,
         };
         mod_parts.push(main_name);
@@ -165,11 +165,8 @@ impl Default for StatusResponse {
 
 impl StatusResponse {
     pub fn from_config(cfg: &AppConfig) -> Self {
-        let resolved_lang = match cfg.language.as_str() {
-            "vi" => "vi",
-            "en" => "en",
-            _ => "en",
-        };
+        // The app is English-only: the `language` field stays in the payload but is always "en".
+        let resolved_lang = "en";
         let sync_display = format_hotkey_display_name(&cfg.hotkey_sync);
         Self {
             status: "connected".to_owned(),
@@ -400,22 +397,22 @@ mod tests {
         assert_eq!(obj["version"], crate::APP_VERSION);
         assert_eq!(obj["script_version"], crate::SCRIPT_VERSION);
         assert_eq!(obj["language"], "en");
-        assert_eq!(obj["language_setting"], "auto");
+        assert_eq!(obj["language_setting"], "en");
         assert_eq!(obj["monitor_count"], 1);
         assert_eq!(obj["engine_active"], true);
         assert!(obj["uipi_status"].is_null());
         assert!(obj["last_sync"].is_null());
 
         let cfg = AppConfig {
-            language: "vi".to_owned(),
+            language: "en".to_owned(),
             hotkey: "alt+mouse4".to_owned(),
             hotkey_sync: "alt+mouse4".to_owned(),
             ..Default::default()
         };
         let custom = StatusResponse::from_config(&cfg);
-        assert_eq!(custom.language, "vi");
-        assert_eq!(custom.language_setting, "vi");
-        assert_eq!(custom.display_name_sync, "Alt + Mouse 4 (Chuột hông)");
+        assert_eq!(custom.language, "en");
+        assert_eq!(custom.language_setting, "en");
+        assert_eq!(custom.display_name_sync, "Alt + Mouse 4 (Side)");
     }
 
     #[test]
@@ -439,12 +436,12 @@ mod tests {
         ] {
             assert_eq!(
                 format_hotkey_display_name(alias),
-                "Mouse 4 (Chuột hông)",
+                "Mouse 4 (Side)",
                 "alias={alias}"
             );
             assert_eq!(
                 format_hotkey_display_name(&format!("alt+{alias}")),
-                "Alt + Mouse 4 (Chuột hông)",
+                "Alt + Mouse 4 (Side)",
                 "alt+alias={alias}"
             );
         }
@@ -459,7 +456,7 @@ mod tests {
         ] {
             assert_eq!(
                 format_hotkey_display_name(alias),
-                "Mouse 5 (Chuột hông)",
+                "Mouse 5 (Side)",
                 "alias={alias}"
             );
         }
@@ -474,7 +471,7 @@ mod tests {
         ] {
             assert_eq!(
                 format_hotkey_display_name(alias),
-                "Chuột giữa (Con lăn)",
+                "Middle Click (Wheel)",
                 "alias={alias}"
             );
         }
@@ -482,7 +479,7 @@ mod tests {
         for alias in ["right", "mouse_right", "rbutton"] {
             assert_eq!(
                 format_hotkey_display_name(alias),
-                "Chuột phải",
+                "Right Click",
                 "alias={alias}"
             );
         }

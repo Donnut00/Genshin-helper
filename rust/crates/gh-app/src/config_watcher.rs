@@ -2,10 +2,7 @@
 
 use crate::state::{AppState, get_hotkey_field};
 use gh_core::config::AppConfig;
-use gh_core::i18n::set_language;
-use gh_net::pin_guide::HoYoLABLabelCatalog;
 use gh_net::sync_server::HOTKEY_ACTIONS;
-use gh_win32::locale::Win32LocaleProvider;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -90,66 +87,6 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
         broadcasts.push(json!({
             "type": "AUTO_SYNC_UPDATED",
             "auto_sync_m": new_cfg.auto_sync_m,
-        }));
-    }
-
-    if new_cfg.language != old_cfg.language {
-        let resolved = set_language(Some(&new_cfg.language), Some(&Win32LocaleProvider::new()));
-        let offline = !new_cfg.hoyolab_sync.auto_check_on_startup
-            || new_cfg
-                .hoyolab_sync
-                .auto_update_mode
-                .eq_ignore_ascii_case("off");
-        let cur_map_id = state
-            .game_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_pos
-            .as_ref()
-            .and_then(|v| v.get("map_id").and_then(Value::as_i64))
-            .map(|i| i as i32)
-            .unwrap_or(2);
-        if !offline {
-            state.label_catalog.prefetch(cur_map_id, Some(&resolved));
-        }
-        let map_name = HoYoLABLabelCatalog::get_map_name(cur_map_id, Some(&resolved), "");
-        state
-            .server
-            .update_last_sync_map_name(cur_map_id, &map_name);
-        state.nav_hud.set_language(Some(&resolved));
-
-        let cur_target = {
-            let mut nav = state
-                .nav_controller
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let cur_id = nav.current_target().map(|p| p.id.clone());
-            if let Some(ref pid) = cur_id
-                && let Some(pin) = nav.get_pin_mut(pid)
-            {
-                pin.description.clear();
-            }
-            nav.current_target().cloned()
-        };
-        if let Some(ref tgt) = cur_target
-            && !offline
-        {
-            state.ensure_guide(Some(tgt));
-        }
-
-        if let Some(tray) = state
-            .tray
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            tray.set_language(Some(&resolved));
-        }
-        state.refresh_tray_state();
-        broadcasts.push(json!({
-            "type": "LANGUAGE_UPDATED",
-            "language": new_cfg.language,
-            "resolved": resolved,
         }));
     }
 
@@ -339,7 +276,6 @@ pub async fn run_config_watcher(
 mod tests {
     use super::*;
     use crate::state::{make_test_state, make_test_state_with_cli_ports};
-    use gh_core::nav_controller::NavPin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static CW_TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -366,13 +302,11 @@ mod tests {
         // Write updated valid config -> applies delta
         let mut updated = state.config.read().unwrap().clone();
         updated.audio_volume = 80;
-        updated.language = "vi".to_owned();
         updated.minimap_tracking = false;
         updated.save_to_file(&state.config_path).unwrap();
         last_mtime = None;
         assert!(check_config_file_once(&state, &mut last_mtime));
         assert_eq!(state.config.read().unwrap().audio_volume, 80);
-        assert_eq!(state.config.read().unwrap().language, "vi");
         assert!(!state.config.read().unwrap().minimap_tracking);
 
         // Start watcher & stop cleanly via watch channel
@@ -404,9 +338,9 @@ mod tests {
         assert_eq!(state.config.read().unwrap().lan_companion_port, 19766);
 
         // Saving via AppState::set_language must preserve disk ports on disk while keeping CLI overrides in memory.
-        state.set_language("vi").unwrap();
+        state.set_language("en").unwrap();
         let disk_after_save = AppConfig::load_from_file(&state.config_path).unwrap();
-        assert_eq!(disk_after_save.language, "vi");
+        assert_eq!(disk_after_save.language, "en");
         assert_eq!(disk_after_save.ws_port, gh_core::DEFAULT_SYNC_PORT);
         assert_eq!(disk_after_save.lan_companion_port, gh_core::DEFAULT_LAN_PORT);
         assert_eq!(state.config.read().unwrap().ws_port, 19765);
@@ -418,23 +352,12 @@ mod tests {
         assert!(!check_config_file_once(&state, &mut last_mtime));
         assert_eq!(state.server.latest_seq(), seq_before);
 
-        // Seed a navigation target with cached description to verify external language reload clears it.
-        {
-            let mut nav = state.nav_controller.lock().unwrap();
-            let mut pin = NavPin::new("pin_1", "Target", 100.0, 200.0);
-            pin.map_id = 2;
-            pin.description = "Old description".to_owned();
-            nav.set_pins(vec![pin], true, None);
-            assert!(nav.current_target().is_some());
-        }
-
-        // Simulate external disk edit changing disk ports, audio_volume, and language.
+        // Simulate external disk edit changing disk ports and audio_volume.
         std::thread::sleep(Duration::from_millis(25));
         let mut ext_cfg = disk_after_save.clone();
         ext_cfg.ws_port = 18888;
         ext_cfg.lan_companion_port = 18889;
         ext_cfg.audio_volume = 88;
-        ext_cfg.language = "en".to_owned();
         ext_cfg.save_to_file(&state.config_path).unwrap();
 
         assert!(check_config_file_once(&state, &mut last_mtime));
@@ -447,17 +370,13 @@ mod tests {
             assert_eq!(cur.lan_companion_port, 19766);
         }
         assert_eq!(*state.disk_ports.lock().unwrap(), (18888, 18889));
-        {
-            let mut nav = state.nav_controller.lock().unwrap();
-            assert_eq!(nav.current_target().unwrap().description, "");
-        }
 
         // Subsequent save_config preserves the updated disk ports (18888/18889), not CLI overrides.
-        state.set_language("vi").unwrap();
+        state.set_language("en").unwrap();
         let disk_after_second_save = AppConfig::load_from_file(&state.config_path).unwrap();
         assert_eq!(disk_after_second_save.ws_port, 18888);
         assert_eq!(disk_after_second_save.lan_companion_port, 18889);
-        assert_eq!(disk_after_second_save.language, "vi");
+        assert_eq!(disk_after_second_save.language, "en");
 
         state.nav_hud.close();
         state.hud_toast.close();
@@ -478,13 +397,13 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
 
         let state = make_test_state(&root);
-        state.set_language("vi").unwrap();
+        state.set_language("en").unwrap();
         let saved_stamp = (*state.last_self_saved_mtime.lock().unwrap()).unwrap();
         let mut last_mtime = Some(saved_stamp);
 
-        // External edit with a different file length ("vi" -> "auto") pinned to the exact same mtime.
+        // External edit with a different file length pinned to the exact same mtime.
         let mut ext_cfg = AppConfig::load_from_file(&state.config_path).unwrap();
-        ext_cfg.language = "auto".to_owned();
+        ext_cfg.audio_volume = 7;
         ext_cfg.save_to_file(&state.config_path).unwrap();
         let f = std::fs::OpenOptions::new()
             .write(true)
@@ -498,7 +417,7 @@ mod tests {
         assert_ne!(new_stamp.1, saved_stamp.1);
 
         assert!(check_config_file_once(&state, &mut last_mtime));
-        assert_eq!(state.config.read().unwrap().language, "auto");
+        assert_eq!(state.config.read().unwrap().audio_volume, 7);
 
         state.nav_hud.close();
         state.hud_toast.close();

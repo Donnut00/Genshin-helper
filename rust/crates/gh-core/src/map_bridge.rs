@@ -5880,20 +5880,23 @@ mod tests {
         .unwrap();
         let existing_gm_obj = json!({
             "version": "GM_007",
-            "options": {"locale": "vi-VN", "note": "Rương ở vách đá 璃月 🧭"},
+            "options": {"locale": "fr-FR", "note": "Coffre sur la falaise 璃月 🧭"},
             "displayed": {"features": {"MondstadtCommonChest": true}, "routes": {}},
             "completed": {"features": {format!("LiyueGeoculus/{}", "f".repeat(40)): 1700000001}},
-            "editor": {"feature": {"data": [{"title": "Điểm đánh dấu tiếng Việt"}]}, "route": {"data": []}}
+            "editor": {"feature": {"data": [{"title": "Marqueur personnalisé"}]}, "route": {"data": []}}
         });
         let existing_gm_b64 = GenshinMapGithubAdapter::encode(&existing_gm_obj).unwrap();
         let merged_gm_b64 =
             GenshinMapGithubAdapter::merge_into_encoded(&existing_gm_b64, &gm_rep, true, None)
                 .unwrap();
         let merged_gm = GenshinMapGithubAdapter::decode(&merged_gm_b64).unwrap();
-        assert_eq!(merged_gm["options"]["note"], "Rương ở vách đá 璃月 🧭");
+        assert_eq!(
+            merged_gm["options"]["note"],
+            "Coffre sur la falaise 璃月 🧭"
+        );
         assert_eq!(
             merged_gm["editor"]["feature"]["data"][0]["title"],
-            "Điểm đánh dấu tiếng Việt"
+            "Marqueur personnalisé"
         );
         assert_eq!(
             merged_gm["completed"]["features"]

@@ -1249,12 +1249,12 @@ mod tests {
 
         // Language switch
         let (code, lang_res) = tokio::task::spawn_blocking(move || {
-            http_request(port, "POST", "/set_language", Some(r#"{"language":"vi"}"#))
+            http_request(port, "POST", "/set_language", Some(r#"{"language":"en"}"#))
         })
         .await
         .unwrap();
         assert_eq!(code, 200);
-        assert_eq!(lang_res["resolved"], json!("vi"));
+        assert_eq!(lang_res["resolved"], json!("en"));
 
         // Nav HUD custom_pos clamped to [0.0, 0.98]
         let (code, hud_res) = tokio::task::spawn_blocking(move || {
@@ -1330,14 +1330,15 @@ mod tests {
         .unwrap();
         assert_eq!(c_miss, 404);
 
-        let body_ok = json!({"folder_name": fname, "note": "Lỗi bản đồ tiếng Việt"}).to_string();
+        let body_ok =
+            json!({"folder_name": fname, "note": "Erreur de carte éèàùç 日本語"}).to_string();
         let (c_ok, ok_res) = tokio::task::spawn_blocking(move || {
             http_request(port, "POST", "/save_diagnostic_note", Some(&body_ok))
         })
         .await
         .unwrap();
         assert_eq!(c_ok, 200);
-        assert_eq!(ok_res["user_note"], json!("Lỗi bản đồ tiếng Việt"));
+        assert_eq!(ok_res["user_note"], json!("Erreur de carte éèàùç 日本語"));
 
         // Shutdown via POST
         let (c_shut, _) = tokio::task::spawn_blocking(move || {
@@ -2112,7 +2113,7 @@ mod tests {
         let (landscape, portrait) = (png(640, 360), png(360, 640));
         let json_urls: Arc<StdMutex<Vec<String>>> = Arc::default();
         let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
-            lang_getter: Arc::new(|| "vi".to_owned()),
+            lang_getter: Arc::new(|| "en".to_owned()),
             fetch_json: Some({
                 let urls = Arc::clone(&json_urls);
                 Arc::new(move |url: &str| {

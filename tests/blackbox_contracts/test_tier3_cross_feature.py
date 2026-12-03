@@ -204,10 +204,10 @@ class TestTier3CrossFeature(unittest.TestCase):
 
     def test_language_and_hotkeys_persist_across_status_and_config_json(self) -> None:
         seq0 = self._current_seq()
-        r_lang = self.client.post_json("/set_language", {"language": "vi"}).json()
-        self.assertEqual(r_lang, {"ok": True, "language": "vi", "resolved": "vi"})
+        r_lang = self.client.post_json("/set_language", {"language": "en"}).json()
+        self.assertEqual(r_lang, {"ok": True, "language": "en", "resolved": "en"})
         ev_lang = self._drain_until_type(seq0, "LANGUAGE_UPDATED")
-        self.assertEqual(ev_lang["resolved"], "vi")
+        self.assertEqual(ev_lang["resolved"], "en")
 
         seq1 = int(ev_lang["_seq"])
         r_hk = self.client.post_json(
@@ -222,12 +222,12 @@ class TestTier3CrossFeature(unittest.TestCase):
         self.assertIn(ev_hk["action"], ("sync", "nav_toggle"))
 
         st = self.client.get("/status").json()
-        self.assertEqual(st["language"], "vi")
+        self.assertEqual(st["language"], "en")
         self.assertEqual(st["hotkey_sync"], "alt+f8")
         self.assertEqual(st["hotkey_nav_toggle"], "alt+y")
 
         disk_cfg = self.sandbox.read_config()
-        self.assertEqual(disk_cfg["language"], "vi")
+        self.assertEqual(disk_cfg["language"], "en")
         self.assertEqual(disk_cfg["hotkey_sync"], "alt+f8")
         self.assertEqual(disk_cfg["hotkey_nav_toggle"], "alt+y")
 

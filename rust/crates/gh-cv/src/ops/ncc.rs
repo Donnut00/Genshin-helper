@@ -356,8 +356,8 @@ fn xcorr_valid_pair_img_fft_f64(
     }
 
     // S_I + i * S_I2 = IFFT(ft_i_pair * conj(ft_m))
-    for (vi, vm) in ft_i_pair.iter_mut().zip(ft_m.iter()) {
-        *vi *= vm.conj();
+    for (vf, vm) in ft_i_pair.iter_mut().zip(ft_m.iter()) {
+        *vf *= vm.conj();
     }
 
     process_rows_fft(&mut prod_t, fh, &col_inv);

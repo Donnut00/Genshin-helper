@@ -119,11 +119,10 @@ pub const GAME_IGNORED_TITLE_SUBSTRINGS: [&str; 6] = [
 pub const GAME_IGNORED_CLASSES: [&str; 2] =
     ["ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"];
 
-pub const BROWSER_KEYWORDS: [&str; 10] = [
+pub const BROWSER_KEYWORDS: [&str; 9] = [
     "hoyolab",
     "interactive map",
     "interactive world map",
-    "bản đồ tương tác",
     "genshin helper",
     "appsample",
     "yuanshen",
@@ -134,8 +133,7 @@ pub const BROWSER_KEYWORDS: [&str; 10] = [
 
 pub const BROWSER_CLASSES: [&str; 2] = ["chrome_widgetwin_1", "mozillawindowclass"];
 
-const BROWSER_FALLBACK_TITLE_NAMES: [&str; 6] =
-    ["chrome", "edge", "firefox", "brave", "opera", "cốc cốc"];
+const BROWSER_FALLBACK_TITLE_NAMES: [&str; 5] = ["chrome", "edge", "firefox", "brave", "opera"];
 
 static DPI_ONCE: Once = Once::new();
 
@@ -313,12 +311,7 @@ enum BrowserMatch {
 /// browsers with different map sources are open simultaneously).
 pub fn provider_browser_keywords(provider: &str) -> &'static [&'static str] {
     match provider.trim().to_ascii_lowercase().as_str() {
-        "hoyolab" | "miyoushe" => &[
-            "hoyolab",
-            "bản đồ tương tác",
-            "teyvat interactive map",
-            "interactive map",
-        ],
+        "hoyolab" | "miyoushe" => &["hoyolab", "teyvat interactive map", "interactive map"],
         "appsample" => &["appsample", "genshin impact interactive world map"],
         "kongying" => &["yuanshen", "原神地图", "空荧"],
         "mapgenie" => &["mapgenie"],
@@ -1671,20 +1664,25 @@ mod tests {
             0.10
         ));
 
-        // Vietnamese Unicode case-folding parity with Python str.lower()
+        // Unicode case-folding parity with Python str.lower()
         assert_eq!(
-            classify_browser_window("Bản Đồ Tương Tác Teyvat - Google Chrome", "Chrome_WidgetWin_1", "chrome.exe", false),
+            classify_browser_window(
+                "HOYOLAB Interactive Map Teyvat - Google Chrome",
+                "Chrome_WidgetWin_1",
+                "chrome.exe",
+                false
+            ),
             Some(BrowserMatch::Specific)
         );
         assert_eq!(
-            classify_browser_window("Bản Đồ Tương Tác", "", "chrome.exe", true),
+            classify_browser_window("INTERACTIVE MAP", "", "chrome.exe", true),
             Some(BrowserMatch::Specific)
         );
-        assert_eq!(
-            classify_browser_window("CỐC CỐC", "", "", false),
-            Some(BrowserMatch::Generic)
-        );
-        assert!(matches_game_window("ĐỈNH CAO TEVYAT", "", &["Đỉnh cao tevyat"]));
+        assert!(matches_game_window(
+            "ÉLÈVE DE TEVYAT",
+            "",
+            &["Élève de tevyat"]
+        ));
 
         // Browser title exclusion & verification
         assert!(!is_browser_window_from_meta(

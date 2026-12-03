@@ -1531,7 +1531,7 @@ mod tests {
     #[test]
     fn disk_precedence_and_provider_raw_vs_png() {
         let tmp = TempDirGuard::new("gh_tc_prov");
-        let unicode_disk = tmp.0.join("tiếng_việt_cache");
+        let unicode_disk = tmp.0.join("cache_é日本");
         let disk_tile_path = unicode_disk.join("2").join("-1").join("10_12.png");
         let disk_arr = Array2::<u8>::from_elem((256, 256), 173);
         write_image_gray(&disk_tile_path, disk_arr.view(), None).unwrap();

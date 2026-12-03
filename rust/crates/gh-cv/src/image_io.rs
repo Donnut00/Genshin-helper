@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn unicode_png_and_webp_roundtrip_and_extensionless_write() {
         let base = make_temp_dir("unicode");
-        let sub = base.join("tiếng_việt");
+        let sub = base.join("dossier_é");
 
         // 1. BGR PNG + WebP lossless bit-exact roundtrip
         let mut bgr = Array3::<u8>::zeros((12, 16, 3));
@@ -312,12 +312,12 @@ mod tests {
                 bgr[[y, x, 2]] = ((x + y) * 9) as u8;
             }
         }
-        let png_path = sub.join("ảnh_mẫu.png");
+        let png_path = sub.join("image_é日本.png");
         write_image_bgr(&png_path, bgr.view(), None).expect("write png");
         let read_png = read_image_bgr(&png_path).expect("read png");
         assert_eq!(read_png, bgr);
 
-        let webp_path = sub.join("ảnh_mẫu.webp");
+        let webp_path = sub.join("image_é日本.webp");
         write_image_bgr(&webp_path, bgr.view(), None).expect("write webp");
         let read_webp = read_image_bgr(&webp_path).expect("read webp");
         assert_eq!(read_webp, bgr);
@@ -332,13 +332,13 @@ mod tests {
                 bgra[[y, x, 3]] = if (x + y) % 2 == 0 { 255 } else { 64 };
             }
         }
-        let bgra_path = sub.join("alpha_ảnh.png");
+        let bgra_path = sub.join("alpha_é日本.png");
         write_image_bgr(&bgra_path, bgra.view(), None).expect("write bgra");
         let unchanged = read_image_unchanged(&bgra_path).expect("read unchanged");
         assert_eq!(unchanged, DecodedImage::Bgra(bgra));
 
         // 3. Extensionless path with explicit ext=".png" + sniffed read
-        let no_ext = sub.join("không_đuôi");
+        let no_ext = sub.join("sans_extension_é");
         write_image_bgr(&no_ext, bgr.view(), Some(".png")).expect("write extensionless");
         assert_eq!(read_image_bgr(&no_ext).expect("read extensionless"), bgr);
 

@@ -2,7 +2,7 @@
 //!
 //! Renders Midnight Slate diagnostic banner, zoom slider box, orange waypoint candidates,
 //! green matched inliers, and red player crosshair/heading arrow onto a `FrameView` with
-//! full Vietnamese UTF-8 text via `cosmic-text` + `tiny-skia` (no ASCII transliteration).
+//! full UTF-8 text via `cosmic-text` + `tiny-skia` (no ASCII transliteration).
 
 use crate::fonts::{FontWeightRole, HudFonts, TextAlign, TextEffect, TextStyle};
 use crate::{HudError, HudResult};
@@ -262,7 +262,7 @@ fn stroke_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, width: f32, colo
     }
 }
 
-/// Renders CV annotations directly onto a copy of `frame` (preserving full Vietnamese UTF-8 text),
+/// Renders CV annotations directly onto a copy of `frame` (preserving full UTF-8 text),
 /// returning a `tiny_skia::Pixmap` (premultiplied RGBA8).
 pub fn render_annotated_pixmap(
     fonts: &mut HudFonts,
@@ -570,7 +570,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn renders_vietnamese_success_and_failure_png_with_expected_pixels() {
+    fn renders_utf8_success_and_failure_png_with_expected_pixels() {
         let mut fonts = HudFonts::new();
 
         // Synthetic 640x360 Bgr8 frame (bright gray terrain so 85% slate banner clearly darkens it)
@@ -579,7 +579,7 @@ mod tests {
 
         let success_telemetry = DiagnosticTelemetry {
             has_world_coords: true,
-            map_name: Some("Bản Đồ Tương Tác Teyvat".to_owned()),
+            map_name: Some("Carte interactive de Teyvat".to_owned()),
             lat: 1234.5,
             lng: -678.9,
             rmse: 2.3,
@@ -587,7 +587,7 @@ mod tests {
             is_underground: true,
             group_id: Some(12),
             floor_id: Some(34),
-            floor_short: Some("Ngọn Nguồn - Đáy Hồ B1".to_owned()),
+            floor_short: Some("Source profonde - Fond du lac B1".to_owned()),
             slider_res: Some(SliderAnnotation {
                 found: false,
                 success: true, // Also exercises older `03_report.json` `success`-only schema!
@@ -605,7 +605,7 @@ mod tests {
                 pixel_x: 310.0,
                 pixel_y: 200.0,
                 waypoint_id: Some(json!(50047)),
-                name: Some("Điểm dịch chuyển".to_owned()),
+                name: Some("Point de téléportation".to_owned()),
             }],
             pixel_x: Some(460.0),
             pixel_y: Some(220.0),
@@ -652,10 +652,10 @@ mod tests {
         let inlier_px = decoded.pixel(310, 200).expect("inlier center");
         assert!(inlier_px.green() > 150 && inlier_px.red() < 80);
 
-        // Failure case with full Vietnamese UTF-8 reason + untyped JSON wrapper
+        // Failure case with full UTF-8 reason + untyped JSON wrapper
         let fail_json = json!({
             "has_world_coords": false,
-            "reason": "Không tìm thấy mũi tên người chơi (Player Arrow) trên màn hình."
+            "reason": "Flèche du joueur (Player Arrow) introuvable à l'écran."
         });
         let fail_frame = render_annotated_frame(&mut fonts, frame.as_view(), &fail_json)
             .expect("render failure frame");

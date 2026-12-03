@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="vi">
+<html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover"/>
@@ -133,12 +133,11 @@
   <header>
     <div class="brand">
       <span id="statusDot" class="dot"></span>
-      <span id="statusText" class="status-txt">Đang kết nối...</span>
-      <span id="mapPill" class="map-pill">Bản đồ HD</span>
+      <span id="statusText" class="status-txt">Connecting...</span>
+      <span id="mapPill" class="map-pill">HD Map</span>
     </div>
     <div class="controls">
-      <button id="btnFollow" class="pill active" type="button">Theo dõi</button>
-      <button id="btnLang" class="pill" type="button">VI</button>
+      <button id="btnFollow" class="pill active" type="button">Follow</button>
     </div>
   </header>
 
@@ -149,8 +148,8 @@
       <div class="hud-top">
         <div class="badge" id="coordBadge">Lat: -- | Lng: --</div>
         <div class="badge-row">
-          <button class="badge click" id="floorBadgeBtn" type="button">Tầng: Mặt đất</button>
-          <button class="badge click" id="filterToggleBtn" type="button">Bộ lọc</button>
+          <button class="badge click" id="floorBadgeBtn" type="button">Floor: Surface</button>
+          <button class="badge click" id="filterToggleBtn" type="button">Filter</button>
         </div>
       </div>
       <div id="chipsBar" class="chips-bar" hidden></div>
@@ -178,8 +177,8 @@
         <div id="sheetDesc"></div>
       </div>
       <div class="sheet-actions">
-        <button id="btnSheetMark" class="sbtn mark" type="button">✓ Ghim</button>
-        <button id="btnSheetTarget" class="sbtn target" type="button">◎ Mục tiêu</button>
+        <button id="btnSheetMark" class="sbtn mark" type="button">✓ Mark</button>
+        <button id="btnSheetTarget" class="sbtn target" type="button">◎ Target</button>
       </div>
     </div>
 
@@ -187,8 +186,8 @@
   </main>
 
   <footer>
-    <div class="target" id="targetLabel">Mục tiêu: —</div>
-    <button id="btnUnlockTarget" class="btn" type="button" hidden style="padding:2px 8px;font-size:11px;border-color:rgba(248,113,113,.55);color:#fca5a5;">✕ Hủy</button>
+    <div class="target" id="targetLabel">Target: —</div>
+    <button id="btnUnlockTarget" class="btn" type="button" hidden style="padding:2px 8px;font-size:11px;border-color:rgba(248,113,113,.55);color:#fca5a5;">✕ Cancel</button>
     <div id="distLabel">-- m</div>
   </footer>
 </div>
@@ -199,16 +198,6 @@
 (() => {
   const TOKEN = __GH_TOKEN_JSON__;
   const I18N = {
-    vi: {
-      connecting:'Đang kết nối...', live:'LAN Live', offline:'Mất kết nối...',
-      modeHd:'Bản đồ HD', follow:'Theo dõi',
-      floor:'Tầng', surface:'Mặt đất', target:'Mục tiêu', none:'Không có',
-      filter:'Bộ lọc', allCats:'Tất cả', undo:'Hoàn tác', route:'Tuyến',
-      routeEmpty:'Chưa có tuyến đang mở', routeSelected:'Đã chọn chặng', routeReset:'↺ Đặt lại tuyến', routeResetOk:'Đã đặt lại tuyến về đầu chặng 1',
-      markBtn:'✓ Ghim', unmarkBtn:'✕ Bỏ ghim', targetBtn:'🧭 Dẫn đường', unlockBtn:'✕ Hủy dẫn đường', unlockShort:'✕ Hủy khóa', unlockedToast:'Đã hủy khóa dẫn đường',
-      guideLoading:'Đang tải hướng dẫn HoYoLAB...', guideEmpty:'Chưa có ảnh/mô tả cộng đồng cho điểm này.',
-      floorAll:'Tự động', ackOk:'Đã đồng bộ thao tác', ackFail:'Thao tác chưa hoàn tất'
-    },
     en: {
       connecting:'Connecting...', live:'LAN Live', offline:'Reconnecting...',
       modeHd:'HD Map', follow:'Follow',
@@ -221,7 +210,7 @@
     }
   };
 
-  let lang = (navigator.language || '').toLowerCase().startsWith('vi') ? 'vi' : 'en';
+  const lang = 'en';
   let follow = true;
   let wsStatus = 'connecting';
   let ws = null;
@@ -277,7 +266,6 @@
   const statusText = document.getElementById('statusText');
   const mapPill = document.getElementById('mapPill');
   const btnFollow = document.getElementById('btnFollow');
-  const btnLang = document.getElementById('btnLang');
   const paneHd = document.getElementById('paneHd');
   const hdCanvas = document.getElementById('hdCanvas');
   const hdCtx = hdCanvas.getContext('2d');
@@ -325,7 +313,6 @@
     btnFollow.textContent = t('follow');
     btnFollow.classList.toggle('active', follow);
     if (btnCenter) btnCenter.classList.toggle('accent', !follow);
-    btnLang.textContent = lang === 'vi' ? 'VI' : 'EN';
     statusText.textContent = t(wsStatus);
     statusDot.className = 'dot ' + (wsStatus === 'live' ? 'ok' : (wsStatus === 'offline' ? 'err' : ''));
 
@@ -1146,7 +1133,7 @@
       drawTargetBeaconRing(hdCtx, tx, ty, 15.5, routeAccent);
     }
 
-    // 6. Player FOV + Unified Symmetrical Tinh Tú (Star Dart) Arrow
+    // 6. Player FOV + Unified Symmetrical Star Dart Arrow
     if (hasFix) {
       const [px, py] = worldToScreen(dispLat, dispLng, w, h);
       if (dispCamHdg != null) {
@@ -1415,12 +1402,6 @@
   btnFollow.addEventListener('click', () => {
     follow = !follow;
     if (follow && hasFix) { camLat = dispLat; camLng = dispLng; }
-    refreshUI();
-  });
-  btnLang.addEventListener('click', () => {
-    lang = lang === 'vi' ? 'en' : 'vi';
-    mapMetaCache.delete(currentMapId);
-    loadMapMeta(currentMapId);
     refreshUI();
   });
   filterToggleBtn.addEventListener('click', () => { filterOpen = !filterOpen; renderCategoryChips(); refreshUI(); });

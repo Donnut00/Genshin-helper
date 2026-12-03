@@ -1,4 +1,4 @@
-//! Bilingual `(lang_tag, pin_id)` `PinGuideFetcher` & `HoYoLABLabelCatalog` (`src/pin_guide.py`).
+//! `(lang_tag, pin_id)` `PinGuideFetcher` & `HoYoLABLabelCatalog` (`src/pin_guide.py`).
 
 use crate::community_guide::{
     CommunitySource, GuideSuggestion, build_suggestions, looks_like_screenshot, text_for_hud_lang,
@@ -26,21 +26,13 @@ pub const LABEL_RETRY_BACKOFF_SECS: f64 = 60.0;
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) GenshinHelper";
 
-pub fn short_lang(lang: Option<&str>) -> &'static str {
-    let normalized = lang.unwrap_or("vi").trim().to_ascii_lowercase();
-    if normalized.starts_with("vi") {
-        "vi"
-    } else {
-        "en"
-    }
+/// The app is English-only: every requested language resolves to `"en"`.
+pub fn short_lang(_lang: Option<&str>) -> &'static str {
+    "en"
 }
 
-pub fn hoyolab_lang_tag(lang: Option<&str>) -> &'static str {
-    if short_lang(lang) == "vi" {
-        "vi-vn"
-    } else {
-        "en-us"
-    }
+pub fn hoyolab_lang_tag(_lang: Option<&str>) -> &'static str {
+    "en-us"
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,7 +357,7 @@ pub struct PinGuideConfig {
 impl Default for PinGuideConfig {
     fn default() -> Self {
         Self {
-            lang_getter: Arc::new(|| "vi".to_owned()),
+            lang_getter: Arc::new(|| "en".to_owned()),
             api_base: API_BASE.to_owned(),
             fetch_json: None,
             fetch_bytes: None,
@@ -604,7 +596,7 @@ impl PinGuideFetcher {
             return;
         }
         let lang_tag = self.active_lang_tag(lang).to_owned();
-        // Same text rule as HoYoLAB guides: no CJK-only text in a VI/EN HUD (Kongying).
+        // Same text rule as HoYoLAB guides: no CJK-only text in the HUD (Kongying).
         let clean_desc = text_for_hud_lang(&clean_guide_text(description), &lang_tag);
         let safe_img = if is_allowed_provider_image_url(image_url) {
             image_url.trim().to_owned()
@@ -1036,30 +1028,12 @@ fn fetch_sync_inner(
         };
     }
 
-    let (mut desc, mut img_url) = parse_point_info(&env, &inner.api_base);
-    let mut effective_lang = lang_tag;
+    let (desc, mut img_url) = parse_point_info(&env, &inner.api_base);
+    let effective_lang = lang_tag;
 
-    // Tier 2 (en-us point/info): backfill missing description and/or screenshot when requested
-    // language lacks either field.
-    if (desc.is_empty() || img_url.is_empty())
-        && lang_tag != "en-us"
-        && let Some((en_desc, en_img)) = fetch_point_info(inner, map_id, &encoded_pid, "en-us")
-    {
-        if desc.is_empty() && !en_desc.is_empty() {
-            desc = en_desc;
-            effective_lang = "en-us";
-        }
-        if img_url.is_empty() && !en_img.is_empty() {
-            img_url = en_img;
-            if desc.is_empty() {
-                effective_lang = "en-us";
-            }
-        }
-    }
-
-    // Tier 3 (New regions such as Snezhnaya / Nod-Krai): when screenshot is still empty after
-    // primary + en-us, borrow ONLY the language-neutral allowlisted image_url from official
-    // HoYoLAB zh-cn / ja-jp point/info (never inject CJK text into VI/EN HUD descriptions).
+    // Tier 2 (New regions such as Snezhnaya / Nod-Krai): when screenshot is still empty after
+    // the en-us lookup, borrow ONLY the language-neutral allowlisted image_url from official
+    // HoYoLAB zh-cn / ja-jp point/info (never inject CJK text into the HUD descriptions).
     if img_url.is_empty() {
         for fallback_lang in ["zh-cn", "ja-jp"] {
             if fallback_lang == lang_tag {
@@ -1469,30 +1443,22 @@ impl HoYoLABLabelCatalog {
         }
     }
 
-    pub fn get_map_name(map_id: i32, lang: Option<&str>, fallback: &str) -> String {
-        let short = short_lang(lang);
-        let pair: Option<(&str, &str)> = match map_id {
-            2 => Some(("Teyvat Interactive Map", "Bản Đồ Tương Tác Teyvat")),
-            7 => Some(("Enkanomiya", "Enkanomiya")),
-            9 => Some((
-                "The Chasm: Underground Mines",
-                "Vực Đá Sâu - Khu Mỏ Ngầm",
-            )),
-            34 => Some(("Sea of Bygone Eras", "Biển Kỷ Nguyên Cũ")),
-            36 => Some(("Ancient Sacred Mountain", "Núi Thánh Cổ Đại")),
-            37 => Some(("Temple of Space", "Đền Thờ Không Gian")),
-            40 => Some(("Nod-Krai", "Nod-Krai")),
+    pub fn get_map_name(map_id: i32, _lang: Option<&str>, fallback: &str) -> String {
+        let name: Option<&str> = match map_id {
+            2 => Some("Teyvat Interactive Map"),
+            7 => Some("Enkanomiya"),
+            9 => Some("The Chasm: Underground Mines"),
+            34 => Some("Sea of Bygone Eras"),
+            36 => Some("Ancient Sacred Mountain"),
+            37 => Some("Temple of Space"),
+            40 => Some("Nod-Krai"),
             _ => None,
         };
 
-        if let Some((en, vi)) = pair {
-            let localized = if short == "vi" { vi } else { en };
-            if !localized.is_empty() {
-                return localized.to_owned();
-            }
-            if !en.is_empty() {
-                return en.to_owned();
-            }
+        if let Some(en) = name
+            && !en.is_empty()
+        {
+            return en.to_owned();
         }
         if !fallback.is_empty() {
             fallback.to_owned()
@@ -2245,12 +2211,16 @@ mod tests {
     #[test]
     fn clean_guide_text_and_resized_image_url_match_python() {
         assert_eq!(
-            clean_guide_text("Đi <b>qua</b> cầu<br/>rẽ trái&nbsp;sau đá"),
-            "Đi qua cầu\nrẽ trái sau đá"
+            clean_guide_text(
+                "Va <b>tout droit</b> au pont<br/>tourne à gauche&nbsp;après la pierre"
+            ),
+            "Va tout droit au pont\ntourne à gauche après la pierre"
         );
         assert_eq!(
-            clean_guide_text("<p>Sau thác nước</p><p>Nhặt rương&amp;mở khóa&#33;</p>"),
-            "Sau thác nước\nNhặt rương&mở khóa!"
+            clean_guide_text(
+                "<p>Derrière la cascade</p><p>Prends le coffre&amp;ouvre la serrure&#33;</p>"
+            ),
+            "Derrière la cascade\nPrends le coffre&ouvre la serrure!"
         );
         assert_eq!(
             clean_guide_text("  &#x41; &lt;tag&gt; &quot;ok&quot; &apos;hi&apos;\r\n\r\n  line2  "),
@@ -2284,14 +2254,14 @@ mod tests {
         let seen_img_urls_hook = Arc::clone(&seen_img_urls);
 
         let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
-            lang_getter: Arc::new(|| "vi".to_owned()),
+            lang_getter: Arc::new(|| "en".to_owned()),
             fetch_json: Some(Arc::new(move |url| {
                 seen_urls_json.lock().unwrap().push(url.to_owned());
                 Ok(json!({
                     "retcode": 0,
                     "data": {
                         "info": {
-                            "content": "<p>Sau thác nước</p>",
+                            "content": "<p>Behind the waterfall</p>",
                             "img": "https://upload-os-bbs.hoyoverse.com/guide.png"
                         }
                     }
@@ -2321,13 +2291,13 @@ mod tests {
         let guide = rx.recv_timeout(Duration::from_secs(3)).expect("guide");
         assert!(guide.ok);
         assert_eq!(guide.pin_id, "107596");
-        assert_eq!(guide.description, "Sau thác nước");
+        assert_eq!(guide.description, "Behind the waterfall");
         assert_eq!(guide.image_bytes.as_deref(), Some(b"PNG_DATA".as_slice()));
-        assert_eq!(guide.lang, "vi-vn");
+        assert_eq!(guide.lang, "en-us");
 
         let api_url = &seen_urls.lock().unwrap()[0];
         assert!(api_url.contains("point_id=107596"));
-        assert!(api_url.contains("lang=vi-vn"));
+        assert!(api_url.contains("lang=en-us"));
         assert!(seen_img_urls.lock().unwrap()[0].contains("x-oss-process=image/resize,w_960"));
 
         // Second request for same (lang_tag, pin_id) hits cache -> returns false
@@ -2336,22 +2306,13 @@ mod tests {
     }
 
     #[test]
-    fn bilingual_cache_isolation_and_label_catalog() {
-        let active_lang = Arc::new(Mutex::new("vi".to_owned()));
-        let active_lang_getter = Arc::clone(&active_lang);
-
+    fn english_cache_and_label_catalog() {
         let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
-            lang_getter: Arc::new(move || active_lang_getter.lock().unwrap().clone()),
-            fetch_json: Some(Arc::new(|url| {
-                let is_en = url.contains("lang=en-us");
-                let text = if is_en {
-                    "English community tip"
-                } else {
-                    "Gợi ý tiếng Việt"
-                };
+            lang_getter: Arc::new(|| "en".to_owned()),
+            fetch_json: Some(Arc::new(|_url| {
                 Ok(json!({
                     "retcode": 0,
-                    "data": { "info": { "content": text, "img": "" } }
+                    "data": { "info": { "content": "English community tip", "img": "" } }
                 }))
             })),
             fetch_bytes: Some(Arc::new(|_| Ok(Vec::new()))),
@@ -2367,55 +2328,32 @@ mod tests {
             },
             None
         ));
-        let g_vi = rx1.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(g_vi.description, "Gợi ý tiếng Việt");
-        assert_eq!(g_vi.lang, "vi-vn");
-
-        // Switch active language to "en" -> cached VI entry must NOT satisfy EN lookup
-        *active_lang.lock().unwrap() = "en".to_owned();
-        assert!(fetcher.get_cached("12345", None).is_none());
-
-        let (tx2, rx2) = std::sync::mpsc::channel();
-        assert!(fetcher.request(
-            "12345",
-            2,
-            move |g| {
-                let _ = tx2.send(g);
-            },
-            None
-        ));
-        let g_en = rx2.recv_timeout(Duration::from_secs(3)).unwrap();
+        let g_en = rx1.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(g_en.description, "English community tip");
         assert_eq!(g_en.lang, "en-us");
 
-        // Both remain independently cached
+        // Any requested language resolves to the single English cache entry.
         assert_eq!(
-            fetcher.get_cached("12345", Some("vi")).unwrap().description,
-            "Gợi ý tiếng Việt"
+            fetcher.get_cached("12345", None).unwrap().description,
+            "English community tip"
         );
         assert_eq!(
             fetcher.get_cached("12345", Some("en")).unwrap().description,
             "English community tip"
         );
 
-        // HoYoLABLabelCatalog bilingual lookup + map names
+        // HoYoLABLabelCatalog lookup + map names
         let loaded_events = Arc::new(Mutex::new(Vec::<(i32, String)>::new()));
         let loaded_hook = Arc::clone(&loaded_events);
         let catalog = HoYoLABLabelCatalog::with_config(LabelCatalogConfig {
-            fetch_json: Some(Arc::new(|url| {
-                let is_vi = url.contains("lang=vi-vn");
-                let name18 = if is_vi {
-                    "Khiêu Chiến Hạn Giờ"
-                } else {
-                    "Time Trial Challenge"
-                };
+            fetch_json: Some(Arc::new(|_url| {
                 Ok(json!({
                     "retcode": 0,
                     "data": {
                         "tree": [{
                             "id": 1,
                             "name": "Root",
-                            "children": [{ "id": 18, "name": name18 }]
+                            "children": [{ "id": 18, "name": "Time Trial Challenge" }]
                         }]
                     }
                 }))
@@ -2426,12 +2364,7 @@ mod tests {
             ..Default::default()
         });
 
-        catalog.fetch_sync(2, Some("vi")).unwrap();
         catalog.fetch_sync(2, Some("en")).unwrap();
-        assert_eq!(
-            catalog.get_label(2, Some(18), Some("vi")).as_deref(),
-            Some("Khiêu Chiến Hạn Giờ")
-        );
         assert_eq!(
             catalog.get_label(2, Some(18), Some("en")).as_deref(),
             Some("Time Trial Challenge")
@@ -2439,10 +2372,6 @@ mod tests {
         assert_eq!(
             HoYoLABLabelCatalog::get_map_name(2, Some("en"), ""),
             "Teyvat Interactive Map"
-        );
-        assert_eq!(
-            HoYoLABLabelCatalog::get_map_name(2, Some("vi"), ""),
-            "Bản Đồ Tương Tác Teyvat"
         );
         assert_eq!(
             HoYoLABLabelCatalog::get_map_name(999, Some("en"), "Fallback"),
@@ -2489,16 +2418,16 @@ mod tests {
                 move |g| {
                     let _ = tx.send(g);
                 },
-                Some("vi")
+                Some("en")
             ));
             let g = rx.recv_timeout(Duration::from_secs(3)).unwrap();
             assert!(g.ok);
         }
 
         // Pin "1" was oldest and should be evicted, while "2".."65" remain cached
-        assert!(fetcher.get_cached("1", Some("vi")).is_none());
-        assert!(fetcher.get_cached("2", Some("vi")).is_some());
-        assert!(fetcher.get_cached("65", Some("vi")).is_some());
+        assert!(fetcher.get_cached("1", Some("en")).is_none());
+        assert!(fetcher.get_cached("2", Some("en")).is_some());
+        assert!(fetcher.get_cached("65", Some("en")).is_some());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2627,7 +2556,7 @@ mod tests {
             ..Default::default()
         });
 
-        catalog.fetch_sync(2, Some("vi")).unwrap();
+        catalog.fetch_sync(2, Some("en")).unwrap();
         assert_eq!(
             catalog.get_icon_url(2, 1).as_deref(),
             Some("https://act-webstatic.hoyoverse.com/map_manage/tp.png")
@@ -2721,18 +2650,32 @@ mod tests {
         });
 
         let (tx1, rx1) = std::sync::mpsc::channel();
-        assert!(retry_fetcher.request("888", 2, move |g| { let _ = tx1.send(g); }, Some("vi")));
+        assert!(retry_fetcher.request(
+            "888",
+            2,
+            move |g| {
+                let _ = tx1.send(g);
+            },
+            Some("en")
+        ));
         let first = rx1.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(first.ok);
         assert!(first.image_bytes.is_none());
-        assert!(retry_fetcher.get_cached("888", Some("vi")).is_none());
+        assert!(retry_fetcher.get_cached("888", Some("en")).is_none());
 
         let (tx2, rx2) = std::sync::mpsc::channel();
-        assert!(retry_fetcher.request("888", 2, move |g| { let _ = tx2.send(g); }, Some("vi")));
+        assert!(retry_fetcher.request(
+            "888",
+            2,
+            move |g| {
+                let _ = tx2.send(g);
+            },
+            Some("en")
+        ));
         let second = rx2.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(second.ok);
         assert_eq!(second.image_bytes.as_deref(), Some(b"GIF89a_OK".as_slice()));
-        assert!(retry_fetcher.get_cached("888", Some("vi")).is_some());
+        assert!(retry_fetcher.get_cached("888", Some("en")).is_some());
     }
 
     #[test]
@@ -2755,15 +2698,22 @@ mod tests {
 
         for pid in ["101", "102", "103"] {
             let (tx, rx) = std::sync::mpsc::channel();
-            assert!(fetcher.request(pid, 2, move |g| { let _ = tx.send(g); }, Some("vi")));
+            assert!(fetcher.request(
+                pid,
+                2,
+                move |g| {
+                    let _ = tx.send(g);
+                },
+                Some("en")
+            ));
             let g = rx.recv_timeout(Duration::from_secs(3)).unwrap();
             assert!(g.ok);
         }
 
         // 3 x 6 MiB = 18 MiB > MAX_CACHE_IMAGE_BYTES (16 MiB), so "101" must be evicted.
-        assert!(fetcher.get_cached("101", Some("vi")).is_none());
-        assert!(fetcher.get_cached("102", Some("vi")).is_some());
-        assert!(fetcher.get_cached("103", Some("vi")).is_some());
+        assert!(fetcher.get_cached("101", Some("en")).is_none());
+        assert!(fetcher.get_cached("102", Some("en")).is_some());
+        assert!(fetcher.get_cached("103", Some("en")).is_some());
         let st = fetcher.inner.state.lock().unwrap();
         assert!(st.cache_image_bytes <= MAX_CACHE_IMAGE_BYTES);
     }
@@ -2912,70 +2862,6 @@ mod tests {
     }
 
     #[test]
-    fn mock_http_vi_empty_falls_back_to_en_point_info_and_preserves_lang_cache() {
-        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen_srv = Arc::clone(&seen);
-        let server = MockHttpServer::start(move |addr, target| {
-            seen_srv.lock().unwrap().push(target.to_owned());
-            if target.starts_with("/v1/map/point/info") && target.contains("lang=vi-vn") {
-                json_response(json!({
-                    "retcode": 0,
-                    "data": { "info": { "content": "  <br/>  ", "img": "" } }
-                }))
-            } else if target.starts_with("/v1/map/point/info") && target.contains("lang=en-us") {
-                json_response(json!({
-                    "retcode": 0,
-                    "data": {
-                        "info": {
-                            "content": "<p>Climb the stone pillar</p>",
-                            "img": format!("http://{addr}/en_guide.png")
-                        }
-                    }
-                }))
-            } else if target == "/en_guide.png" {
-                (200, "image/png", b"EN_GUIDE_PNG".to_vec())
-            } else {
-                (404, "text/plain", b"not found".to_vec())
-            }
-        });
-
-        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
-            api_base: server.base_url(),
-            ..Default::default()
-        });
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        assert!(fetcher.request(
-            "2001",
-            2,
-            move |g| {
-                let _ = tx.send(g);
-            },
-            Some("vi")
-        ));
-        let guide = rx.recv_timeout(Duration::from_secs(5)).expect("guide");
-        assert!(guide.ok);
-        assert_eq!(guide.pin_id, "2001");
-        assert_eq!(guide.description, "Climb the stone pillar");
-        assert_eq!(guide.image_url, format!("{}/en_guide.png", server.base_url()));
-        assert_eq!(
-            guide.image_bytes.as_deref(),
-            Some(b"EN_GUIDE_PNG".as_slice())
-        );
-        assert_eq!(guide.lang, "en-us");
-
-        let hits = seen.lock().unwrap().clone();
-        assert_eq!(hits.len(), 3);
-        assert!(hits[0].starts_with("/v1/map/point/info") && hits[0].contains("lang=vi-vn"));
-        assert!(hits[1].starts_with("/v1/map/point/info") && hits[1].contains("lang=en-us"));
-        assert_eq!(hits[2], "/en_guide.png");
-
-        // Cache key remains keyed by requested (lang_tag, pin_id) so switching Popup language refreshes.
-        assert!(fetcher.get_cached("2001", Some("vi")).is_some());
-        assert!(fetcher.get_cached("2001", Some("en")).is_none());
-    }
-
-    #[test]
     fn mock_http_empty_image_falls_back_to_zh_ja_image_only_and_rejects_disallowed_hosts() {
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_srv = Arc::clone(&seen);
@@ -2987,7 +2873,7 @@ mod tests {
                         "retcode": 0,
                         "data": {
                             "info": {
-                                "content": "中文说明不应进入越语HUD",
+                                "content": "中文说明不应进入HUD",
                                 "img": format!("http://{addr}/snez_zh.png")
                             }
                         }
@@ -2999,10 +2885,10 @@ mod tests {
                     }))
                 }
             } else if target.starts_with("/v1/map/point/info") && target.contains("point_id=3002") {
-                if target.contains("lang=vi-vn") {
+                if target.contains("lang=en-us") {
                     json_response(json!({
                         "retcode": 0,
-                        "data": { "info": { "content": "<p>Mở cơ quan bên trái</p>", "img": "" } }
+                        "data": { "info": { "content": "<p>Open the mechanism on the left</p>", "img": "" } }
                     }))
                 } else if target.contains("lang=zh-cn") {
                     json_response(json!({
@@ -3045,37 +2931,39 @@ mod tests {
             ..Default::default()
         });
 
-        // Tier 1 (vi) empty -> Tier 2 (en) empty -> Tier 3 (zh-cn) image-only (no CJK text!).
-        let g1 = fetcher.fetch_sync("3001", 2, Some("vi"));
+        // Tier 1 (en-us) empty -> Tier 2 (zh-cn) image-only (no CJK text!).
+        let g1 = fetcher.fetch_sync("3001", 2, Some("en"));
         assert!(g1.ok);
-        assert!(g1.description.is_empty(), "must never inject zh-cn text into VI HUD");
+        assert!(
+            g1.description.is_empty(),
+            "must never inject zh-cn text into the HUD"
+        );
         assert_eq!(g1.image_url, format!("{}/snez_zh.png", server.base_url()));
         assert_eq!(g1.image_bytes.as_deref(), Some(b"SNEZ_ZH_IMG".as_slice()));
-        assert_eq!(g1.lang, "vi-vn");
+        assert_eq!(g1.lang, "en-us");
+        {
+            let hits = seen.lock().unwrap();
+            assert_eq!(hits.len(), 3);
+            assert!(hits.iter().all(|h| !h.contains("/v1/map/comment/list")));
+            assert!(hits[0].contains("lang=en-us"));
+            assert!(hits[1].contains("lang=zh-cn"));
+            assert_eq!(hits[2], "/snez_zh.png");
+        }
+
+        // en-us text preserved, zh-cn evil hosts rejected -> ja-jp allowlisted screenshot borrowed.
+        seen.lock().unwrap().clear();
+        let g2 = fetcher.fetch_sync("3002", 2, Some("en"));
+        assert!(g2.ok);
+        assert_eq!(g2.description, "Open the mechanism on the left");
+        assert_eq!(g2.image_url, format!("{}/snez_ja.png", server.base_url()));
+        assert_eq!(g2.image_bytes.as_deref(), Some(b"SNEZ_JA_IMG".as_slice()));
+        assert_eq!(g2.lang, "en-us");
         {
             let hits = seen.lock().unwrap();
             assert_eq!(hits.len(), 4);
-            assert!(hits.iter().all(|h| !h.contains("/v1/map/comment/list")));
-            assert!(hits[0].contains("lang=vi-vn"));
-            assert!(hits[1].contains("lang=en-us"));
-            assert!(hits[2].contains("lang=zh-cn"));
-            assert_eq!(hits[3], "/snez_zh.png");
-        }
-
-        // VI text preserved, zh-cn evil hosts rejected -> ja-jp allowlisted screenshot borrowed.
-        seen.lock().unwrap().clear();
-        let g2 = fetcher.fetch_sync("3002", 2, Some("vi"));
-        assert!(g2.ok);
-        assert_eq!(g2.description, "Mở cơ quan bên trái");
-        assert_eq!(g2.image_url, format!("{}/snez_ja.png", server.base_url()));
-        assert_eq!(g2.image_bytes.as_deref(), Some(b"SNEZ_JA_IMG".as_slice()));
-        assert_eq!(g2.lang, "vi-vn");
-        {
-            let hits = seen.lock().unwrap();
-            assert_eq!(hits.len(), 5);
-            assert!(hits[2].contains("lang=zh-cn"));
-            assert!(hits[3].contains("lang=ja-jp"));
-            assert_eq!(hits[4], "/snez_ja.png");
+            assert!(hits[1].contains("lang=zh-cn"));
+            assert!(hits[2].contains("lang=ja-jp"));
+            assert_eq!(hits[3], "/snez_ja.png");
         }
     }
 
@@ -3146,9 +3034,9 @@ mod tests {
         assert_eq!(provider.provider_name(), "hoyolab");
         assert!(provider.is_fetchable("4001"));
         assert!(!provider.is_fetchable("bad_pin"));
-        assert!(provider.get_cached("4001", Some("vi")).is_none());
+        assert!(provider.get_cached("4001", Some("en")).is_none());
 
-        let sync_guide = provider.fetch_guide("4001", 2, Some("vi"));
+        let sync_guide = provider.fetch_guide("4001", 2, Some("en"));
         assert!(sync_guide.ok);
         assert_eq!(sync_guide.description, "Provider tip");
         assert_eq!(sync_guide.lang, "en-us");
@@ -3160,13 +3048,13 @@ mod tests {
             Box::new(move |g| {
                 let _ = tx.send(g);
             }),
-            Some("vi")
+            Some("en")
         ));
         let async_guide = rx.recv_timeout(Duration::from_secs(3)).expect("async guide");
         assert!(async_guide.ok);
         assert_eq!(async_guide.description, "Provider tip");
-        assert!(provider.get_cached("4001", Some("vi")).is_some());
-        assert!(!provider.is_loading("4001", Some("vi")));
+        assert!(provider.get_cached("4001", Some("en")).is_some());
+        assert!(!provider.is_loading("4001", Some("en")));
     }
 
     #[test]
@@ -3537,7 +3425,7 @@ mod tests {
     #[test]
     fn community_guide_with_one_suggestion_reports_single() {
         let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
-            lang_getter: Arc::new(|| "vi".to_owned()),
+            lang_getter: Arc::new(|| "en".to_owned()),
             fetch_json: Some(Arc::new(|_| {
                 Ok(json!({"data": {"summary": {"content": "On the roof."}, "comments": []}}))
             })),
@@ -3547,7 +3435,7 @@ mod tests {
         let pid = "appsample:5";
         fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
         let g = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
-        // English summary is the fallback for a Vietnamese HUD, like HoYoLAB's en-us tier.
+        // English summary is used for the HUD, like HoYoLAB's en-us tier.
         assert_eq!(g.description, "On the roof.");
         assert!(g.image_url.is_empty());
         assert_eq!(g.suggestion, Some((1, 1)));
@@ -3556,11 +3444,17 @@ mod tests {
 
     #[test]
     fn inline_provider_text_follows_hoyolab_language_rule() {
-        let fetcher = PinGuideFetcher::new_offline(Arc::new(|| "vi".to_owned()));
+        let fetcher = PinGuideFetcher::new_offline(Arc::new(|| "en".to_owned()));
         fetcher.register_inline_guide("kongying:1", "宝箱在箱子后面", "", None);
-        assert!(fetcher.get_cached("kongying:1", None).is_none(), "CJK-only text kept out of a VI HUD");
-        fetcher.register_inline_guide("kongying:2", "Rương sau thùng gỗ", "", None);
-        assert_eq!(fetcher.get_cached("kongying:2", None).unwrap().description, "Rương sau thùng gỗ");
+        assert!(
+            fetcher.get_cached("kongying:1", None).is_none(),
+            "CJK-only text kept out of the HUD"
+        );
+        fetcher.register_inline_guide("kongying:2", "Chest behind the wooden crate", "", None);
+        assert_eq!(
+            fetcher.get_cached("kongying:2", None).unwrap().description,
+            "Chest behind the wooden crate"
+        );
 
         // A pin with a community source is left to the community job.
         fetcher.register_community_source("appsample:7", CommunitySource::appsample("o3", "7").unwrap());

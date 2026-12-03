@@ -35,7 +35,6 @@ pub const ID_OPEN_DIAG: u32 = 1003;
 pub const ID_OPEN_CONFIG: u32 = 1004;
 pub const ID_QUIT: u32 = 1005;
 pub const ID_LAUNCH_BORDERLESS: u32 = 1006;
-pub const ID_SUPPORT: u32 = 1007;
 pub const ID_CHECK_UPDATE: u32 = 1008;
 pub const ID_STOP_SESSION_REC: u32 = 1009;
 
@@ -106,9 +105,9 @@ impl TrayState {
 
     pub const fn default_tooltip(self) -> &'static str {
         match self {
-            Self::Connected => "Genshin Helper v5.0 — Đang kết nối Web Map",
-            Self::Idle => "Genshin Helper v5.0 — Đang chạy (Chờ mở HoYoLAB Map)",
-            Self::Paused => "Genshin Helper v5.0 — Tạm dừng (Standby 0% CPU)",
+            Self::Connected => "Genshin Helper v5.0 — Connected to Web Map",
+            Self::Idle => "Genshin Helper v5.0 — Running (waiting for HoYoLAB Map)",
+            Self::Paused => "Genshin Helper v5.0 — Paused (standby, 0% CPU)",
             Self::Offline => "Genshin Helper v5.0 — Offline",
         }
     }
@@ -231,11 +230,6 @@ pub fn build_menu_items_with_update_state(
             is_separator: false,
         },
         TrayMenuItem {
-            cmd_id: ID_SUPPORT,
-            label: t_lang("tray.menu.support", lang, &[]),
-            is_separator: false,
-        },
-        TrayMenuItem {
             cmd_id: 0,
             label: String::new(),
             is_separator: true,
@@ -353,7 +347,6 @@ pub struct TrayCallbacks {
     pub on_open_config_dir: Option<TrayCallback>,
     pub on_quit: Option<TrayCallback>,
     pub on_launch_borderless: Option<TrayCallback>,
-    pub on_open_support: Option<TrayCallback>,
     pub on_check_update: Option<TrayCallback>,
     pub on_stop_session_rec: Option<TrayCallback>,
 }
@@ -503,11 +496,7 @@ impl TrayShared {
 
         let mut items = Vec::new();
         if session_rec_active {
-            let stop_label = if lang.as_deref() == Some("en") {
-                "⏹ Stop Session Recording"
-            } else {
-                "⏹ Dừng ghi phiên (Stop Recording)"
-            };
+            let stop_label = "⏹ Stop Session Recording";
             items.push(TrayMenuItem {
                 cmd_id: ID_STOP_SESSION_REC,
                 label: stop_label.to_owned(),
@@ -633,9 +622,6 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 ID_CHECK_UPDATE => {
                     TrayShared::dispatch_cb(shared.callbacks.on_check_update.as_ref());
-                }
-                ID_SUPPORT => {
-                    TrayShared::dispatch_cb(shared.callbacks.on_open_support.as_ref());
                 }
                 ID_STOP_SESSION_REC => {
                     TrayShared::dispatch_cb(shared.callbacks.on_stop_session_rec.as_ref());
@@ -1008,13 +994,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn menu_items_match_contract_in_vi_and_en() {
-        for lang in [Some("vi"), Some("en")] {
+    fn menu_items_match_contract_in_en() {
+        {
+            let lang = Some("en");
             let active_items = build_menu_items(true, lang);
             let paused_items = build_menu_items(false, lang);
 
-            assert_eq!(active_items.len(), 11);
-            assert_eq!(paused_items.len(), 11);
+            assert_eq!(active_items.len(), 10);
+            assert_eq!(paused_items.len(), 10);
 
             assert_eq!(active_items[0].cmd_id, ID_TOGGLE_ENGINE);
             assert_ne!(active_items[0].label, paused_items[0].label);
@@ -1025,10 +1012,9 @@ mod tests {
                 .enumerate()
                 .filter_map(|(i, it)| it.is_separator.then_some(i))
                 .collect();
-            assert_eq!(seps, vec![3, 6, 9]);
+            assert_eq!(seps, vec![3, 6, 8]);
 
             assert!(active_items.iter().any(|i| i.cmd_id == ID_CHECK_UPDATE));
-            assert!(active_items.iter().any(|i| i.cmd_id == ID_SUPPORT));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_QUIT));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_MAP));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_LAUNCH_BORDERLESS));
@@ -1064,11 +1050,8 @@ mod tests {
     #[test]
     fn tooltip_composition_handles_states_unknown_and_uipi_warning() {
         for state in TrayState::ALL {
-            let vi = get_tooltip(state, Some("vi"), false);
             let en = get_tooltip(state, Some("en"), false);
-            assert!(!vi.is_empty());
             assert!(!en.is_empty());
-            assert_ne!(vi, state.tooltip_key());
             assert_ne!(en, state.tooltip_key());
         }
 
@@ -1132,7 +1115,7 @@ mod tests {
 
         tray.set_state(TrayState::Connected, "", Some(true));
         tray.set_uipi_warning(true);
-        tray.set_language(Some("vi"));
+        tray.set_language(Some("en"));
         tray.set_state_str("paused", "", None);
         tray.close();
 

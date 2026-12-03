@@ -1,4 +1,4 @@
-//! Shared bilaterally symmetrical **Tinh Tú (Star Dart)** renderer for all Teyvat Craft overlays.
+//! Shared bilaterally symmetrical **Star Dart** renderer for all Teyvat Craft overlays.
 
 use tiny_skia::{
     FillRule, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
@@ -103,7 +103,7 @@ fn solid_paint(rgba: [u8; 4]) -> Paint<'static> {
     p
 }
 
-/// Draws the harmonized **Tinh Tú (Star Dart)** pointer centered around `(cx, cy)`.
+/// Draws the harmonized **Star Dart** pointer centered around `(cx, cy)`.
 ///
 /// `angle_rad_cw_from_up` points straight up at `0.0` and clockwise with increasing radians.
 #[allow(clippy::too_many_arguments)]

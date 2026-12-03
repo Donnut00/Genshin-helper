@@ -243,10 +243,10 @@ mod tests {
     #[test]
     fn write_json_atomic_uses_4_space_utf8_and_cleans_temps() {
         let base = make_temp_dir("utf8");
-        let target = base.join("tiếng_việt").join("thiết_lập.json");
+        let target = base.join("dossier_é").join("réglages_日本.json");
         let payload = json!({
-            "language": "vi",
-            "instructions": "Ngôn ngữ tiếng Việt — phím tắt",
+            "language": "fr",
+            "instructions": "Paramètres éèàùç — raccourcis 日本語",
             "nested": {
                 "enabled": true
             }
@@ -255,7 +255,7 @@ mod tests {
         write_json_atomic(&target, &payload).expect("write_json_atomic");
 
         let text = std::fs::read_to_string(&target).expect("read back utf8 json");
-        assert!(text.contains("\n    \"instructions\": \"Ngôn ngữ tiếng Việt — phím tắt\""));
+        assert!(text.contains("\n    \"instructions\": \"Paramètres éèàùç — raccourcis 日本語\""));
         assert!(text.contains("\n        \"enabled\": true"));
         assert!(!text.contains("\\u"));
 
@@ -265,7 +265,7 @@ mod tests {
             .filter_map(|e| e.ok())
             .collect();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].file_name(), "thiết_lập.json");
+        assert_eq!(entries[0].file_name(), "réglages_日本.json");
 
         let _ = std::fs::remove_dir_all(&base);
     }

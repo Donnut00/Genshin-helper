@@ -8,7 +8,6 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub const VALID_LANGUAGES: [&str; 3] = ["auto", "vi", "en"];
 pub const VALID_GUIDE_ZOOM_MODES: [&str; 3] = ["cycle", "compact", "large"];
 pub const VALID_MMAP_OVERLAY_MODES: [&str; 3] = ["full", "minimal", "off"];
 pub const VALID_AUTO_UPDATE_MODES: [&str; 3] = ["auto_download", "notify_only", "off"];
@@ -47,7 +46,7 @@ pub const DEFAULT_STEAM_CONTROLLER_DOUBLE_TAP_MS: u64 = 300;
 pub const STEAM_CONTROLLER_DOUBLE_TAP_MS_MIN: u64 = 100;
 pub const STEAM_CONTROLLER_DOUBLE_TAP_MS_MAX: u64 = 1000;
 
-pub const DEFAULT_INSTRUCTIONS_VI: &str = "Cấu hình phím tắt cho Genshin Helper. Hỗ trợ: mouse4, mouse5, middle, alt+f11, alt+f12, alt+q, f10, alt+mouse4, ctrl+q, v.v. Bạn có thể sửa trực tiếp tại đây hoặc click vào biểu tượng bánh răng trên Web Map.";
+pub const DEFAULT_INSTRUCTIONS: &str = "Hotkey configuration for Genshin Helper. Supported: mouse4, mouse5, middle, alt+f11, alt+f12, alt+q, f10, alt+mouse4, ctrl+q, etc. You can edit it directly here or click the gear icon on the Web Map.";
 
 /// Native read-only Steam Controller (Triton, 4 back buttons: `L4`, `R4`, `L5`, `R5`) HID
 /// back-button mapping.
@@ -395,7 +394,7 @@ impl Default for AppConfig {
             ws_port: crate::DEFAULT_SYNC_PORT,
             auto_sync_m: true,
             single_monitor_mode: false,
-            language: "auto".to_owned(),
+            language: "en".to_owned(),
             minimap_tracking: true,
             nav_hud_enabled: true,
             nav_hud_capture_visible: false,
@@ -413,7 +412,7 @@ impl Default for AppConfig {
             auto_check_app_updates: true,
             hoyolab_sync: HoyolabSyncConfig::default(),
             steam_controller: SteamControllerConfig::default(),
-            instructions: DEFAULT_INSTRUCTIONS_VI.to_owned(),
+            instructions: DEFAULT_INSTRUCTIONS.to_owned(),
         }
     }
 }
@@ -593,12 +592,9 @@ impl AppConfig {
             self.lan_companion_port = crate::DEFAULT_LAN_PORT;
         }
 
-        let lang = self.language.trim().to_ascii_lowercase();
-        self.language = if VALID_LANGUAGES.contains(&lang.as_str()) {
-            lang
-        } else {
-            "auto".to_owned()
-        };
+        // English-only app: the `language` key is kept for compatibility, any value (including
+        // legacy settings from older configs) normalizes to "en".
+        self.language = "en".to_owned();
 
         let pos = self.nav_hud_position.trim().to_ascii_lowercase();
         self.nav_hud_position = if pos.is_empty() {
@@ -669,7 +665,7 @@ impl AppConfig {
         };
 
         if self.instructions.trim().is_empty() {
-            self.instructions = DEFAULT_INSTRUCTIONS_VI.to_owned();
+            self.instructions = DEFAULT_INSTRUCTIONS.to_owned();
         }
 
         let app_upd = self.app_update_mode.trim().to_ascii_lowercase();
@@ -1013,7 +1009,7 @@ mod tests {
         assert_eq!(cfg.hotkey, "alt+f10");
         assert_eq!(cfg.hotkey_sync, "alt+f10");
         assert_eq!(cfg.audio_volume, 100);
-        assert_eq!(cfg.language, "auto");
+        assert_eq!(cfg.language, "en");
         assert_eq!(cfg.nav_hud_custom_pos, Some([0.1235, 0.5]));
         assert_eq!(cfg.nav_hud_guide_zoom_mode, "large");
         // Missing `hoyolab_sync` block falls back cleanly to defaults
@@ -1063,7 +1059,8 @@ mod tests {
             let cfg = AppConfig::from_json_str(&raw).expect("per-field tolerance");
             assert_eq!(cfg.lan_companion_port, 8766);
             assert_eq!(cfg.ws_port, 8765);
-            assert_eq!(cfg.language, "vi");
+            // Legacy language values load fine and normalize to English.
+            assert_eq!(cfg.language, "en");
             assert!(!cfg.audio_enabled);
         }
 
@@ -1106,7 +1103,7 @@ mod tests {
         assert!(cfg_path.is_file());
         let saved_text = std::fs::read_to_string(&cfg_path).expect("read saved config");
         assert!(saved_text.contains("\n    \"hotkey\": \"alt+f11\""));
-        assert!(saved_text.contains("Cấu hình phím tắt"));
+        assert!(saved_text.contains("Hotkey configuration"));
 
         // Corrupt user file must NOT be overwritten
         std::fs::write(&cfg_path, "{corrupt user edit").expect("write corrupt");

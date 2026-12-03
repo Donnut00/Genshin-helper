@@ -3,12 +3,11 @@
 
 A key nobody reads usually means a feature that was planned and never built. The Alt+F12
 "diagnostic saved" toast sat as an unused `toast.diagnostic_saved` key from v5.3 until 2026-11-28
-while the hotkey stayed silent in game. Rules, checked against `assets/locales/{vi,en}.json`:
+while the hotkey stayed silent in game. Rules, checked against `assets/locales/en.json`:
 
-1. vi and en have the same keys.
-2. Each key appears as a string literal (`"key"`) somewhere under `rust/crates/**/*.rs`, or is
+1. Each key appears as a string literal (`"key"`) somewhere under `rust/crates/**/*.rs`, or is
    listed in `scripts/locale_unused_allowlist.json` with a reason.
-3. The allowlist holds no stale entries: no key that is now used and no key that no longer exists.
+2. The allowlist holds no stale entries: no key that is now used and no key that no longer exists.
 
 Usage: python scripts/check_locale_keys.py [--repo <root>]   (exit 0 pass, 1 fail)
 """
@@ -115,18 +114,12 @@ def rust_sources(root: Path) -> str:
 
 def check(root: Path) -> list[str]:
     errors: list[str] = []
-    vi = load_json(root / "assets" / "locales" / "vi.json")
     en = load_json(root / "assets" / "locales" / "en.json")
     allow_path = root / "scripts" / "locale_unused_allowlist.json"
     allow = load_json(allow_path).get("keys", {}) if allow_path.exists() else {}
 
-    for key in sorted(set(vi) - set(en)):
-        errors.append(f"{key}: in vi.json but missing from en.json")
-    for key in sorted(set(en) - set(vi)):
-        errors.append(f"{key}: in en.json but missing from vi.json")
-
     src = rust_sources(root)
-    keys = sorted(set(vi) | set(en))
+    keys = sorted(en)
     for key in keys:
         used = f'"{key}"' in src
         if not used and key not in allow:

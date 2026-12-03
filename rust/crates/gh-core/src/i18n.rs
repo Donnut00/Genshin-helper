@@ -1,20 +1,19 @@
-//! Bilingual VI/EN localization translator with embedded `locales/{vi,en}.json`.
+//! English-only localization translator with embedded `locales/en.json`.
 //! Ported from `src/i18n.py`.
 
 use crate::traits::LocaleProvider;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{OnceLock, RwLock};
 
-const VI_JSON: &str = include_str!("../../../../assets/locales/vi.json");
 const EN_JSON: &str = include_str!("../../../../assets/locales/en.json");
 
-pub const SUPPORTED_LANGUAGES: [&str; 2] = ["vi", "en"];
+pub const SUPPORTED_LANGUAGES: [&str; 1] = ["en"];
 pub const DEFAULT_LANGUAGE: &str = "en";
 
 static GLOBAL_TRANSLATOR: OnceLock<Translator> = OnceLock::new();
 
-/// Normalizes explicit tags (`"vi"`, `"VI-VN"`, `"vietnamese"`, `"en_US"`, `"english"`) -> `Some("vi"|"en")`.
-/// Returns `None` for `None`, `""`, `"auto"`, `"system"`, `"default"`, or unknown tags.
+/// Normalizes explicit tags (`"en"`, `"en_US"`, `"english"`) -> `Some("en")`.
+/// Returns `None` for `None`, `""`, `"auto"`, `"system"`, `"default"`, or any other tag.
 pub fn normalize_lang_code(raw: Option<&str>) -> Option<&'static str> {
     let raw = raw?.trim();
     if raw.is_empty() {
@@ -34,9 +33,6 @@ pub fn normalize_lang_code(raw: Option<&str>) -> Option<&'static str> {
         return None;
     }
 
-    if base == "vi" || base.starts_with("vi-") || base.starts_with("vietnamese") {
-        return Some("vi");
-    }
     if base == "en" || base.starts_with("en-") || base.starts_with("english") {
         return Some("en");
     }
@@ -44,7 +40,7 @@ pub fn normalize_lang_code(raw: Option<&str>) -> Option<&'static str> {
 }
 
 /// Resolves language with priority:
-/// explicit (`"vi"`/`"en"`) > `provider.system_language_tag()` > env (`LC_ALL`, `LC_MESSAGES`, `LANG`) > `"en"`.
+/// explicit (`"en"`) > `provider.system_language_tag()` > env (`LC_ALL`, `LC_MESSAGES`, `LANG`) > `"en"`.
 pub fn resolve_language(
     setting: Option<&str>,
     provider: Option<&dyn LocaleProvider>,
@@ -85,11 +81,8 @@ pub struct Translator {
 impl Translator {
     pub fn embedded(setting: Option<&str>, provider: Option<&dyn LocaleProvider>) -> Self {
         let mut bundles = HashMap::new();
-        let vi_map: HashMap<String, String> =
-            serde_json::from_str(VI_JSON).expect("embedded vi.json must be valid JSON");
         let en_map: HashMap<String, String> =
             serde_json::from_str(EN_JSON).expect("embedded en.json must be valid JSON");
-        bundles.insert("vi".to_owned(), vi_map);
         bundles.insert("en".to_owned(), en_map);
         Self::from_bundles(bundles, setting, provider)
     }
@@ -252,7 +245,6 @@ pub fn t_lang(key: &str, lang: Option<&str>, args: &[(&str, &str)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     struct MockLocale(&'static str);
     impl LocaleProvider for MockLocale {
@@ -261,52 +253,16 @@ mod tests {
         }
     }
 
-    fn extract_placeholders(s: &str) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        let mut chars = s.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '{' {
-                if chars.peek() == Some(&'{') {
-                    chars.next();
-                    continue;
-                }
-                let mut name = String::new();
-                for inner in chars.by_ref() {
-                    if inner == '}' {
-                        break;
-                    }
-                    name.push(inner);
-                }
-                if !name.is_empty() {
-                    out.insert(name);
-                }
-            }
-        }
-        out
-    }
-
     #[test]
-    fn embedded_vi_and_en_bundles_have_exact_key_and_placeholder_parity() {
+    fn embedded_en_bundle_is_complete_and_non_empty() {
         let tr = Translator::embedded(Some("en"), None);
-        let vi = tr.get_locale_dict("vi");
         let en = tr.get_locale_dict("en");
 
-        assert!(vi.len() >= 99);
-        assert_eq!(vi.len(), en.len());
+        assert!(en.len() >= 99);
+        assert!(tr.get_locale_dict("xx").len() == en.len());
 
-        let vi_keys: BTreeSet<_> = vi.keys().collect();
-        let en_keys: BTreeSet<_> = en.keys().collect();
-        assert_eq!(vi_keys, en_keys);
-
-        for (k, v) in &vi {
-            assert!(!v.trim().is_empty(), "empty vi value for {k}");
-            let en_v = &en[k];
-            assert!(!en_v.trim().is_empty(), "empty en value for {k}");
-            assert_eq!(
-                extract_placeholders(v),
-                extract_placeholders(en_v),
-                "placeholder mismatch for {k}"
-            );
+        for (k, v) in &en {
+            assert!(!v.trim().is_empty(), "empty en value for {k}");
         }
 
         for required in [
@@ -322,53 +278,50 @@ mod tests {
             "hdr.warning.title",
         ] {
             assert!(
-                vi.keys().any(|k| k == required || k.starts_with(required)),
+                en.keys().any(|k| k == required || k.starts_with(required)),
                 "missing domain key/prefix: {required}"
             );
         }
     }
 
     #[test]
-    fn resolve_language_priority_with_locale_provider() {
-        let vi_prov = MockLocale("vi-VN");
+    fn resolve_language_is_always_english() {
         let en_prov = MockLocale("en_US.UTF-8");
         let fr_prov = MockLocale("fr-FR");
+        let other_prov = MockLocale("ja-JP");
 
-        assert_eq!(resolve_language(Some("vi"), Some(&en_prov)), "vi");
-        assert_eq!(resolve_language(Some("ENGLISH"), Some(&vi_prov)), "en");
-        assert_eq!(resolve_language(Some("auto"), Some(&vi_prov)), "vi");
+        assert_eq!(resolve_language(Some("en"), Some(&fr_prov)), "en");
+        assert_eq!(resolve_language(Some("ENGLISH"), Some(&fr_prov)), "en");
+        assert_eq!(resolve_language(Some("auto"), Some(&en_prov)), "en");
         assert_eq!(resolve_language(Some("system"), Some(&en_prov)), "en");
-        assert_eq!(resolve_language(None, Some(&vi_prov)), "vi");
+        assert_eq!(resolve_language(None, Some(&en_prov)), "en");
         assert_eq!(resolve_language(Some("auto"), Some(&fr_prov)), "en");
+        // Unsupported explicit/system languages resolve to English.
+        assert_eq!(resolve_language(Some("de"), Some(&en_prov)), "en");
+        assert_eq!(resolve_language(Some("auto"), Some(&other_prov)), "en");
+        assert_eq!(resolve_language(None, Some(&other_prov)), "en");
     }
 
     #[test]
     fn translator_fallback_and_safe_format_dict() {
         let mut bundles = HashMap::new();
-        let mut vi = HashMap::new();
-        vi.insert("empty_val".to_owned(), "".to_owned());
-        vi.insert("ws_val".to_owned(), "   \t\n  ".to_owned());
-        vi.insert("both_empty".to_owned(), "   ".to_owned());
-        vi.insert("greet".to_owned(), "Xin chào {name}, map {map}!".to_owned());
-
         let mut en = HashMap::new();
-        en.insert("empty_val".to_owned(), "Fallback EN".to_owned());
-        en.insert("ws_val".to_owned(), "Whitespace EN".to_owned());
-        en.insert("both_empty".to_owned(), "".to_owned());
+        en.insert("empty_val".to_owned(), "".to_owned());
+        en.insert("ws_val".to_owned(), "   \t\n  ".to_owned());
+        en.insert("both_empty".to_owned(), "   ".to_owned());
         en.insert("en_only".to_owned(), "Only English".to_owned());
-
-        bundles.insert("vi".to_owned(), vi);
+        en.insert("greet".to_owned(), "Hello {name}, map {map}!".to_owned());
         bundles.insert("en".to_owned(), en);
 
-        let tr = Translator::from_bundles(bundles, Some("vi"), None);
-        assert_eq!(tr.t("empty_val", &[]), "Fallback EN");
-        assert_eq!(tr.t("ws_val", &[]), "Whitespace EN");
+        let tr = Translator::from_bundles(bundles, Some("en"), None);
+        assert_eq!(tr.t("empty_val", &[]), "empty_val");
+        assert_eq!(tr.t("ws_val", &[]), "ws_val");
         assert_eq!(tr.t("both_empty", &[]), "both_empty");
         assert_eq!(tr.t("en_only", &[]), "Only English");
         assert_eq!(tr.t("missing.key", &[]), "missing.key");
         assert_eq!(
             tr.t("greet", &[("name", "Traveler")]),
-            "Xin chào Traveler, map {map}!"
+            "Hello Traveler, map {map}!"
         );
     }
 
@@ -377,7 +330,7 @@ mod tests {
         let tr = Translator::embedded(Some("en"), None);
         let floor_msg = tr.t_lang(
             "hud.state.floor_mismatch",
-            Some("vi"),
+            Some("en"),
             &[("player_floor", "G"), ("target_floor", "B2")],
         );
         assert!(floor_msg.contains("G") && floor_msg.contains("B2"));
@@ -391,7 +344,7 @@ mod tests {
 
         let map_msg = tr.t_lang(
             "toast.map_update.updated_detail",
-            Some("vi"),
+            Some("en"),
             &[("count", "12")],
         );
         assert!(map_msg.contains("12") && !map_msg.contains("{count}"));
@@ -399,14 +352,15 @@ mod tests {
 
     #[test]
     fn get_locale_dict_falls_back_to_default_en_for_auto_and_unknown_without_env_leakage() {
-        let tr = Translator::embedded(Some("vi"), None);
+        let tr = Translator::embedded(Some("en"), None);
         let en = tr.get_locale_dict("en");
         assert_eq!(normalize_lang_code(Some("auto")), None);
         assert_eq!(normalize_lang_code(Some("unknown")), None);
+        assert_eq!(normalize_lang_code(Some("de")), None);
         assert_eq!(tr.get_locale_dict("auto"), en);
         assert_eq!(tr.get_locale_dict("system"), en);
         assert_eq!(tr.get_locale_dict("unknown"), en);
         assert_eq!(tr.get_locale_dict(""), en);
-        assert_eq!(tr.get_locale_dict("VI-VN"), tr.get_locale_dict("vi"));
+        assert_eq!(tr.get_locale_dict("EN-us"), en);
     }
 }

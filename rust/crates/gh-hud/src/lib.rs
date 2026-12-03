@@ -1,4 +1,4 @@
-//! Overlay HUD & Vietnamese PNG annotation crate: Win32 `UpdateLayeredWindow` +
+//! Overlay HUD & PNG annotation crate: Win32 `UpdateLayeredWindow` +
 //! `tiny-skia` + `cosmic-text` (pre-baked 2-layer `<0.4 ms/frame`, zero D3D/DXGI contention).
 //!
 //! Acyclic dependency: depends ONLY on `gh-core` + `gh-win32`.

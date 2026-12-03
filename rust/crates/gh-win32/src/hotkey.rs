@@ -1396,12 +1396,9 @@ mod tests {
         assert_eq!(pm.mouse_btn.as_deref(), Some("mouse4"));
         assert_eq!(pm.clean_str, "alt+mouse4");
 
-        assert_eq!(
-            format_display_name("alt+mouse4"),
-            "Alt + Mouse 4 (Chuột hông)"
-        );
-        assert_eq!(format_display_name("middle"), "Chuột giữa (Con lăn)");
-        assert_eq!(format_display_name("right"), "Chuột phải");
+        assert_eq!(format_display_name("alt+mouse4"), "Alt + Mouse 4 (Side)");
+        assert_eq!(format_display_name("middle"), "Middle Click (Wheel)");
+        assert_eq!(format_display_name("right"), "Right Click");
         assert_eq!(format_display_name(""), "");
     }
 

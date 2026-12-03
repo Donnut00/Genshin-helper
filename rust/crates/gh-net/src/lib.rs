@@ -1,6 +1,6 @@
 //! Networking crate: 127.0.0.1 Sync HTTP Server with lossless `/poll?since=<seq>`,
 //! opt-in LAN Companion HTTP/WebSocket + QR SVG, in-process HoYoLAB dataset sync,
-//! non-blocking HD/underground tile providers, and bilingual Pin Guide fetcher.
+//! non-blocking HD/underground tile providers, and Pin Guide fetcher.
 //!
 //! Acyclic dependency: depends ONLY on `gh-core`.
 

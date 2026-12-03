@@ -54,7 +54,7 @@ pub const HEADING_STUTTER_RESUME_JERK_DEG: f64 = 10.0;
 pub const HEADING_STUTTER_MAX_STALL_STEPS: usize = 3;
 pub const REBLESS_HEADING_STABILITY_NOTE: &str =
     "re-bless needed for heading stability (blessed_poses.jsonl lacks body_heading/camera_heading)";
-pub const DEFAULT_QA_POLICY: &str = "Agent KHÔNG được chạy --bless, sửa baseline hay nới ngưỡng khi chưa có người dùng đồng ý. / Agents MUST NOT run --bless, modify this baseline, or relax thresholds without explicit user approval.";
+pub const DEFAULT_QA_POLICY: &str = "Agents MUST NOT run --bless, modify this baseline, or relax thresholds without explicit user approval.";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QaThresholds {
@@ -1252,17 +1252,17 @@ pub fn evaluate_session_against_baseline(
     }
     if cmp.frame_count_mismatch {
         reasons.push(format!(
-            "số frame khác blessed ({} != {})",
+            "frame count differs from blessed ({} != {})",
             cmp.actual_frames, cmp.blessed_frames
         ));
     }
     if cmp.map_mismatches > eff.max_map_mismatches {
         let first = cmp
             .first_map_mismatch_idx
-            .map(|f| format!(", đầu tiên f={f}"))
+            .map(|f| format!(", first f={f}"))
             .unwrap_or_default();
         reasons.push(format!(
-            "lệch map_id {} frame (ngưỡng {}{})",
+            "map_id mismatch on {} frames (threshold {}{})",
             cmp.map_mismatches, eff.max_map_mismatches, first
         ));
     }
@@ -1273,23 +1273,23 @@ pub fn evaluate_session_against_baseline(
             .unwrap_or_else(|| "-".to_owned());
         let first = cmp
             .first_over_threshold_idx
-            .map(|f| format!(", đầu tiên f={f}"))
+            .map(|f| format!(", first f={f}"))
             .unwrap_or_default();
         reasons.push(format!(
-            "vị trí lệch >{:.1}w: {} frame (max {max_s}, ngưỡng {}{})",
+            "position off by >{:.1}w on {} frames (max {max_s}, threshold {}{})",
             eff.pos_threshold_w, cmp.over_threshold_frames, eff.max_over_threshold_frames, first
         ));
     }
     if cmp.lost_pos_frames > eff.max_lost_pos_frames {
         reasons.push(format!(
-            "mất tracking {} frame so với blessed (ngưỡng {})",
+            "lost tracking on {} frames vs blessed (threshold {})",
             cmp.lost_pos_frames, eff.max_lost_pos_frames
         ));
     }
     let map_m_drop = base.map_m_synced_count.saturating_sub(actual_map_m_synced);
     if map_m_drop > eff.max_map_m_synced_drop {
         reasons.push(format!(
-            "map_m_synced giảm {}→{} (giảm {}, ngưỡng {})",
+            "map_m_synced dropped {}→{} (drop {}, threshold {})",
             base.map_m_synced_count, actual_map_m_synced, map_m_drop, eff.max_map_m_synced_drop
         ));
     }
@@ -1298,7 +1298,7 @@ pub fn evaluate_session_against_baseline(
         .saturating_sub(actual_mmap_view_acquired);
     if view_drop > eff.max_mmap_view_drop {
         reasons.push(format!(
-            "mmap_view_acquired giảm {}→{} (giảm {}, ngưỡng {})",
+            "mmap_view_acquired dropped {}→{} (drop {}, threshold {})",
             base.mmap_view_acquired, actual_mmap_view_acquired, view_drop, eff.max_mmap_view_drop
         ));
     }
@@ -1306,14 +1306,14 @@ pub fn evaluate_session_against_baseline(
         && actual_mmap_view_acquired < min_req
     {
         reasons.push(format!(
-            "mmap_view_acquired {actual_mmap_view_acquired} < ngưỡng CLI {min_req}"
+            "mmap_view_acquired {actual_mmap_view_acquired} < CLI threshold {min_req}"
         ));
     }
     if let Some(max_p95) = overrides.max_p95_pos_delta_w {
         let actual_p95 = cmp.p95_pos_delta_w.unwrap_or(0.0);
         if actual_p95 > max_p95 {
             reasons.push(format!(
-                "p95 pos delta {actual_p95:.3}w > ngưỡng CLI {max_p95:.3}w"
+                "p95 pos delta {actual_p95:.3}w > CLI threshold {max_p95:.3}w"
             ));
         }
     }
@@ -1321,7 +1321,7 @@ pub fn evaluate_session_against_baseline(
         let actual_max = cmp.max_pos_delta_w.unwrap_or(0.0);
         if actual_max > max_lim {
             reasons.push(format!(
-                "max pos delta {actual_max:.3}w > ngưỡng CLI {max_lim:.3}w"
+                "max pos delta {actual_max:.3}w > CLI threshold {max_lim:.3}w"
             ));
         }
     }
@@ -1696,7 +1696,7 @@ fn finalize_session_result(
             status: if passed {
                 "BLESSED".to_owned()
             } else {
-                "KHÔNG ĐẠT".to_owned()
+                "FAIL".to_owned()
             },
             reason: if passed {
                 if notes.is_empty() {
@@ -1745,9 +1745,9 @@ fn finalize_session_result(
         None => QaSessionResult {
             session_name,
             passed: false,
-            status: "KHÔNG ĐẠT".to_owned(),
-            reason: "thiếu phiên trong tests/qa_baseline.json".to_owned(),
-            reasons: vec!["thiếu phiên trong tests/qa_baseline.json".to_owned()],
+            status: "FAIL".to_owned(),
+            reason: "session missing from tests/qa_baseline.json".to_owned(),
+            reasons: vec!["session missing from tests/qa_baseline.json".to_owned()],
             notes: prov_notes,
             frames: report.performance.frames_processed,
             codec,
@@ -1787,14 +1787,14 @@ fn finalize_session_result(
             let mut blessed_heading_smoothness = None;
 
             if !blessed_path.is_file() {
-                reasons.push(format!("thiếu file {BLESSED_POSES_FILENAME}"));
+                reasons.push(format!("missing file {BLESSED_POSES_FILENAME}"));
             } else {
                 match sha256_file(&blessed_path) {
-                    Err(e) => reasons.push(format!("lỗi đọc sha256 blessed: {e}")),
+                    Err(e) => reasons.push(format!("failed to read blessed sha256: {e}")),
                     Ok(actual_sha) => {
                         if !actual_sha.eq_ignore_ascii_case(&base_sess.blessed_poses_sha256) {
                             reasons.push(format!(
-                                "sha256 {BLESSED_POSES_FILENAME} không khớp baseline"
+                                "sha256 of {BLESSED_POSES_FILENAME} does not match baseline"
                             ));
                         } else {
                             blessed_sha256_ok = true;
@@ -1802,7 +1802,7 @@ fn finalize_session_result(
                     }
                 }
                 match load_blessed_poses_with_heading_info(&blessed_path) {
-                    Err(e) => reasons.push(format!("lỗi đọc {BLESSED_POSES_FILENAME}: {e}")),
+                    Err(e) => reasons.push(format!("failed to read {BLESSED_POSES_FILENAME}: {e}")),
                     Ok((blessed_poses, has_heading_fields)) => {
                         let cmp = compare_poses_against_blessed(
                             &blessed_poses,
@@ -1842,9 +1842,9 @@ fn finalize_session_result(
                 session_name,
                 passed,
                 status: if passed {
-                    "ĐẠT".to_owned()
+                    "PASS".to_owned()
                 } else {
-                    "KHÔNG ĐẠT".to_owned()
+                    "FAIL".to_owned()
                 },
                 reason: if passed {
                     if notes.is_empty() {
@@ -2655,8 +2655,8 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
         );
     }
     println!(
-        "Tổng: {passed_sessions}/{total_sessions} {} | thời gian: {total_wall_elapsed_s:.1}s | jobs: {effective_jobs} | cache: {cache_hits}/{total_work} | baseline: {}",
-        if opts.bless { "BLESSED" } else { "ĐẠT" },
+        "Total: {passed_sessions}/{total_sessions} {} | elapsed: {total_wall_elapsed_s:.1}s | jobs: {effective_jobs} | cache: {cache_hits}/{total_work} | baseline: {}",
+        if opts.bless { "BLESSED" } else { "PASS" },
         opts.baseline_path.display()
     );
 
@@ -2881,7 +2881,7 @@ mod tests {
             &th,
             &QaThresholdOverrides::default(),
         );
-        assert!(reasons_lost.iter().any(|r| r.contains("mất tracking")));
+        assert!(reasons_lost.iter().any(|r| r.contains("lost tracking")));
 
         // Identical poses still fail when CLI enforces tighter --min-mmap-view-acquired
         let cmp_same = compare_poses_against_blessed(&blessed, &blessed, th.pos_threshold_w);
@@ -2892,7 +2892,7 @@ mod tests {
         let reasons_strict =
             evaluate_session_against_baseline(&base, &cmp_same, 5, 115, 0, &th, &strict);
         assert_eq!(reasons_strict.len(), 1);
-        assert!(reasons_strict[0].contains("ngưỡng CLI 120"));
+        assert!(reasons_strict[0].contains("CLI threshold 120"));
     }
 
     #[test]
@@ -2992,7 +2992,7 @@ mod tests {
         })
         .unwrap();
         assert!(qa_rep.passed);
-        assert_eq!(qa_rep.sessions[0].status, "ĐẠT");
+        assert_eq!(qa_rep.sessions[0].status, "PASS");
         assert!(qa_rep.sessions[0].blessed_sha256_ok);
         assert_eq!(qa_rep.sessions[0].recording_fidelity, None);
         assert_eq!(
@@ -3022,7 +3022,7 @@ mod tests {
         })
         .unwrap();
         assert!(!tamper_rep.passed);
-        assert_eq!(tamper_rep.sessions[0].status, "KHÔNG ĐẠT");
+        assert_eq!(tamper_rep.sessions[0].status, "FAIL");
         assert!(!tamper_rep.sessions[0].blessed_sha256_ok);
     }
 
@@ -3317,7 +3317,7 @@ mod tests {
         let reasons =
             evaluate_session_against_baseline(&sess_base, &cmp, 5, 115, 0, &eff, &overrides);
         assert_eq!(reasons.len(), 3, "got: {reasons:?}");
-        assert!(reasons[0].contains("mmap_view_acquired 115 < ngưỡng CLI 120"));
+        assert!(reasons[0].contains("mmap_view_acquired 115 < CLI threshold 120"));
         assert!(reasons[1].contains("p95 pos delta"));
         assert!(reasons[2].contains("max pos delta"));
     }
@@ -3651,7 +3651,7 @@ mod tests {
         let row_with_live = QaSessionResult {
             session_name: "sess_test".to_owned(),
             passed: true,
-            status: "ĐẠT".to_owned(),
+            status: "PASS".to_owned(),
             reason: "ok".to_owned(),
             reasons: vec![],
             notes: vec![],
@@ -4112,7 +4112,7 @@ mod tests {
         .unwrap();
         assert!(qa_rep.passed, "provenance mismatch must NEVER fail QA");
         let res = &qa_rep.sessions[0];
-        assert_eq!(res.status, "ĐẠT");
+        assert_eq!(res.status, "PASS");
         let prov_col = format_prov_col(res.provenance.as_ref());
         let (cur_commit, _) = crate::replay::resolve_current_git_commit_and_root(BUILD_GIT_COMMIT);
         if !cur_commit.eq_ignore_ascii_case("unknown") {
@@ -4167,7 +4167,7 @@ mod tests {
         let mk_row = |fidelity: Option<RecordingFidelityReport>| QaSessionResult {
             session_name: "sess_unrec_test".to_owned(),
             passed: true,
-            status: "ĐẠT".to_owned(),
+            status: "PASS".to_owned(),
             reason: "ok".to_owned(),
             reasons: vec![],
             notes: vec![],
@@ -4285,7 +4285,7 @@ mod tests {
         let row = QaSessionResult {
             session_name: "sess_truth_test".to_owned(),
             passed: true,
-            status: "ĐẠT".to_owned(),
+            status: "PASS".to_owned(),
             reason: "ok".to_owned(),
             reasons: vec![],
             notes: vec![],

@@ -665,8 +665,8 @@ mod tests {
         trunc_body.extend_from_slice(b"abc");
         assert!(read_native_frame(&mut Cursor::new(trunc_body)).is_none());
 
-        // Valid Vietnamese UTF-8 roundtrip
-        let payload = r#"{"cmd":"ping","note":"Kiểm tra tiếng Việt UTF-8"}"#.as_bytes();
+        // Valid non-ASCII UTF-8 roundtrip
+        let payload = r#"{"cmd":"ping","note":"Test UTF-8 éèàùç 日本語"}"#.as_bytes();
         let framed = frame_bytes(payload);
         let decoded = read_native_frame(&mut Cursor::new(framed)).expect("valid frame");
         assert_eq!(decoded, payload);

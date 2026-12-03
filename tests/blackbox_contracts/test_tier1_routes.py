@@ -358,10 +358,11 @@ class TestTier1SyncRoutes(unittest.TestCase):
         self.assertEqual(data["broadcasted"]["lat"], 42.5)
 
     def test_16_set_language(self) -> None:
-        r_vi = self.client.post_json("/set_language", {"language": "vi"})
-        self.assertEqual(r_vi.status, 200)
-        assert_cors_pna_headers(self, r_vi)
-        self.assertEqual(r_vi.json(), {"ok": True, "language": "vi", "resolved": "vi"})
+        # English-only: any requested language (including legacy values) resolves to "en".
+        r_fr = self.client.post_json("/set_language", {"language": "fr"})
+        self.assertEqual(r_fr.status, 200)
+        assert_cors_pna_headers(self, r_fr)
+        self.assertEqual(r_fr.json(), {"ok": True, "language": "en", "resolved": "en"})
 
         r_en = self.client.post_json("/set_language", {"language": "en"})
         self.assertEqual(r_en.status, 200)

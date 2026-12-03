@@ -13,7 +13,7 @@
 //! not landscape, which are almost never game screenshots.
 //!
 //! Text follows the HoYoLAB guide rules (`pin_guide::fetch_sync_inner`): the player's language,
-//! then English, and never CJK-only text in a Vietnamese or English HUD.
+//! then English, and never CJK-only text in the English HUD.
 
 use serde_json::Value;
 
@@ -95,8 +95,8 @@ pub fn is_cjk_dominant(text: &str) -> bool {
     letters > 0 && cjk * 10 > letters * 3
 }
 
-/// Drops text the HUD cannot show to a Vietnamese or English player (HoYoLAB rule: never put
-/// CJK-only text into a VI/EN guide). `lang_tag` is a HoYoLAB tag such as `vi-vn`.
+/// Drops text the HUD cannot show to an English player (HoYoLAB rule: never put CJK-only
+/// text into an English guide). `lang_tag` is a HoYoLAB tag such as `en-us`.
 pub fn text_for_hud_lang(text: &str, lang_tag: &str) -> String {
     let short = lang_tag.split('-').next().unwrap_or("").to_ascii_lowercase();
     let cjk_reader = matches!(short.as_str(), "zh" | "ja" | "ko");
@@ -190,7 +190,7 @@ fn join_text(summary: &str, own: &str) -> String {
 
 /// Builds the ordered suggestion list from a comments-cache response.
 ///
-/// `lang_tag` is the HUD's HoYoLAB tag (`vi-vn` / `en-us`). `official_text` / `official_image`
+/// `lang_tag` is the HUD's HoYoLAB tag (`en-us`). `official_text` / `official_image`
 /// are what the extension already sent for the pin (the image is the site's item picture).
 pub fn build_suggestions(
     body: &Value,
@@ -205,7 +205,7 @@ pub fn build_suggestions(
         .and_then(|s| s.get("content"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    // The summary is written in English by the site; it is the English fallback for VI players.
+    // The summary is written in English by the site; it is the English text for the HUD.
     let summary = text_for_hud_lang(&tidy_text(summary_raw), lang_tag);
     let official_text = text_for_hud_lang(&tidy_text(official_text), lang_tag);
     let lead_text = if summary.is_empty() { official_text.clone() } else { summary.clone() };
@@ -355,20 +355,22 @@ mod tests {
 
     #[test]
     fn text_uses_player_language_then_english_and_never_cjk() {
-        let s = build_suggestions(&thread(), "vi-vn", "", "");
-        // Russian post: no Vietnamese translation, so its English translation.
+        let s = build_suggestions(&thread(), "en-us", "", "");
+        // Russian post: shown through its English translation.
         assert!(s[2].text.ends_with("\u{201C}behind the boxes below\u{201D}"), "{}", s[2].text);
         // Chinese-only post: the image stays, its words do not.
         assert_eq!(s[3].text, "Behind the crates at the bottom of the stairs.");
         // Emoji stripped from untagged Latin text.
         assert!(s[4].text.ends_with("\u{201C}ok right here\u{201D}"), "{}", s[4].text);
 
-        let vi_post = json!({"data": {"comments": [
-            {"content": "sau thùng gỗ", "lang": "vi", "vote": 5, "image": "/gim/comments/o1/1/a.jpg",
+        let fr_post = json!({"data": {"comments": [
+            {"content": "derrière la caisse en bois", "lang": "fr", "vote": 5, "image": "/gim/comments/o1/1/a.jpg",
              "trans": {"en": "behind the crate"}}
         ]}});
-        assert_eq!(build_suggestions(&vi_post, "vi-vn", "", "")[0].text, "sau thùng gỗ");
-        assert_eq!(build_suggestions(&vi_post, "en-us", "", "")[0].text, "behind the crate");
+        assert_eq!(
+            build_suggestions(&fr_post, "en-us", "", "")[0].text,
+            "behind the crate"
+        );
     }
 
     #[test]
@@ -411,11 +413,19 @@ mod tests {
     }
 
     #[test]
-    fn hud_language_filter_drops_cjk_text_for_vi_and_en_only() {
-        assert_eq!(text_for_hud_lang("宝箱在箱子后面", "vi-vn"), "");
+    fn hud_language_filter_drops_cjk_text_for_en_only() {
         assert_eq!(text_for_hud_lang("宝箱在箱子后面", "en-us"), "");
-        assert_eq!(text_for_hud_lang("宝箱在箱子后面", "zh-cn"), "宝箱在箱子后面");
-        assert_eq!(text_for_hud_lang("Chest behind 箱子", "en-us"), "Chest behind 箱子");
-        assert_eq!(text_for_hud_lang("Rương sau thùng", "vi-vn"), "Rương sau thùng");
+        assert_eq!(
+            text_for_hud_lang("宝箱在箱子后面", "zh-cn"),
+            "宝箱在箱子后面"
+        );
+        assert_eq!(
+            text_for_hud_lang("Chest behind 箱子", "en-us"),
+            "Chest behind 箱子"
+        );
+        assert_eq!(
+            text_for_hud_lang("Coffre derrière la caisse", "en-us"),
+            "Coffre derrière la caisse"
+        );
     }
 }

@@ -507,7 +507,7 @@ pub fn render_guide_pixmap_into<'a>(
         }
     }
 
-    // Edge arrow: unified symmetrical Tinh Tú (Star Dart) pointing at the target region.
+    // Edge arrow: unified symmetrical Star Dart pointing at the target region.
     if let Some(a) = &sc.arrow {
         crate::star_dart::draw_star_dart(
             pm,
@@ -806,7 +806,7 @@ mod tests {
                 emphasized: true,
             }],
             focus_box: Some([1180.0, 670.0, 1400.0, 780.0]),
-            focus_label: "S2/5 · Vực Hải Sao".into(),
+            focus_label: "S2/5 · Starfell Valley".into(),
             arrow: None,
             teleport: None,
             banner: None,
@@ -837,7 +837,12 @@ mod tests {
         let mut sc = scene(MMapGuideStage::Route);
         sc.paths.clear();
         sc.focus_box = None;
-        sc.arrow = Some(MMapEdgeArrow { x: 2480.0, y: 720.0, angle_rad: 0.0, label: "Tuyến: Băng Tuyết".into() });
+        sc.arrow = Some(MMapEdgeArrow {
+            x: 2480.0,
+            y: 720.0,
+            angle_rad: 0.0,
+            label: "Route: Snowy Trail".into(),
+        });
         let layout = layout_scene(&mut fonts, &sc).expect("layout");
         let lb = layout.arrow_label_box.expect("label");
         assert!(lb[2] < 2480.0, "label left of a right-pointing edge arrow: {lb:?}");
@@ -852,9 +857,9 @@ mod tests {
         sc.teleport = Some(MMapTeleportMarker {
             x: 2450.0,
             y: 300.0,
-            title: "Dịch chuyển tại đây".into(),
-            subtitle: "S2/5 · Vực Hải Sao".into(),
-            warn: Some("Tầng ngầm (B1)".into()),
+            title: "Teleport here".into(),
+            subtitle: "S2/5 · Starfell Valley".into(),
+            warn: Some("Underground (B1)".into()),
         });
         let layout = layout_scene(&mut fonts, &sc).expect("layout");
         let cb = layout.teleport_card_box.expect("card");
@@ -886,8 +891,8 @@ mod tests {
         sc.paths.clear();
         sc.focus_box = None;
         sc.banner = Some((
-            "Tuyến Băng Tuyết • S2/5 · Vực Hải Sao".into(),
-            "Tới Natlan (Teyvat) — kéo bản đồ đến đó để hiện chỉ dẫn".into(),
+            "Snowy Trail Route • S2/5 · Starfell Valley".into(),
+            "Go to Natlan (Teyvat) — drag the map there to show the guide".into(),
         ));
         let layout = layout_scene(&mut fonts, &sc).expect("layout");
         let bb = layout.banner_box.expect("banner");

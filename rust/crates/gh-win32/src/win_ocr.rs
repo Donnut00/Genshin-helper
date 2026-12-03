@@ -505,19 +505,12 @@ mod tests {
         let mut out = String::with_capacity(raw.len());
         for ch in raw.to_lowercase().chars() {
             let mapped = match ch {
-                'a' | 'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â'
-                | 'ầ' | 'ấ' | 'ẩ' | 'ẫ' | 'ậ' | 'ä' | 'å' => 'a',
-                'e' | 'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' | 'ë' => {
-                    'e'
-                }
-                'i' | 'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' => 'i',
-                'o' | 'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ'
-                | 'ờ' | 'ớ' | 'ở' | 'ỡ' | 'ợ' | 'ö' | 'ø' => 'o',
-                'u' | 'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' | 'ü' => {
-                    'u'
-                }
-                'y' | 'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
-                'đ' => 'd',
+                'a' | 'à' | 'á' | 'ã' | 'ä' | 'å' => 'a',
+                'e' | 'è' | 'é' | 'ê' | 'ë' => 'e',
+                'i' | 'ì' | 'í' | 'î' | 'ï' => 'i',
+                'o' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
+                'u' | 'ù' | 'ú' | 'û' | 'ü' => 'u',
+                'y' | 'ý' | 'ÿ' => 'y',
                 c if c.is_ascii_alphanumeric() => c,
                 ' ' | '\t' => ' ',
                 _ => continue,
@@ -713,23 +706,19 @@ mod tests {
         // 2. Deterministic hardcoded assertions on immutable in-memory ROIs cropped from
         //    scratch/diagnostics/*/01_game.png ([h*0.88..h*0.96, w*0.80..w*0.96]).
         let is_en = lang_tag.eq_ignore_ascii_case("en-us");
-        let is_vi = lang_tag.eq_ignore_ascii_case("vi")
-            || lang_tag.to_ascii_lowercase().starts_with("vi-");
 
         let diag_cases = [
             (
                 scratch.join("diagnostics/diag_20261120_232232/01_game.png"),
                 "lulhkong vu lua",
-                "lung long vu lua",
             ),
             (
                 scratch.join("diagnostics/diag_20261121_011322/01_game.png"),
                 "i dai sanh fontaine",
-                "dai sanh fontaine",
             ),
         ];
 
-        for (img_path, expected_en, expected_vi) in diag_cases {
+        for (img_path, expected_en) in diag_cases {
             if !img_path.is_file() {
                 continue;
             }
@@ -744,12 +733,6 @@ mod tests {
                 assert_eq!(
                     folded, expected_en,
                     "unexpected en-US ROI OCR on {}: raw={raw_text:?}",
-                    img_path.display()
-                );
-            } else if is_vi {
-                assert_eq!(
-                    folded, expected_vi,
-                    "unexpected vi ROI OCR on {}: raw={raw_text:?}",
                     img_path.display()
                 );
             } else {

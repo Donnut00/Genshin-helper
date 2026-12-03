@@ -35,12 +35,7 @@ pub const TAKEOVER_TARGET_AHEAD_DEG: f64 = 75.0;
 pub const TAKEOVER_CAND_BEHIND_DEG: f64 = 110.0;
 pub const COVERAGE_INSIDE_FACTOR: f64 = 0.97;
 
-pub const GENERIC_PIN_NAMES: &[&str] = &[
-    "map pin",
-    "điểm đánh dấu",
-    "pin",
-    "mini-hud chỉ đường",
-];
+pub const GENERIC_PIN_NAMES: &[&str] = &["map pin", "pin"];
 
 pub const TIER6_OCULUS_LABEL_IDS: &[i64] = &[
     5, 6, 194, 403, 508, 626, 694, 833, // Oculi (live)
@@ -58,84 +53,42 @@ pub const TIER4_CHEST_LABEL_IDS: &[i64] = &[44, 45, 269, 236, 838, 879, 69, 75];
 pub const TIER2_PUZZLE_LABEL_IDS: &[i64] = &[18, 148, 205, 64, 70, 71, 77, 547, 600];
 
 pub const TIER6_KEYWORDS: &[&str] = &[
-    "thần đồng",
     "oculus",
     "神瞳",
-    "mã não",
     "crimson agate",
     "绯红玉髓",
-    "lưu minh",
     "lumenspar",
     "流明晶石",
-    "thương linh",
-    "cá chép",
     "spirit carp",
     "苍灵鲤",
-    "tịnh quang vũ",
     "净光翎",
-    "giọt cánh",
-    "khối ký ức",
-    "phiếu quà",
 ];
 
-pub const TIER5_KEYWORDS: &[&str] = &[
-    "đền địa linh",
-    "hòm địa linh",
-    "shrine of depths",
-    "地灵龛",
-    "đền kuuhenki",
-    "rương hiếm",
-    "rương hoa lệ",
-    "luxurious chest",
-    "华丽宝箱",
-];
+pub const TIER5_KEYWORDS: &[&str] = &["shrine of depths", "地灵龛", "luxurious chest", "华丽宝箱"];
 
 pub const TIER4_KEYWORDS: &[&str] = &[
-    "rương siêu cấp",
-    "rương quý",
     "precious chest",
     "珍贵宝箱",
-    "rương cao cấp",
-    "rương tinh xảo",
     "exquisite chest",
     "精致宝箱",
-    "rương kỳ dị",
     "remarkable chest",
     "奇馈宝箱",
-    "rương snezhnaya",
-    "rương báu",
 ];
 
-pub const TIER3_KEYWORDS: &[&str] = &["rương thường", "common chest", "普通宝箱"];
+pub const TIER3_KEYWORDS: &[&str] = &["common chest", "普通宝箱"];
 
 pub const TIER2_KEYWORDS: &[&str] = &[
-    "tiên linh",
     "seelie",
     "仙灵",
     "雷灵",
     "幻写灵",
-    "khiêu chiến",
     "time trial",
     "限时挑战",
-    "câu đố",
     "puzzle",
-    "cơ quan",
-    "huyền thoại",
-    "bia nguyên tố",
     "challenge",
 ];
 
-pub const TIER1_KEYWORDS: &[&str] = &[
-    "ngọc thạch",
-    "spincrystal",
-    "旋曜玉帛",
-    "ấn khóa",
-    "ốc biển",
-    "điểm ngắm cảnh",
-    "viewpoint",
-    "观景点",
-    "đặc sản",
-];
+pub const TIER1_KEYWORDS: &[&str] = &["spincrystal", "旋曜玉帛", "viewpoint", "观景点"];
 
 pub fn tier_bonus_m(tier: i32) -> f64 {
     match tier {
@@ -758,8 +711,8 @@ pub fn pin_priority_tier(pin: &NavPin) -> i32 {
             && parent_lid.is_none()
             && !TIER2_KEYWORDS.iter().any(|kw| text.contains(kw)))
         || TIER3_KEYWORDS.iter().any(|kw| text.contains(kw))
-        || ((text.contains("rương") || text.contains("chest") || text.contains("宝箱"))
-            && !text.contains("rương giải đố"))
+        || text.contains("chest")
+        || text.contains("宝箱")
     {
         return 3;
     }
@@ -3863,47 +3816,47 @@ mod tests {
 
     #[test]
     fn smart_priority_tiers_and_camera_ranking() {
-        let mut oculus = make_pin("oc", "Băng Thần Đồng", -33.0, 0.0);
-        oculus.category = "Băng Thần Đồng".to_owned();
+        let mut oculus = make_pin("oc", "Cryo Oculus", -33.0, 0.0);
+        oculus.category = "Cryo Oculus".to_owned();
         oculus.label_id = Some(833);
         oculus.parent_label_id = Some(4);
 
-        let mut shrine = make_pin("sh", "Đền Địa Linh", -30.0, 0.0);
-        shrine.category = "Đền Địa Linh Snezhnaya".to_owned();
+        let mut shrine = make_pin("sh", "Shrine of Depths", -30.0, 0.0);
+        shrine.category = "Shrine of Depths Snezhnaya".to_owned();
         shrine.label_id = Some(835);
         shrine.parent_label_id = Some(186);
 
-        let mut luxurious = make_pin("lx", "Rương Hiếm", -30.0, 0.0);
-        luxurious.category = "Rương Hiếm".to_owned();
+        let mut luxurious = make_pin("lx", "Luxurious Chest", -30.0, 0.0);
+        luxurious.category = "Luxurious Chest".to_owned();
         luxurious.label_id = Some(46);
         luxurious.parent_label_id = Some(13);
 
-        let mut snezh_chest = make_pin("sc", "Rương Snezhnaya", -30.0, 0.0);
-        snezh_chest.category = "Rương Snezhnaya".to_owned();
+        let mut snezh_chest = make_pin("sc", "Snezhnaya Chest", -30.0, 0.0);
+        snezh_chest.category = "Snezhnaya Chest".to_owned();
         snezh_chest.label_id = Some(838);
         snezh_chest.parent_label_id = Some(13);
 
-        let mut common = make_pin("cc", "Rương Thường", -25.0, 0.0);
-        common.category = "Rương Thường".to_owned();
+        let mut common = make_pin("cc", "Common Chest", -25.0, 0.0);
+        common.category = "Common Chest".to_owned();
         common.label_id = Some(17);
         common.parent_label_id = Some(13);
 
-        let mut puzzle = make_pin("pz", "Câu đố nhỏ", -23.0, 0.0);
-        puzzle.category = "Câu đố nhỏ".to_owned();
+        let mut puzzle = make_pin("pz", "Mini Puzzle", -23.0, 0.0);
+        puzzle.category = "Mini Puzzle".to_owned();
         puzzle.label_id = Some(77);
         puzzle.parent_label_id = Some(186);
 
-        let mut trial = make_pin("tr", "Khiêu Chiến Hạn Giờ", -25.0, 0.0);
-        trial.category = "Khiêu Chiến Hạn Giờ".to_owned();
+        let mut trial = make_pin("tr", "Time Trial Challenge", -25.0, 0.0);
+        trial.category = "Time Trial Challenge".to_owned();
         trial.label_id = Some(64);
         trial.parent_label_id = Some(186);
 
-        let mut spincrystal = make_pin("sp", "Ngọc Thạch Âm Vang", -25.0, 0.0);
-        spincrystal.category = "Ngọc Thạch Âm Vang".to_owned();
+        let mut spincrystal = make_pin("sp", "Spincrystal", -25.0, 0.0);
+        spincrystal.category = "Spincrystal".to_owned();
         spincrystal.label_id = Some(356);
         spincrystal.parent_label_id = Some(4);
 
-        let mut enemy = make_pin("en", "Kẻ địch", -30.0, 0.0);
+        let mut enemy = make_pin("en", "Enemy", -30.0, 0.0);
         enemy.category = "Fatui".to_owned();
         enemy.label_id = Some(999);
         enemy.parent_label_id = Some(50);
@@ -4034,9 +3987,9 @@ mod tests {
 
     #[test]
     fn sticky_target_commands_and_undo() {
-        let p1 = make_pin("p1", "Rương Thường 1", -30.0, 0.0);
-        let p2 = make_pin("p2", "Rương Hiếm 2", -60.0, 0.0);
-        let p3 = make_pin("p3", "Thần Đồng 3", -90.0, 0.0);
+        let p1 = make_pin("p1", "Common Chest 1", -30.0, 0.0);
+        let p2 = make_pin("p2", "Luxurious Chest 2", -60.0, 0.0);
+        let p3 = make_pin("p3", "Oculus 3", -90.0, 0.0);
         let mut ctrl = NavigationController::with_pins(vec![p1, p2, p3]);
 
         let g0 = ctrl.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "");
@@ -4119,7 +4072,7 @@ mod tests {
     #[test]
     fn feed_churn_coverage_and_undo_reinsert() {
         let mut near = make_pin("near", "Map Pin", -30.0, 0.0);
-        near.category = "Rương Tinh Xảo".to_owned();
+        near.category = "Exquisite Chest".to_owned();
         let others: Vec<NavPin> = (0..30)
             .map(|i| {
                 let angle = 2.0 * PI * (i as f64) / 30.0;
@@ -4129,7 +4082,7 @@ mod tests {
                     -angle.cos() * 120.0,
                     angle.sin() * 120.0,
                 );
-                p.category = "Rương Thường".to_owned();
+                p.category = "Common Chest".to_owned();
                 p
             })
             .collect();
@@ -4434,7 +4387,7 @@ mod tests {
 
     #[test]
     fn floor_mismatch_normalization_and_spot_card() {
-        let mut ug_pin = make_pin("ug1", "Rương Ngầm", -5.0, 0.0);
+        let mut ug_pin = make_pin("ug1", "Underground Chest", -5.0, 0.0);
         ug_pin.floor_id = Some("F_B1".to_owned());
         ug_pin.floor_name = Some("B1".to_owned());
         ug_pin.is_underground = true;
@@ -4726,9 +4679,9 @@ mod tests {
 
     #[test]
     fn single_pin_lock_survives_set_pins_and_takeover_releases_on_collect_and_handles_cross_map() {
-        let mut far_pin = make_pin("lock_1", "Băng Thần Đồng Xa", -300.0, 0.0);
+        let mut far_pin = make_pin("lock_1", "Far Cryo Oculus", -300.0, 0.0);
         far_pin.map_id = 2;
-        let near_pin = make_pin("near_1", "Rương Gần", -3.0, 0.0);
+        let near_pin = make_pin("near_1", "Near Chest", -3.0, 0.0);
 
         let mut nav = NavigationController::with_pins(vec![near_pin.clone()]);
         nav.skipped_ids.insert("lock_1".to_owned());
@@ -4779,7 +4732,7 @@ mod tests {
         assert!(nav.locked_target_pin().is_none());
 
         // Cross-map single-pin lock reports Idle + Waypoint + route_target_map_id + is_single_pin_locked
-        let mut enka_pin = make_pin("enka_1", "Rương Enkanomiya", 42.0, 84.0);
+        let mut enka_pin = make_pin("enka_1", "Enkanomiya Chest", 42.0, 84.0);
         enka_pin.map_id = 7;
         nav.lock_target_pin(enka_pin);
         let g_cross = nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "");
@@ -4787,7 +4740,7 @@ mod tests {
         assert_eq!(g_cross.target.as_ref().map(|p| p.id.as_str()), Some("enka_1"));
         assert_eq!(g_cross.route_mode, NavRouteMode::Waypoint);
         assert_eq!(g_cross.route_target_map_id, Some(7));
-        assert_eq!(g_cross.route_target_name, "Rương Enkanomiya");
+        assert_eq!(g_cross.route_target_name, "Enkanomiya Chest");
         assert!(!g_cross.is_locked_on);
         assert!(g_cross.is_single_pin_locked);
 

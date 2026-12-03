@@ -2620,26 +2620,12 @@ async fn handle_trigger_sync(
     json_response(StatusCode::OK, &json!({"ok": true, "broadcasted": val}))
 }
 
-async fn handle_set_language(
-    State(inner): State<Arc<SyncInner>>,
-    body: Bytes,
-) -> Response {
+async fn handle_set_language(State(inner): State<Arc<SyncInner>>, _body: Bytes) -> Response {
     mark_client_poll(&inner);
-    let req = parse_lenient_json_map(&body);
-    let raw_lang = {
-        let s = json_str_trimmed(req.get("language")).to_ascii_lowercase();
-        if s.is_empty() { "auto".to_owned() } else { s }
-    };
-
-    if !matches!(raw_lang.as_str(), "vi" | "en" | "auto") {
-        return json_response(
-            StatusCode::BAD_REQUEST,
-            &json!({"ok": false, "error": format!("Invalid language {raw_lang:?}; expected 'vi', 'en', or 'auto'")}),
-        );
-    }
-
-    let mut language = raw_lang.clone();
-    let mut resolved = resolve_language(Some(&language), None).to_owned();
+    // The app is English-only: the endpoint stays for protocol compatibility, and whatever
+    // language a client asks for (including legacy values) resolves to "en".
+    let language = "en".to_owned();
+    let resolved = "en".to_owned();
 
     let cb_opt = inner
         .callbacks
@@ -2647,34 +2633,10 @@ async fn handle_set_language(
         .expect("callbacks lock poisoned")
         .clone();
     if let Some(cb) = cb_opt {
-        let lang_in = raw_lang.clone();
-        if let Ok(Ok(cb_res)) =
-            tokio::task::spawn_blocking(move || cb.on_set_language(&lang_in)).await
-        {
-            match cb_res {
-                Value::Object(m) => {
-                    if let Some(l) = m.get("language").and_then(Value::as_str)
-                        && !l.trim().is_empty()
-                    {
-                        language = l.trim().to_ascii_lowercase();
-                    }
-                    if let Some(r) = m.get("resolved").and_then(Value::as_str)
-                        && !r.trim().is_empty()
-                    {
-                        resolved = r.trim().to_ascii_lowercase();
-                    } else {
-                        resolved = resolve_language(Some(&language), None).to_owned();
-                    }
-                }
-                Value::String(s) if !s.trim().is_empty() => {
-                    language = s.trim().to_ascii_lowercase();
-                    resolved = resolve_language(Some(&language), None).to_owned();
-                }
-                _ => {}
-            }
-        }
+        let lang_in = language.clone();
+        let _ = tokio::task::spawn_blocking(move || cb.on_set_language(&lang_in)).await;
     } else {
-        resolved = set_language(Some(&language), None);
+        set_language(Some(&language), None);
         let mut cfg = inner.config.write().expect("config lock poisoned");
         cfg.language = language.clone();
         save_standalone_config(&inner, &cfg);
@@ -4803,26 +4765,20 @@ mod tests {
         assert_eq!(r_hk_q["results"]["switch"]["hotkey"], "alt+p");
 
         // 6. /set_language, /set_audio, /set_nav_hud custom_pos [0.0, 0.98] clamp
-        assert_eq!(
-            cli.post(format!("{base}/set_language"))
-                .json(&json!({"language": "fr"}))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            400
-        );
-        assert_eq!(
-            cli.post(format!("{base}/set_language"))
-                .json(&json!({"language": "vi"}))
-                .send()
-                .await
-                .unwrap()
-                .json::<Value>()
-                .await
-                .unwrap(),
-            json!({"ok": true, "language": "vi", "resolved": "vi"})
-        );
+        // English-only: any requested language (including legacy values) resolves to "en".
+        for requested in ["fr", "en", "auto"] {
+            assert_eq!(
+                cli.post(format!("{base}/set_language"))
+                    .json(&json!({"language": requested}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap(),
+                json!({"ok": true, "language": "en", "resolved": "en"})
+            );
+        }
         assert_eq!(
             cli.post(format!("{base}/set_audio"))
                 .json(&json!({"audio_enabled": false, "audio_volume": 999}))
@@ -4923,14 +4879,14 @@ mod tests {
         );
         let r_note_ok = cli
             .post(format!("{base}/save_diagnostic_note"))
-            .json(&json!({"folder_name": "diag_20261122_010203", "note": "Ghi chú tiếng Việt"}))
+            .json(&json!({"folder_name": "diag_20261122_010203", "note": "Note avec accents éèàùç 日本語"}))
             .send()
             .await
             .unwrap();
         assert_eq!(r_note_ok.status(), 200);
         assert_eq!(
             std::fs::read_to_string(valid_bundle.join("05_user_note.txt")).unwrap(),
-            "Ghi chú tiếng Việt\n"
+            "Note avec accents éèàùç 日本語\n"
         );
 
         // 9. /check_hotkey_conflicts, /remap_external_hotkey, /restore_external_hotkey, /trigger_diagnostic, /launch_borderless

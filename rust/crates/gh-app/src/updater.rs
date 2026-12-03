@@ -538,16 +538,12 @@ fn cleanup_non_newer_installers(updates_dir: &Path, current_version: &str) {
     }
 }
 
-/// Builds Inno Setup windowless `/VERYSILENT` CLI parameters localized to the active app language.
+/// Builds Inno Setup windowless `/VERYSILENT` CLI parameters (the installer language is always English).
 ///
 /// - `InstallTrigger::RestartNow` passes `/AUTOUPDATE=1` so Inno Setup relaunches `GenshinHelper.exe`.
 /// - `InstallTrigger::OnExit` passes `/AUTOUPDATE=exit` so Inno Setup upgrades silently and stays closed.
-pub fn build_inno_update_args(lang: &str, trigger: InstallTrigger) -> String {
-    let inno_lang = if lang.eq_ignore_ascii_case("vi") {
-        "vietnamese"
-    } else {
-        "english"
-    };
+pub fn build_inno_update_args(_lang: &str, trigger: InstallTrigger) -> String {
+    let inno_lang = "english";
     let mode = match trigger {
         InstallTrigger::RestartNow => "1",
         InstallTrigger::OnExit => "exit",
@@ -1599,11 +1595,11 @@ mod tests {
     }
 
     #[test]
-    fn build_inno_update_args_distinguishes_restart_vs_exit_and_language() {
-        let vi_restart = build_inno_update_args("vi", InstallTrigger::RestartNow);
-        assert!(vi_restart.contains("/VERYSILENT"));
-        assert!(vi_restart.contains("/AUTOUPDATE=1"));
-        assert!(vi_restart.contains("/LANG=vietnamese"));
+    fn build_inno_update_args_distinguishes_restart_vs_exit_and_forces_english() {
+        let en_restart = build_inno_update_args("en", InstallTrigger::RestartNow);
+        assert!(en_restart.contains("/VERYSILENT"));
+        assert!(en_restart.contains("/AUTOUPDATE=1"));
+        assert!(en_restart.contains("/LANG=english"));
 
         let en_exit = build_inno_update_args("en", InstallTrigger::OnExit);
         assert!(en_exit.contains("/VERYSILENT"));
@@ -1658,7 +1654,7 @@ mod tests {
             "name": "Genshin-Helper v5.8.0",
             "body": "- Seamless VS Code-style auto-download\n- Instant Restart to Update",
             "published_at": "2026-11-26T00:00:00Z",
-            "html_url": "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.8.0",
+            "html_url": "https://github.com/Donnut00/Genshin-helper/releases/tag/v5.8.0",
             "assets": [
                 {
                     "name": setup_name,

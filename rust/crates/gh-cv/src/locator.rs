@@ -70,9 +70,6 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
     (
         9,
         &[
-            "khu mo ngam",
-            "vuc da sau",
-            "mo ngam",
             "chasm",
             "underground mines",
             "voragine",
@@ -83,8 +80,6 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
     (
         34,
         &[
-            "ky nguyen cu",
-            "bien ky",
             "remiuria",
             "remuria",
             "sea of bygone",
@@ -97,11 +92,6 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
     (
         36,
         &[
-            "thanh vien co",
-            "nui thanh vien",
-            "nui thanh",
-            "vien co",
-            "te dan tu lua",
             "ancient sacred mountain",
             "sacred mountain",
             "montagna sacra",
@@ -111,8 +101,6 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
     (
         37,
         &[
-            "bien lang vo chu",
-            "bien lang",
             "temple of space",
             "space temple",
             "tempio dello spazio",
@@ -122,37 +110,19 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
     (
         40,
         &[
-            "suong nguyet",
             "frost moon",
             "frostmoon",
             "luna gelata",
             "luna di brina",
             "lato oscuro della luna",
             "altopiano lunare",
-            "cao nguyen trang",
-            "nguyen trang",
             "moon plateau",
-            "bien trang dat dao",
-            "bien trang",
-            "ien trang",
-            "trang dat",
-            "trang det",
-            "dat dao",
-            "det dao",
-            "vung toi cua mat trang",
-            "vung toi",
-            "toi cua",
-            "cua mat trang",
-            "cua mot trang",
-            "mat trang",
-            "mot trang",
             "dark side of the moon",
             "far side of the moon",
             "ungien",
             "nuur",
             "ibni",
             "belum",
-            "va cham lu khach",
         ],
     ),
 ];
@@ -166,15 +136,11 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "fontaine",
             "fontam",
             "fontain",
-            "dai sanh",
-            "dei sanh",
-            "sanh font",
             "court",
             "corte di fontaine",
             "istituto di ricerca",
             "merusea",
             "morte",
-            "khu more",
             "erinnyes",
             "nostoi",
             "romaritime",
@@ -193,47 +159,15 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "avidya",
             "vanarana",
             "hadramaveth",
-            "sa mac",
             "vissudha",
             "desert",
             "deserto",
-            "bien cat",
-            "tru cot",
-            "xoi mon",
-            "gio lang",
         ],
     ),
-    (
-        2,
-        &[
-            "liyue",
-            "tuyet van",
-            "khanh van",
-            "dao quang",
-            "quy ly",
-            "tram ngoc",
-            "thuong coc",
-            "man lam",
-            "ngoai o li sa",
-            "li sa",
-            "chenyu",
-            "quynh co",
-            "song quynh",
-        ],
-    ),
+    (2, &["liyue", "chenyu"]),
     (
         1,
-        &[
-            "mondstadt",
-            "phong khoi",
-            "tuyet son",
-            "long tich",
-            "dragonspine",
-            "picco del drago",
-            "phong tieu",
-            "doi phong",
-            "falcon",
-        ],
+        &["mondstadt", "dragonspine", "picco del drago", "falcon"],
     ),
     (
         3,
@@ -251,25 +185,16 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
         11,
         &[
             "natlan",
-            "luu tuyen",
-            "to tro tan",
-            "hat lua",
-            "son dat",
             "coatepec",
             "tepeacac",
-            "ven hoa",
-            "long chao",
-            "chao van hoa",
             "quahuacan",
             "tequemecan",
             "quenepa",
             "malipo",
-            "luu huynh",
             "sulfur",
             "tollan",
             "atocpan",
             "ochkanatlan",
-            "tieng vang",
         ],
     ),
     (
@@ -282,7 +207,6 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "hiisi",
             "paha",
             "nashatown",
-            "tro phu",
             "nodkrai",
         ],
     ),
@@ -290,29 +214,14 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
         16,
         &[
             "snezhnaya",
-            "dat bang",
-            "bang vinh cuu",
-            "vinh cuu",
-            "bang vinh",
             "rankova",
             "zorya",
-            "bach duong tuyet",
-            "bach duong",
-            "bech du",
-            "lang mo",
-            "chan bang",
-            "long vu lua",
             "volkodlak",
-            "dinh bang",
-            "vuon vo uu",
             "novokitezhgrad",
             "novokjtezhgrad",
             "novokitezh",
             "belovod",
             "kitezh",
-            "sai canh",
-            "dinh sai canh",
-            "xuyen sao",
             "terre ghiacciate",
             "foresta di betulle",
             "giardino spensierato",
@@ -689,27 +598,19 @@ fn is_combining_mark(c: char) -> bool {
 
 fn fold_latin_char(c: char) -> char {
     match c {
-        'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ' | 'ấ'
-        | 'ẩ' | 'ẫ' | 'ậ' | 'ä' | 'å' | 'ā' | 'ą' | 'À' | 'Á' | 'Ả' | 'Ã' | 'Ạ' | 'Ă' | 'Ằ'
-        | 'Ắ' | 'Ẳ' | 'Ẵ' | 'Ặ' | 'Â' | 'Ầ' | 'Ấ' | 'Ẩ' | 'Ẫ' | 'Ậ' | 'Ä' | 'Å' | 'Ā' | 'Ą' => {
+        'à' | 'á' | 'ã' | 'ä' | 'å' | 'ā' | 'ą' | 'À' | 'Á' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ą' => {
             'a'
         }
-        'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' | 'ë' | 'ē' | 'ĕ'
-        | 'ė' | 'ę' | 'ě' | 'È' | 'É' | 'Ẻ' | 'Ẽ' | 'Ẹ' | 'Ê' | 'Ề' | 'Ế' | 'Ể' | 'Ễ' | 'Ệ'
-        | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => 'e',
-        'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' | 'ï' | 'î' | 'ī' | 'ĭ' | 'į' | 'ı' | 'Ì' | 'Í' | 'Ỉ'
-        | 'Ĩ' | 'Ị' | 'Ï' | 'Î' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => 'i',
-        'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ'
-        | 'ở' | 'ỡ' | 'ợ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'Ò' | 'Ó' | 'Ỏ' | 'Õ' | 'Ọ' | 'Ô'
-        | 'Ồ' | 'Ố' | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ơ' | 'Ờ' | 'Ớ' | 'Ở' | 'Ỡ' | 'Ợ' | 'Ö' | 'Ø' | 'Ō'
-        | 'Ŏ' | 'Ő' => 'o',
-        'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' | 'ü' | 'û' | 'ū'
-        | 'ŭ' | 'ů' | 'ű' | 'ų' | 'Ù' | 'Ú' | 'Ủ' | 'Ũ' | 'Ụ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ử' | 'Ữ'
-        | 'Ự' | 'Ü' | 'Û' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => 'u',
-        'ý' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' | 'ÿ' | 'ŷ' | 'Ý' | 'Ỳ' | 'Ỷ' | 'Ỹ' | 'Ỵ' | 'Ÿ' | 'Ŷ' => {
-            'y'
-        }
-        'đ' | 'Đ' | 'ð' | 'Ð' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ'
+        | 'Ė' | 'Ę' | 'Ě' => 'e',
+        'ì' | 'í' | 'ĩ' | 'ï' | 'î' | 'ī' | 'ĭ' | 'į' | 'ı' | 'Ì' | 'Í' | 'Ĩ' | 'Ï' | 'Î' | 'Ī'
+        | 'Ĭ' | 'Į' | 'İ' => 'i',
+        'ò' | 'ó' | 'õ' | 'ô' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'Ò' | 'Ó' | 'Õ' | 'Ô' | 'Ö' | 'Ø'
+        | 'Ō' | 'Ŏ' | 'Ő' => 'o',
+        'ù' | 'ú' | 'ũ' | 'ü' | 'û' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'Ù' | 'Ú' | 'Ũ' | 'Ü' | 'Û'
+        | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => 'u',
+        'ý' | 'ÿ' | 'ŷ' | 'Ý' | 'Ÿ' | 'Ŷ' => 'y',
+        'ð' | 'Ð' => 'd',
         'ñ' | 'ń' | 'ņ' | 'ň' | 'Ñ' | 'Ń' | 'Ņ' | 'Ň' => 'n',
         'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' | 'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => 'c',
         'ś' | 'ŝ' | 'ş' | 'š' | 'Ś' | 'Ŝ' | 'Ş' | 'Š' => 's',
@@ -720,7 +621,7 @@ fn fold_latin_char(c: char) -> char {
 
 /// Normalizes OCR region strings matching `src/locator.py::_normalize_region_text`:
 /// strips diacritics, preserves spaces (mapping non-alnum/whitespace to `' '`),
-/// applies `"ciru" -> "cuu"`, `"cir" -> "cuu"`, `"cb" -> "co"`, and leaves `"me"` intact.
+/// applies the OCR confusion fix `"cb" -> "co"`, and leaves `"me"` intact.
 pub fn normalize_region_text(text: &str) -> String {
     if text.is_empty() {
         return String::new();
@@ -732,10 +633,7 @@ pub fn normalize_region_text(text: &str) -> String {
         }
         folded.push(fold_latin_char(c));
     }
-    let replaced = folded
-        .replace("ciru", "cuu")
-        .replace("cir", "cuu")
-        .replace("cb", "co");
+    let replaced = folded.replace("cb", "co");
 
     let mut out = String::with_capacity(replaced.len());
     for c in replaced.chars() {
@@ -1112,7 +1010,7 @@ impl MapLocator {
             {
                 let mut m2 = MapMeta {
                     id: 2,
-                    name: "Bản Đồ Tương Tác Teyvat".to_owned(),
+                    name: "Teyvat Interactive Map".to_owned(),
                     priority: 1,
                     waypoints: wps,
                     ..MapMeta::default()
@@ -4383,7 +4281,7 @@ impl MapLocator {
                     target_area_id: None,
                     slot_types: None,
                     reason: Some(
-                        "Không tìm thấy mũi tên người chơi (Player Arrow) trên màn hình."
+                        "Player Arrow not found on screen."
                             .to_owned(),
                     ),
                     debug_included: true,
@@ -4451,7 +4349,7 @@ impl MapLocator {
                 target_area_id: None,
                 slot_types: None,
                 reason: if debug {
-                    Some("Không có cơ sở dữ liệu bản đồ.".to_owned())
+                    Some("No map database available.".to_owned())
                 } else {
                     None
                 },
@@ -5007,7 +4905,7 @@ impl MapLocator {
                 },
                 reason: if debug {
                     Some(format!(
-                        "Định vị thành công Map {} ({}) qua {} mốc.",
+                        "Located on Map {} ({}) via {} landmarks.",
                         mdata.id,
                         mdata.name,
                         inliers.len()
@@ -5076,7 +4974,7 @@ impl MapLocator {
             },
             reason: if debug {
                 Some(format!(
-                    "Phát hiện {} waypoint nhưng không tìm thấy cấu hình mốc khớp với cơ sở dữ liệu.",
+                    "Detected {} waypoints but found no landmark configuration matching the database.",
                     candidates.len()
                 ))
             } else {
@@ -6266,29 +6164,22 @@ mod tests {
     #[test]
     fn normalize_region_text_preserves_spaces_and_avoids_me_corruption() {
         assert_eq!(
-            normalize_region_text("Nüi Thånh Vién cb"),
-            "nui thanh vien co"
+            normalize_region_text("Ancient Sacréd Mountäin cb"),
+            "ancient sacred mountain co"
         );
         assert_eq!(
-            normalize_region_text("Bech Du'0'ng Tuyét"),
-            "bech du 0 ng tuyet"
+            normalize_region_text("Sumeru'0'ng Café"),
+            "sumeru 0 ng cafe"
         );
         assert_eq!(
-            normalize_region_text("åt Bäng Vinh Ciru"),
-            "at bang vinh cuu"
+            normalize_region_text("åt Bäng Snezhnaya"),
+            "at bang snezhnaya"
         );
-        assert_eq!(
-            normalize_region_text("I Dei Sånh Fontame"),
-            "i dei sanh fontame"
-        );
-        assert_eq!(
-            normalize_region_text("Bién KY Nguyen Cü"),
-            "bien ky nguyen cu"
-        );
-        assert_eq!(normalize_region_text("au - Khu MÖ Ngam"), "au   khu mo ngam");
+        assert_eq!(normalize_region_text("I Cöurt Fontame"), "i court fontame");
+        assert_eq!(normalize_region_text("au - Frost MÖon"), "au   frost moon");
         assert_eq!(normalize_region_text("Sumeru"), "sumeru");
         assert_eq!(normalize_region_text("Remuria"), "remuria");
-        assert_eq!(normalize_region_text("Khu Morte"), "khu morte");
+        assert_eq!(normalize_region_text("Morte Court"), "morte court");
     }
 
     #[test]
@@ -6309,20 +6200,22 @@ mod tests {
             (None, None, String::new())
         );
 
-        let loc_ok =
-            MapLocator::with_paths(paths.clone(), Some(Arc::new(FixedOcrProvider("Nüi Thånh Vién cb"))));
+        let loc_ok = MapLocator::with_paths(
+            paths.clone(),
+            Some(Arc::new(FixedOcrProvider("Ancient Sacréd Mountäin cb"))),
+        );
         let (mid, aid, raw) = loc_ok.detect_region_name(frame.view());
         assert_eq!(mid, Some(36));
         assert_eq!(aid, None);
-        assert_eq!(raw, "Nüi Thånh Vién cb");
+        assert_eq!(raw, "Ancient Sacréd Mountäin cb");
 
-        // Map 40 (Frost Moon) sub-regions including real Windows OCR diacritic confusions
+        // Map 40 (Frost Moon) sub-regions including OCR diacritic confusions
         for sample in [
-            "Biển Trăng Dạt Dào",
-            "3ién Träng Det Däo",
-            "Vùng Tối Của Mặt Trăng",
-            "Tbi Cüa Möt Träng",
             "Frost Moon",
+            "FrostMöon",
+            "Luna di Brina",
+            "Moon Plateau",
+            "Far Side of the Moon",
         ] {
             let loc_m40 =
                 MapLocator::with_paths(paths.clone(), Some(Arc::new(FixedOcrProvider(sample))));

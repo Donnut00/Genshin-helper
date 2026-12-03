@@ -263,7 +263,7 @@ impl HoyolabSyncClient {
             let permit = Arc::clone(&sem);
             let http = http.clone();
             let headers = Arc::clone(&headers);
-            let url = format!("{base_api}/v1/map/info?map_id={mid}&app_sn=ys_obc&lang=vi-vn");
+            let url = format!("{base_api}/v1/map/info?map_id={mid}&app_sn=ys_obc&lang=en-us");
             let priority = sync_cfg.priority_for_map(mid);
             join_set.spawn(async move {
                 let Ok(_guard) = permit.acquire_owned().await else {
@@ -316,10 +316,11 @@ impl HoyolabSyncClient {
         let base_api = sync_cfg.base_api.trim().trim_end_matches('/');
 
         let areas_url =
-            format!("{base_api}/v1/map/get_area_pageLabel?map_id={mid}&app_sn=ys_obc&lang=vi-vn");
-        let tree_url = format!("{base_api}/v1/map/label/tree?map_id={mid}&app_sn=ys_obc&lang=vi-vn");
-        let pts_url = format!("{base_api}/v2/map/point/list?map_id={mid}&app_sn=ys_obc&lang=vi-vn");
-        let pg_url = format!("{base_api}/v2/map/point_group?map_id={mid}&app_sn=ys_obc&lang=vi-vn");
+            format!("{base_api}/v1/map/get_area_pageLabel?map_id={mid}&app_sn=ys_obc&lang=en-us");
+        let tree_url =
+            format!("{base_api}/v1/map/label/tree?map_id={mid}&app_sn=ys_obc&lang=en-us");
+        let pts_url = format!("{base_api}/v2/map/point/list?map_id={mid}&app_sn=ys_obc&lang=en-us");
+        let pg_url = format!("{base_api}/v2/map/point_group?map_id={mid}&app_sn=ys_obc&lang=en-us");
 
         let (areas_resp, tree_resp, pts_resp, pg_resp) = tokio::join!(
             fetch_json_opt(http, &areas_url, &headers, self.api_timeout),

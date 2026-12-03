@@ -727,8 +727,8 @@ mod tests {
         ] {
             let pm = render_toast_pixmap(
                 &mut fonts,
-                "Đã ghim: Rương Hiếm (9m)",
-                "Khu vực: Đồng bằng Phong Khởi • Tầng B1",
+                "Marked: Luxurious Chest (9m)",
+                "Area: Windrise Plains • Floor B1",
                 kind,
                 1.0,
             )
@@ -787,13 +787,13 @@ mod tests {
     }
 
     #[test]
-    fn toast_truncates_long_vietnamese_text_safely() {
+    fn toast_truncates_long_accented_text_safely() {
         let mut fonts = HudFonts::new();
-        let long_title = "Đã ghim mục tiêu rất dài: Đường hầm ẩn dưới tượng Thất Thiên Phong Khởi ở Mondstadt";
-        let long_sub = "Hướng dẫn chi tiết: Đi xuyên qua cổng đá cổ đại rồi rẽ phải xuống hầm ngầm tầng B2";
+        let long_title = "Très long titre épinglé : Tunnel caché sous la statue des Sept de Windrise à Mondstadt";
+        let long_sub = "Guide détaillé : Traversez l'ancienne porte de pierre puis tournez à droite vers le souterrain B2";
 
         let pm = render_toast_pixmap(&mut fonts, long_title, long_sub, ToastKind::Info, 1.0)
-            .expect("truncated vietnamese toast");
+            .expect("truncated accented toast");
         assert!(pm.width() <= 560);
         assert!(pm.height() >= 38);
 
@@ -846,8 +846,8 @@ mod tests {
         assert_eq!(overlay.raw_hwnd(), None);
 
         let ok = overlay.show_toast(
-            "Đã bật tự động đồng bộ",
-            "Bản đồ Teyvat • Không che CV ROI",
+            "Auto-sync enabled",
+            "Teyvat map • CV ROI not covered",
             ToastKind::Success,
             1200,
             Some(RectI32 {

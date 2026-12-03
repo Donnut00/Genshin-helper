@@ -1,12 +1,9 @@
 {
   "_about": "App locale keys (assets/locales) that no app code reads, each with why. scripts/check_locale_keys.py (check.ps1 guards) fails on any other unused key, so a new string must be wired up or listed here on purpose. Remove an entry when the key gets used or deleted.",
   "keys": {
-    "tray.menu.cross_map_export": "Reviewed 2026-11-28: planned tray items never added (the tray has pause/resume, update, open map, borderless, diagnostics, config, support, quit).",
-    "tray.menu.lan_companion": "Reviewed 2026-11-28: planned tray items never added (the tray has pause/resume, update, open map, borderless, diagnostics, config, support, quit).",
-    "tray.menu.language": "Reviewed 2026-11-28: planned tray items never added (the tray has pause/resume, update, open map, borderless, diagnostics, config, support, quit).",
-    "tray.menu.language_en": "Reviewed 2026-11-28: planned tray items never added (the tray has pause/resume, update, open map, borderless, diagnostics, config, support, quit).",
-    "tray.menu.language_vi": "Reviewed 2026-11-28: planned tray items never added (the tray has pause/resume, update, open map, borderless, diagnostics, config, support, quit).",
-    "tray.menu.mini_hud": "Reviewed 2026-11-28: planned tray items never added (the tray has pause/resume, update, open map, borderless, diagnostics, config, support, quit).",
-    "tray.menu.radar_map": "Reviewed 2026-11-28: planned tray items never added (the tray has pause/resume, update, open map, borderless, diagnostics, config, support, quit)."
+    "tray.menu.cross_map_export": "Reviewed 2026-11-28: planned tray items never added (the tray has pause/resume, update, open map, borderless, diagnostics, config, quit).",
+    "tray.menu.lan_companion": "Reviewed 2026-11-28: planned tray items never added (the tray has pause/resume, update, open map, borderless, diagnostics, config, quit).",
+    "tray.menu.mini_hud": "Reviewed 2026-11-28: planned tray items never added (the tray has pause/resume, update, open map, borderless, diagnostics, config, quit).",
+    "tray.menu.radar_map": "Reviewed 2026-11-28: planned tray items never added (the tray has pause/resume, update, open map, borderless, diagnostics, config, quit)."
   }
 }

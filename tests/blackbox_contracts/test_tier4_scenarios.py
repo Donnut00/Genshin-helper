@@ -296,7 +296,7 @@ class TestTier4Scenarios(unittest.TestCase):
                 self.assertIn(req_key, gm_obj)
             self.assertEqual(len(gm_obj["completed"]["features"]), len(gm_targets))
 
-    def test_s4_diagnostic_capture_vietnamese_utf8_note_and_config_persistence(self) -> None:
+    def test_s4_diagnostic_capture_utf8_note_and_config_persistence(self) -> None:
         """S4: /report_state -> /trigger_diagnostic -> UTF-8 note -> verify bundle & 26-key config.json."""
         with BackendSandbox(prefix="gh_s4_diag_") as sb:
             srv = sb.start_server(standby=True, lan_enabled=False, language="en")
@@ -311,29 +311,29 @@ class TestTier4Scenarios(unittest.TestCase):
             bundle_dir = Path(bundle["bundle_dir"]).resolve()
             self.assertTrue(str(bundle_dir).startswith(str(sb.diagnostics_dir.resolve())))
 
-            vi_note = "Lỗi ghim bản đồ dưới lòng đất — kiểm tra tầng B2 (tiếng Việt UTF-8)"
+            utf8_note = "Erreur de pin souterrain — vérifiez l'étage B2 (éèàùç 日本語 UTF-8)"
             saved = cli.post_json(
                 "/save_diagnostic_note",
-                {"folder_name": folder_name, "note": vi_note},
+                {"folder_name": folder_name, "note": utf8_note},
             ).json()
             self.assertTrue(saved["ok"])
-            self.assertEqual(saved["user_note"], vi_note)
+            self.assertEqual(saved["user_note"], utf8_note)
 
             note_file = bundle_dir / "05_user_note.txt"
             report_file = bundle_dir / "03_report.json"
             self.assertTrue(note_file.is_file())
             self.assertTrue(report_file.is_file())
-            self.assertIn(vi_note, note_file.read_text(encoding="utf-8"))
+            self.assertIn(utf8_note, note_file.read_text(encoding="utf-8"))
             report_json = json.loads(report_file.read_text(encoding="utf-8"))
-            self.assertEqual(report_json["user_note"], vi_note)
+            self.assertEqual(report_json["user_note"], utf8_note)
 
             # Mutate settings and verify all 26 config keys persist on disk in sandbox APPDATA.
-            cli.post_json("/set_language", {"language": "vi"})
+            cli.post_json("/set_language", {"language": "en"})
             cli.post_json("/set_nav_hud", {"enabled": False, "position": "right_of_minimap"})
             disk_cfg = sb.read_config()
             for key in CONFIG_26_KEYS:
                 self.assertIn(key, disk_cfg, f"Missing persisted config key: {key}")
-            self.assertEqual(disk_cfg["language"], "vi")
+            self.assertEqual(disk_cfg["language"], "en")
             self.assertFalse(disk_cfg["nav_hud_enabled"])
             self.assertEqual(disk_cfg["nav_hud_position"], "right_of_minimap")
 
@@ -353,7 +353,7 @@ class TestTier4Scenarios(unittest.TestCase):
             cli_a = HttpClient("127.0.0.1", shared_ws_port, timeout=10.0)
             seq0 = int(cli_a.get("/poll?since=-1").json()["_seq"])
 
-            cli_a.post_json("/set_language", {"language": "vi"})
+            cli_a.post_json("/set_language", {"language": "en"})
             cli_a.post_json("/set_hotkeys", {"hotkey_sync": "alt+f7"})
 
             def _drain_tab(start_seq: int) -> list[tuple[int, str]]:

@@ -217,46 +217,46 @@ pub fn vk_to_key(vk: u32) -> Option<&'static str> {
 }
 
 /// Verbatim 22 Genshin Impact keys triggered even with Alt/Ctrl/Shift held (`src/hotkey_conflicts.py:335-358`).
-pub const GENSHIN_ALWAYS_TRIGGERED_KEYS: [(&str, &str, &str); 22] = [
-    ("g", "Giáo trình / Hướng dẫn", "Tutorials / Archive"),
-    ("m", "Bản đồ (Map)", "World Map"),
-    ("j", "Nhật ký Nhiệm vụ", "Quest Menu"),
-    ("b", "Túi đồ", "Inventory"),
-    ("c", "Nhân vật", "Character Menu"),
-    ("l", "Thiết lập Đội hình", "Party Setup"),
-    ("o", "Bạn bè / Co-op", "Friends / Co-op"),
-    ("p", "Thoát Khiêu chiến / Bí cảnh", "Leave Challenge / Domain"),
-    ("u", "Sổ Thám Hiểm / Bí Cảnh", "Adventurer Handbook / Domain"),
-    ("y", "Thông báo / Thư", "Notices / Mail"),
-    ("v", "Điều hướng Nhiệm vụ", "Navigate Objective"),
-    ("z", "Đạo cụ nhỏ (Gadget)", "Quick Gadget"),
-    ("f1", "Bằng Chứng Mạo Hiểm", "Adventurer Handbook"),
-    ("f2", "Chế độ Nhiều Người Chơi", "Co-Op Mode"),
-    ("f3", "Cầu Nguyện (Wish)", "Wish Menu"),
-    ("f4", "Nhật Ký Hành Trình", "Battle Pass"),
-    ("f5", "Sự Kiện", "Events Overview"),
-    ("1", "Đổi nhân vật #1 (Alt+1 = Kỹ năng Nộ)", "Party Slot 1 (Alt+1 = Burst)"),
-    ("2", "Đổi nhân vật #2 (Alt+2 = Kỹ năng Nộ)", "Party Slot 2 (Alt+2 = Burst)"),
-    ("3", "Đổi nhân vật #3 (Alt+3 = Kỹ năng Nộ)", "Party Slot 3 (Alt+3 = Burst)"),
-    ("4", "Đổi nhân vật #4 (Alt+4 = Kỹ năng Nộ)", "Party Slot 4 (Alt+4 = Burst)"),
-    ("5", "Đổi nhân vật #5 (Alt+5 = Kỹ năng Nộ)", "Party Slot 5 (Alt+5 = Burst)"),
+pub const GENSHIN_ALWAYS_TRIGGERED_KEYS: [(&str, &str); 22] = [
+    ("g", "Tutorials / Archive"),
+    ("m", "World Map"),
+    ("j", "Quest Menu"),
+    ("b", "Inventory"),
+    ("c", "Character Menu"),
+    ("l", "Party Setup"),
+    ("o", "Friends / Co-op"),
+    ("p", "Leave Challenge / Domain"),
+    ("u", "Adventurer Handbook / Domain"),
+    ("y", "Notices / Mail"),
+    ("v", "Navigate Objective"),
+    ("z", "Quick Gadget"),
+    ("f1", "Adventurer Handbook"),
+    ("f2", "Co-Op Mode"),
+    ("f3", "Wish Menu"),
+    ("f4", "Battle Pass"),
+    ("f5", "Events Overview"),
+    ("1", "Party Slot 1 (Alt+1 = Burst)"),
+    ("2", "Party Slot 2 (Alt+2 = Burst)"),
+    ("3", "Party Slot 3 (Alt+3 = Burst)"),
+    ("4", "Party Slot 4 (Alt+4 = Burst)"),
+    ("5", "Party Slot 5 (Alt+5 = Burst)"),
 ];
 
 /// Verbatim 13 Genshin Impact combat/movement keys (`src/hotkey_conflicts.py:361-375`).
-pub const GENSHIN_COMBAT_KEYS: [(&str, &str, &str); 13] = [
-    ("w", "Di chuyển Tiến", "Move Forward"),
-    ("a", "Di chuyển Trái", "Move Left"),
-    ("s", "Di chuyển Lùi", "Move Backward"),
-    ("d", "Di chuyển Phải", "Move Right"),
-    ("e", "Kỹ năng Nguyên Tố", "Elemental Skill"),
-    ("q", "Kỹ năng Nộ", "Elemental Burst"),
-    ("r", "Ngắm bắn", "Aim Mode"),
-    ("f", "Tương tác / Nhặt đồ", "Interact / Pick Up"),
-    ("t", "Tương tác Đặc biệt", "Special Interaction"),
-    ("x", "Thả cánh bay", "Drop / Cancel Glide"),
-    ("space", "Nhảy / Bung cánh", "Jump / Glide"),
-    ("tab", "Bánh xe Phím tắt", "Shortcut Wheel"),
-    ("esc", "Menu Paimon", "Paimon Menu"),
+pub const GENSHIN_COMBAT_KEYS: [(&str, &str); 13] = [
+    ("w", "Move Forward"),
+    ("a", "Move Left"),
+    ("s", "Move Backward"),
+    ("d", "Move Right"),
+    ("e", "Elemental Skill"),
+    ("q", "Elemental Burst"),
+    ("r", "Aim Mode"),
+    ("f", "Interact / Pick Up"),
+    ("t", "Special Interaction"),
+    ("x", "Drop / Cancel Glide"),
+    ("space", "Jump / Glide"),
+    ("tab", "Shortcut Wheel"),
+    ("esc", "Paimon Menu"),
 ];
 
 /// Safe suggestion candidates prioritized for left-hand `Alt`-only ergonomics (zero `Shift` Sprint / `Ctrl` Walk).
@@ -288,20 +288,32 @@ pub const SAFE_SUGGESTION_POOL: [&str; 24] = [
 ];
 
 /// Verbatim 13 NVIDIA Overlay shortcut metadata rows (`src/hotkey_conflicts.py:459-473`).
-pub const NVIDIA_SHORTCUT_META: [(&str, &str, &str, &str); 13] = [
-    ("OpenIGO", "GFEOverlayHKeyV2", "Mở NVIDIA Overlay", "Open NVIDIA Overlay"),
-    ("Screenshot", "ScreenshotHKey", "Chụp ảnh (NVIDIA)", "NVIDIA Screenshot"),
-    ("PMOCOverlay", "PMOCOverlayHKey", "Bảng thông số FPS (NVIDIA)", "NVIDIA Statistics Overlay"),
-    ("OpenFreestyle", "FSUIHKeyV1", "Bộ lọc game Freestyle", "NVIDIA Game Filter"),
-    ("RecordToggle", "ManualHKey", "Bật/Tắt quay màn hình (NVIDIA)", "Toggle Video Recording"),
-    ("OpenAnsel", "AnselUIHKey", "Chế độ ảnh Ansel", "NVIDIA Photo Mode"),
-    ("DVRSave", "DVRHKey", "Lưu Instant Replay", "Save Instant Replay"),
-    ("DVRToggle", "IRToggleHKey", "Bật/Tắt Instant Replay", "Toggle Instant Replay"),
-    ("MicToggle", "MicToggleHKey", "Bật/Tắt Micro (NVIDIA)", "Toggle Microphone (NVIDIA)"),
-    ("PMOCOverlayCycle", "PMOCOverlayCycleHKey", "Đổi chế độ thông số", "Cycle Statistics View"),
-    ("ChatUIToggle", "ChatUIToggleHKey", "Khung Chat Broadcast", "Broadcast Chat UI"),
-    ("ChatPTT", "ChatPTTHKey", "Nhấn để nói (NVIDIA)", "Push-To-Talk (NVIDIA)"),
-    ("FreestylePresentCycle", "FSPresetHKey", "Đổi Preset Freestyle", "Cycle Filter Preset"),
+pub const NVIDIA_SHORTCUT_META: [(&str, &str, &str); 13] = [
+    ("OpenIGO", "GFEOverlayHKeyV2", "Open NVIDIA Overlay"),
+    ("Screenshot", "ScreenshotHKey", "NVIDIA Screenshot"),
+    (
+        "PMOCOverlay",
+        "PMOCOverlayHKey",
+        "NVIDIA Statistics Overlay",
+    ),
+    ("OpenFreestyle", "FSUIHKeyV1", "NVIDIA Game Filter"),
+    ("RecordToggle", "ManualHKey", "Toggle Video Recording"),
+    ("OpenAnsel", "AnselUIHKey", "NVIDIA Photo Mode"),
+    ("DVRSave", "DVRHKey", "Save Instant Replay"),
+    ("DVRToggle", "IRToggleHKey", "Toggle Instant Replay"),
+    ("MicToggle", "MicToggleHKey", "Toggle Microphone (NVIDIA)"),
+    (
+        "PMOCOverlayCycle",
+        "PMOCOverlayCycleHKey",
+        "Cycle Statistics View",
+    ),
+    ("ChatUIToggle", "ChatUIToggleHKey", "Broadcast Chat UI"),
+    ("ChatPTT", "ChatPTTHKey", "Push-To-Talk (NVIDIA)"),
+    (
+        "FreestylePresentCycle",
+        "FSPresetHKey",
+        "Cycle Filter Preset",
+    ),
 ];
 
 /// Known third-party overlay default shortcut entry (`src/hotkey_conflicts.py:475-481`).
@@ -311,7 +323,6 @@ pub struct KnownOverlayDefault {
     pub app_name: &'static str,
     pub default_hotkey: &'static str,
     pub processes: &'static [&'static str],
-    pub desc_vi: &'static str,
     pub desc_en: &'static str,
 }
 
@@ -322,7 +333,6 @@ pub const KNOWN_OVERLAY_DEFAULTS: [KnownOverlayDefault; 5] = [
         app_name: "AMD Software Overlay",
         default_hotkey: "alt+r",
         processes: &["amddow.exe", "radeonsoftware.exe"],
-        desc_vi: "Bật/Tắt Overlay AMD",
         desc_en: "Toggle AMD Overlay",
     },
     KnownOverlayDefault {
@@ -330,7 +340,6 @@ pub const KNOWN_OVERLAY_DEFAULTS: [KnownOverlayDefault; 5] = [
         app_name: "AMD Sidebar Overlay",
         default_hotkey: "alt+z",
         processes: &["amddow.exe", "radeonsoftware.exe"],
-        desc_vi: "Mở thanh bên AMD",
         desc_en: "Open AMD Sidebar",
     },
     KnownOverlayDefault {
@@ -338,7 +347,6 @@ pub const KNOWN_OVERLAY_DEFAULTS: [KnownOverlayDefault; 5] = [
         app_name: "AMD Performance Metrics",
         default_hotkey: "ctrl+shift+o",
         processes: &["amddow.exe", "radeonsoftware.exe"],
-        desc_vi: "Bảng thông số AMD",
         desc_en: "AMD Metrics Overlay",
     },
     KnownOverlayDefault {
@@ -346,7 +354,6 @@ pub const KNOWN_OVERLAY_DEFAULTS: [KnownOverlayDefault; 5] = [
         app_name: "Discord Overlay",
         default_hotkey: "shift+`",
         processes: &["discord.exe"],
-        desc_vi: "Mở Discord Game Overlay",
         desc_en: "Toggle Discord Overlay",
     },
     KnownOverlayDefault {
@@ -354,7 +361,6 @@ pub const KNOWN_OVERLAY_DEFAULTS: [KnownOverlayDefault; 5] = [
         app_name: "Steam Overlay",
         default_hotkey: "shift+tab",
         processes: &["steam.exe", "gameoverlayui.exe"],
-        desc_vi: "Mở Steam Overlay",
         desc_en: "Open Steam Overlay",
     },
 ];
@@ -651,7 +657,6 @@ pub struct NvidiaShortcut {
     pub hotkey: String,
     pub display_name: String,
     pub vks: Vec<u32>,
-    pub desc_vi: String,
     pub desc_en: String,
 }
 
@@ -892,7 +897,7 @@ impl NvidiaOverlayAdapter {
         }
 
         if self.write_registry {
-            for &(sid, reg_prefix, _, _) in &NVIDIA_SHORTCUT_META {
+            for &(sid, reg_prefix, _) in &NVIDIA_SHORTCUT_META {
                 if !by_id.contains_key(sid)
                     && let Some(reg_vks) = self.read_registry_vk(reg_prefix)
                     && !reg_vks.is_empty()
@@ -908,11 +913,11 @@ impl NvidiaOverlayAdapter {
             if hk.is_empty() {
                 continue;
             }
-            let (reg_prefix, desc_vi, desc_en) = NVIDIA_SHORTCUT_META
+            let (reg_prefix, desc_en) = NVIDIA_SHORTCUT_META
                 .iter()
-                .find(|&&(id, _, _, _)| id == sid)
-                .map(|&(_, rp, vi, en)| (rp, vi, en))
-                .unwrap_or(("", sid.as_str(), sid.as_str()));
+                .find(|&&(id, _, _)| id == sid)
+                .map(|&(_, rp, en)| (rp, en))
+                .unwrap_or(("", sid.as_str()));
             items.push(NvidiaShortcut {
                 app_id: "nvidia_overlay".to_owned(),
                 app_name: "NVIDIA Overlay".to_owned(),
@@ -921,7 +926,6 @@ impl NvidiaOverlayAdapter {
                 display_name: format_display_name(&hk),
                 hotkey: hk,
                 vks,
-                desc_vi: desc_vi.to_owned(),
                 desc_en: desc_en.to_owned(),
             });
         }
@@ -978,7 +982,6 @@ impl NvidiaOverlayAdapter {
                 "app_id": entry.get("app_id").and_then(|v| v.as_str()).unwrap_or("nvidia_overlay"),
                 "app_name": entry.get("app_name").and_then(|v| v.as_str()).unwrap_or("NVIDIA Overlay"),
                 "shortcut_id": shortcut_id,
-                "desc_vi": entry.get("desc_vi").and_then(|v| v.as_str()).unwrap_or(shortcut_id),
                 "desc_en": entry.get("desc_en").and_then(|v| v.as_str()).unwrap_or(shortcut_id),
                 "original_hotkey": orig_hk,
                 "original_display": format_display_name(orig_hk),
@@ -1006,11 +1009,11 @@ impl NvidiaOverlayAdapter {
             });
         }
 
-        let (reg_prefix, desc_vi, desc_en) = NVIDIA_SHORTCUT_META
+        let (reg_prefix, desc_en) = NVIDIA_SHORTCUT_META
             .iter()
-            .find(|&&(id, _, _, _)| id == shortcut_id)
-            .map(|&(_, rp, vi, en)| (rp, vi, en))
-            .unwrap_or(("", shortcut_id, shortcut_id));
+            .find(|&&(id, _, _)| id == shortcut_id)
+            .map(|&(_, rp, en)| (rp, en))
+            .unwrap_or(("", shortcut_id));
 
         let mut old_vks: Option<Vec<u32>> = data.as_ref().and_then(|root| {
             root.get("settings")
@@ -1061,7 +1064,6 @@ impl NvidiaOverlayAdapter {
                     "app_id": "nvidia_overlay",
                     "app_name": "NVIDIA Overlay",
                     "shortcut_id": shortcut_id,
-                    "desc_vi": desc_vi,
                     "desc_en": desc_en,
                     "original_vks": old_vks,
                     "original_hotkey": old_hk,
@@ -1167,8 +1169,8 @@ impl NvidiaOverlayAdapter {
 
         let reg_prefix = NVIDIA_SHORTCUT_META
             .iter()
-            .find(|&&(id, _, _, _)| id == shortcut_id)
-            .map(|&(_, rp, _, _)| rp)
+            .find(|&&(id, _, _)| id == shortcut_id)
+            .map(|&(_, rp, _)| rp)
             .unwrap_or("");
 
         let mut json_written = false;
@@ -1243,7 +1245,6 @@ pub type ProcFn = Arc<dyn Fn() -> HashSet<String> + Send + Sync>;
 pub struct AnalyzeOptions<'a> {
     pub action: Option<&'a str>,
     pub current_bindings: Option<&'a BTreeMap<String, String>>,
-    pub lang: &'a str,
     pub nv_shortcuts: Option<&'a [NvidiaShortcut]>,
     pub running_procs: Option<&'a HashSet<String>>,
     pub suppress_enabled: bool,
@@ -1284,47 +1285,21 @@ impl HotkeyConflictAdvisor {
         }
     }
 
-    fn norm_lang(lang: &str) -> &'static str {
-        if lang.trim().to_ascii_lowercase().starts_with("en") {
-            "en"
-        } else {
-            "vi"
-        }
-    }
-
-    fn detect_genshin_conflict(
-        &self,
-        norm_hk: &str,
-        lang: &str,
-        suppress_enabled: bool,
-    ) -> Option<Value> {
+    fn detect_genshin_conflict(&self, norm_hk: &str, suppress_enabled: bool) -> Option<Value> {
         let (is_mouse, _, mods, main_key) = parse_hotkey_parts(norm_hk);
         if is_mouse || main_key.is_empty() {
             return None;
         }
-        let is_en = lang == "en";
 
-        if let Some(&(_, vi_name, en_name)) = GENSHIN_ALWAYS_TRIGGERED_KEYS
+        if let Some(&(_, feat)) = GENSHIN_ALWAYS_TRIGGERED_KEYS
             .iter()
-            .find(|&&(k, _, _)| k == main_key)
+            .find(|&&(k, _)| k == main_key)
         {
-            let feat = if is_en { en_name } else { vi_name };
             if !mods.is_empty() && suppress_enabled {
-                let mod_txt = mods
-                    .iter()
-                    .map(|m| title_case_ascii(m))
-                    .collect::<Vec<_>>()
-                    .join("+");
                 let key_upper = main_key.to_ascii_uppercase();
-                let msg = if is_en {
-                    format!(
-                        "Trigger-key suppression intercepts {key_upper} ({feat}) while the game is focused so it won't open the in-game menu."
-                    )
-                } else {
-                    format!(
-                        "Đã tự chặn phím {key_upper} ({feat}) khi chơi game (tổ hợp {mod_txt}+{key_upper}) nên sẽ không làm bật menu game."
-                    )
-                };
+                let msg = format!(
+                    "Trigger-key suppression intercepts {key_upper} ({feat}) while the game is focused so it won't open the in-game menu."
+                );
                 return Some(json!({
                     "kind": "genshin",
                     "severity": "info",
@@ -1343,22 +1318,10 @@ impl HotkeyConflictAdvisor {
                 .map(|m| title_case_ascii(m))
                 .collect::<Vec<_>>()
                 .join("/");
-            let mods_plus = mods
-                .iter()
-                .map(|m| title_case_ascii(m))
-                .collect::<Vec<_>>()
-                .join("+");
-            let msg = match (!mods.is_empty(), is_en) {
-                (true, true) => {
-                    format!("Genshin Impact reads {key_upper} ({feat}) even when {mods_slash} is held.")
-                }
-                (false, true) => format!("Genshin Impact opens {key_upper} ({feat})."),
-                (true, false) => format!(
-                    "Genshin vẫn nhận phím {key_upper} ({feat}) kể cả khi giữ {mods_plus}!"
-                ),
-                (false, false) => {
-                    format!("Trùng phím mặc định của Genshin: {key_upper} ({feat}).")
-                }
+            let msg = if mods.is_empty() {
+                format!("Genshin Impact opens {key_upper} ({feat}).")
+            } else {
+                format!("Genshin Impact reads {key_upper} ({feat}) even when {mods_slash} is held.")
             };
             return Some(json!({
                 "kind": "genshin",
@@ -1371,18 +1334,12 @@ impl HotkeyConflictAdvisor {
             }));
         }
 
-        if let Some(&(_, vi_name, en_name)) = GENSHIN_COMBAT_KEYS
-            .iter()
-            .find(|&&(k, _, _)| k == main_key)
+        if let Some(&(_, feat)) = GENSHIN_COMBAT_KEYS.iter().find(|&&(k, _)| k == main_key)
             && !mods.contains("alt")
         {
-            let feat = if is_en { en_name } else { vi_name };
             let key_upper = main_key.to_ascii_uppercase();
-            let msg = if is_en {
-                format!("Conflicts with Genshin Impact combat/movement key {key_upper} ({feat}).")
-            } else {
-                format!("Trùng phím điều khiển trong Genshin: {key_upper} ({feat}).")
-            };
+            let msg =
+                format!("Conflicts with Genshin Impact combat/movement key {key_upper} ({feat}).");
             return Some(json!({
                 "kind": "genshin",
                 "severity": "warn",
@@ -1400,34 +1357,22 @@ impl HotkeyConflictAdvisor {
     fn detect_external_conflicts(
         &self,
         norm_hk: &str,
-        lang: &str,
         nv_shortcuts: &[NvidiaShortcut],
         running_procs: &HashSet<String>,
     ) -> Vec<Value> {
         if is_mouse_hotkey(norm_hk) {
             return Vec::new();
         }
-        let is_en = lang == "en";
         let mut out = Vec::new();
 
         for item in nv_shortcuts {
             if normalize_hotkey(&item.hotkey) != norm_hk {
                 continue;
             }
-            let label = if is_en {
-                &item.desc_en
-            } else {
-                &item.desc_vi
-            };
-            let msg = if is_en {
-                format!(
-                    "Used by NVIDIA Overlay ({label}). You can switch keys or remap NVIDIA's shortcut."
-                )
-            } else {
-                format!(
-                    "Đang trùng NVIDIA Overlay ({label}). Bạn có thể đổi phím khác hoặc chiếm & đổi phím NVIDIA."
-                )
-            };
+            let label = &item.desc_en;
+            let msg = format!(
+                "Used by NVIDIA Overlay ({label}). You can switch keys or remap NVIDIA's shortcut."
+            );
             out.push(json!({
                 "kind": "external_config",
                 "severity": "error",
@@ -1454,15 +1399,10 @@ impl HotkeyConflictAdvisor {
                 }
                 if entry.processes.iter().any(|p| running_procs.contains(*p)) {
                     matched_known = true;
-                    let desc = if is_en { entry.desc_en } else { entry.desc_vi };
-                    let msg = if is_en {
-                        format!("Active hotkey held by {} ({desc}).", entry.app_name)
-                    } else {
-                        format!(
-                            "Phím này đang bị {} ({desc}) đăng ký toàn cục.",
-                            entry.app_name
-                        )
-                    };
+                    let msg = format!(
+                        "Active hotkey held by {} ({}).",
+                        entry.app_name, entry.desc_en
+                    );
                     out.push(json!({
                         "kind": "external_live",
                         "severity": "error",
@@ -1478,18 +1418,12 @@ impl HotkeyConflictAdvisor {
             if !matched_known {
                 let owner = if nv_running {
                     "NVIDIA Overlay / Windows"
-                } else if is_en {
+                } else {
                     "another app / Windows"
-                } else {
-                    "ứng dụng khác / Windows"
                 };
-                let msg = if is_en {
-                    format!(
-                        "Already registered system-wide by {owner} (may conflict unless taken over)."
-                    )
-                } else {
-                    format!("Phím này đang bị {owner} đăng ký toàn cục trên Windows.")
-                };
+                let msg = format!(
+                    "Already registered system-wide by {owner} (may conflict unless taken over)."
+                );
                 out.push(json!({
                     "kind": "external_live",
                     "severity": "error",
@@ -1514,7 +1448,7 @@ impl HotkeyConflictAdvisor {
         if norm.is_empty() || used_norms.contains(&norm) || nv_norms.contains(&norm) {
             return false;
         }
-        if self.detect_genshin_conflict(&norm, "vi", false).is_some() {
+        if self.detect_genshin_conflict(&norm, false).is_some() {
             return false;
         }
         if (self.probe_fn)(&norm) {
@@ -1597,7 +1531,6 @@ impl HotkeyConflictAdvisor {
         hotkey_str: &str,
         action: Option<&str>,
         current_bindings: Option<&BTreeMap<String, String>>,
-        lang: &str,
         suppress_enabled: bool,
     ) -> Value {
         self.analyze_hotkey_with(
@@ -1605,7 +1538,6 @@ impl HotkeyConflictAdvisor {
             AnalyzeOptions {
                 action,
                 current_bindings,
-                lang,
                 nv_shortcuts: None,
                 running_procs: None,
                 suppress_enabled,
@@ -1614,7 +1546,6 @@ impl HotkeyConflictAdvisor {
     }
 
     pub fn analyze_hotkey_with(&self, hotkey_str: &str, opts: AnalyzeOptions<'_>) -> Value {
-        let norm_lang = Self::norm_lang(if opts.lang.is_empty() { "vi" } else { opts.lang });
         let norm_hk = normalize_hotkey(hotkey_str);
 
         let owned_nv;
@@ -1641,11 +1572,7 @@ impl HotkeyConflictAdvisor {
                     continue;
                 }
                 if !other_hk.is_empty() && normalize_hotkey(other_hk) == norm_hk {
-                    let msg = if norm_lang == "en" {
-                        format!("Already assigned to [{other_act}] in Genshin Helper.")
-                    } else {
-                        format!("Trùng với chức năng [{other_act}] trong Genshin Helper.")
-                    };
+                    let msg = format!("Already assigned to [{other_act}] in Genshin Helper.");
                     conflicts.push(json!({
                         "kind": "internal",
                         "severity": "error",
@@ -1659,13 +1586,11 @@ impl HotkeyConflictAdvisor {
             }
         }
 
-        if let Some(g_conf) =
-            self.detect_genshin_conflict(&norm_hk, norm_lang, opts.suppress_enabled)
-        {
+        if let Some(g_conf) = self.detect_genshin_conflict(&norm_hk, opts.suppress_enabled) {
             conflicts.push(g_conf);
         }
 
-        conflicts.extend(self.detect_external_conflicts(&norm_hk, norm_lang, nv_list, procs));
+        conflicts.extend(self.detect_external_conflicts(&norm_hk, nv_list, procs));
 
         let severity = if conflicts
             .iter()
@@ -1702,7 +1627,6 @@ impl HotkeyConflictAdvisor {
     pub fn analyze_all(
         &self,
         bindings: &BTreeMap<String, String>,
-        lang: &str,
         suppress_enabled: bool,
     ) -> Value {
         let nv_list = self.nvidia.read_shortcuts();
@@ -1719,7 +1643,6 @@ impl HotkeyConflictAdvisor {
                     AnalyzeOptions {
                         action: Some(act),
                         current_bindings: Some(bindings),
-                        lang,
                         nv_shortcuts: Some(&nv_list),
                         running_procs: Some(&procs),
                         suppress_enabled,
@@ -1741,26 +1664,15 @@ impl HotkeyConflictAdvisor {
         shortcut_id: &str,
         new_hotkey: &str,
         current_bindings: Option<&BTreeMap<String, String>>,
-        lang: &str,
     ) -> Value {
-        let norm_lang = Self::norm_lang(lang);
-        let is_en = norm_lang == "en";
         if app_id != "nvidia_overlay" {
-            let msg = if is_en {
-                format!("Automatic remapping is not supported for {app_id:?}.")
-            } else {
-                format!("Chưa hỗ trợ tự đổi phím trực tiếp cho {app_id:?}.")
-            };
+            let msg = format!("Automatic remapping is not supported for {app_id:?}.");
             return json!({ "ok": false, "error": msg });
         }
 
         let norm_new = normalize_hotkey(new_hotkey);
         if hotkey_to_vk_sequence(&norm_new).is_none() {
-            let msg = if is_en {
-                "Please enter a valid keyboard combination (not mouse)."
-            } else {
-                "Vui lòng chọn tổ hợp phím bàn phím hợp lệ cho app kia."
-            };
+            let msg = "Please enter a valid keyboard combination (not mouse).";
             return json!({ "ok": false, "error": msg });
         }
 
@@ -1768,11 +1680,7 @@ impl HotkeyConflictAdvisor {
             for (act, hk) in bindings {
                 if !hk.is_empty() && normalize_hotkey(hk) == norm_new {
                     let disp = format_display_name(&norm_new);
-                    let msg = if is_en {
-                        format!("Replacement hotkey [{disp}] is already used by [{act}].")
-                    } else {
-                        format!("Phím mới [{disp}] đang trùng với [{act}] của app!")
-                    };
+                    let msg = format!("Replacement hotkey [{disp}] is already used by [{act}].");
                     return json!({ "ok": false, "error": msg });
                 }
             }
@@ -1783,28 +1691,17 @@ impl HotkeyConflictAdvisor {
                 && normalize_hotkey(&existing.hotkey) == norm_new
             {
                 let disp = format_display_name(&norm_new);
-                let msg = if is_en {
-                    format!(
-                        "NVIDIA Overlay already uses [{disp}] for {}.",
-                        existing.desc_en
-                    )
-                } else {
-                    format!(
-                        "NVIDIA Overlay đang dùng [{disp}] cho {}!",
-                        existing.desc_vi
-                    )
-                };
+                let msg = format!(
+                    "NVIDIA Overlay already uses [{disp}] for {}.",
+                    existing.desc_en
+                );
                 return json!({ "ok": false, "error": msg });
             }
         }
 
         if (self.probe_fn)(&norm_new) {
             let disp = format_display_name(&norm_new);
-            let msg = if is_en {
-                format!("[{disp}] is currently held by another Windows hotkey.")
-            } else {
-                format!("Phím [{disp}] đang bị một phần mềm khác trên Windows giữ.")
-            };
+            let msg = format!("[{disp}] is currently held by another Windows hotkey.");
             return json!({ "ok": false, "error": msg });
         }
 
@@ -1854,10 +1751,6 @@ fn extract_bindings(request: &Value) -> BTreeMap<String, String> {
 
 impl ConflictAdvisor for HotkeyConflictAdvisor {
     fn check_conflicts(&self, request: &Value) -> CoreResult<Value> {
-        let lang = request
-            .get("lang")
-            .and_then(|v| v.as_str())
-            .unwrap_or("vi");
         let suppress_enabled = request
             .get("suppress_enabled")
             .and_then(|v| v.as_bool())
@@ -1876,8 +1769,7 @@ impl ConflictAdvisor for HotkeyConflictAdvisor {
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let single =
-                self.analyze_hotkey(hk, action, Some(&bindings), lang, suppress_enabled);
+            let single = self.analyze_hotkey(hk, action, Some(&bindings), suppress_enabled);
             let nv_list = self.nvidia.read_shortcuts();
             return Ok(json!({
                 "ok": true,
@@ -1887,7 +1779,7 @@ impl ConflictAdvisor for HotkeyConflictAdvisor {
             }));
         }
 
-        Ok(self.analyze_all(&bindings, lang, suppress_enabled))
+        Ok(self.analyze_all(&bindings, suppress_enabled))
     }
 
     fn remap_external(&self, request: &Value) -> CoreResult<Value> {
@@ -1918,10 +1810,6 @@ impl ConflictAdvisor for HotkeyConflictAdvisor {
             ));
         }
 
-        let lang = request
-            .get("lang")
-            .and_then(|v| v.as_str())
-            .unwrap_or("vi");
         let mut bindings = extract_bindings(request);
         if let (Some(claim_act), Some(claim_hk)) = (
             request
@@ -1938,7 +1826,7 @@ impl ConflictAdvisor for HotkeyConflictAdvisor {
             bindings.insert(claim_act.to_owned(), claim_hk.to_owned());
         }
 
-        Ok(self.remap_external_hotkey(app_id, shortcut_id, new_hotkey, Some(&bindings), lang))
+        Ok(self.remap_external_hotkey(app_id, shortcut_id, new_hotkey, Some(&bindings)))
     }
 
     fn restore_external(&self, request: &Value) -> CoreResult<Value> {
@@ -2066,19 +1954,19 @@ mod tests {
         bindings.insert("nav_undo".to_owned(), "alt+shift+k".to_owned());
 
         // Safe defaults
-        let batch = advisor.analyze_all(&bindings, "en", false);
+        let batch = advisor.analyze_all(&bindings, false);
         assert_eq!(batch["ok"], true);
         assert_eq!(batch["nvidia_detected"], true);
         assert_eq!(batch["actions"]["nav_mark"]["ok"], true);
         assert_eq!(batch["actions"]["nav_mark"]["severity"], "ok");
 
         // Genshin always-triggered key with suppress_enabled=false vs true
-        let g_warn = advisor.analyze_hotkey("alt+g", Some("nav_mark"), Some(&bindings), "en", false);
+        let g_warn = advisor.analyze_hotkey("alt+g", Some("nav_mark"), Some(&bindings), false);
         assert_eq!(g_warn["ok"], false);
         assert_eq!(g_warn["severity"], "warn");
         assert_eq!(g_warn["conflicts"][0]["kind"], "genshin");
 
-        let g_info = advisor.analyze_hotkey("alt+shift+g", Some("nav_mark"), Some(&bindings), "en", true);
+        let g_info = advisor.analyze_hotkey("alt+shift+g", Some("nav_mark"), Some(&bindings), true);
         assert_eq!(g_info["ok"], true);
         assert_eq!(g_info["severity"], "info");
         assert_eq!(g_info["conflicts"][0]["kind"], "genshin");
@@ -2086,13 +1974,13 @@ mod tests {
         assert_eq!(g_info["suggestions"].as_array().expect("arr").len(), 0);
 
         // Internal duplicate
-        let dup = advisor.analyze_hotkey("alt+k", Some("sync"), Some(&bindings), "en", false);
+        let dup = advisor.analyze_hotkey("alt+k", Some("sync"), Some(&bindings), false);
         assert_eq!(dup["severity"], "error");
         assert_eq!(dup["conflicts"][0]["kind"], "internal");
         assert_eq!(dup["conflicts"][0]["shortcut_id"], "nav_mark");
 
         // Live global probe (ctrl+shift+f1 hits both Genshin F1 and external_live)
-        let live = advisor.analyze_hotkey("ctrl+shift+f1", Some("sync"), Some(&bindings), "en", false);
+        let live = advisor.analyze_hotkey("ctrl+shift+f1", Some("sync"), Some(&bindings), false);
         assert_eq!(live["severity"], "error");
         let live_conflicts = live["conflicts"].as_array().expect("live conflicts");
         assert!(live_conflicts.iter().any(|c| {
@@ -2100,7 +1988,7 @@ mod tests {
         }));
 
         // NVIDIA config conflict on alt+z (alongside Genshin Z Gadget)
-        let nv = advisor.analyze_hotkey("alt+z", Some("nav_mark"), Some(&bindings), "en", false);
+        let nv = advisor.analyze_hotkey("alt+z", Some("nav_mark"), Some(&bindings), false);
         assert_eq!(nv["severity"], "error");
         let nv_ext = nv["conflicts"]
             .as_array()
@@ -2113,21 +2001,30 @@ mod tests {
 
         // Collision guards on remap
         assert_eq!(
-            advisor.remap_external_hotkey("nvidia_overlay", "OpenIGO", "alt+k", Some(&bindings), "en")["ok"],
+            advisor.remap_external_hotkey("nvidia_overlay", "OpenIGO", "alt+k", Some(&bindings))["ok"],
             false
         );
         assert_eq!(
-            advisor.remap_external_hotkey("nvidia_overlay", "OpenIGO", "alt+f9", Some(&bindings), "en")["ok"],
+            advisor.remap_external_hotkey("nvidia_overlay", "OpenIGO", "alt+f9", Some(&bindings))["ok"],
             false
         );
         assert_eq!(
-            advisor.remap_external_hotkey("nvidia_overlay", "OpenIGO", "ctrl+shift+f1", Some(&bindings), "en")["ok"],
+            advisor.remap_external_hotkey(
+                "nvidia_overlay",
+                "OpenIGO",
+                "ctrl+shift+f1",
+                Some(&bindings)
+            )["ok"],
             false
         );
 
         // Valid remap writes [18, 16, 80], preserves unrelated keys, records 1 backup
-        let remapped =
-            advisor.remap_external_hotkey("nvidia_overlay", "OpenIGO", "alt+shift+p", Some(&bindings), "en");
+        let remapped = advisor.remap_external_hotkey(
+            "nvidia_overlay",
+            "OpenIGO",
+            "alt+shift+p",
+            Some(&bindings),
+        );
         assert_eq!(remapped["ok"], true);
         assert_eq!(remapped["new_hotkey"], "alt+shift+p");
         assert_eq!(remapped["original_hotkey"], "alt+z");
@@ -2141,8 +2038,7 @@ mod tests {
         assert_eq!(disk_json["settings"]["shortcuts"]["OpenIGO"], json!([18, 16, 80]));
 
         // alt+z no longer has NVIDIA external_config conflict (and is ok:true with suppression enabled)
-        let after_remap =
-            advisor.analyze_hotkey("alt+z", Some("nav_mark"), Some(&bindings), "en", true);
+        let after_remap = advisor.analyze_hotkey("alt+z", Some("nav_mark"), Some(&bindings), true);
         assert_eq!(after_remap["ok"], true);
         assert!(
             !after_remap["conflicts"]
@@ -2174,11 +2070,11 @@ mod tests {
             &["amddow.exe", "discord.exe", "steam.exe"],
         );
 
-        let amd = advisor.analyze_hotkey("alt+r", None, None, "en", false);
+        let amd = advisor.analyze_hotkey("alt+r", None, None, false);
         assert_eq!(amd["conflicts"][0]["app_id"], "amd_adrenalin");
-        let discord = advisor.analyze_hotkey("shift+`", None, None, "en", false);
+        let discord = advisor.analyze_hotkey("shift+`", None, None, false);
         assert_eq!(discord["conflicts"][0]["app_id"], "discord");
-        let steam = advisor.analyze_hotkey("shift+tab", None, None, "en", false);
+        let steam = advisor.analyze_hotkey("shift+tab", None, None, false);
         assert!(
             steam["conflicts"]
                 .as_array()
@@ -2215,7 +2111,7 @@ mod tests {
         let batch_res = trait_obj
             .check_conflicts(&json!({
                 "bindings": { "nav_mark": "alt+k" },
-                "lang": "vi"
+                "lang": "en"
             }))
             .expect("check batch");
         assert_eq!(batch_res["ok"], true);
@@ -2327,7 +2223,7 @@ mod tests {
                     "nav_unlock": "alt+f6",
                     "radar_toggle": "alt+`"
                 },
-                "lang": "vi",
+                "lang": "en",
                 "suppress_conflicts": false
             }))
             .expect("conflict check");

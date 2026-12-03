@@ -1054,7 +1054,7 @@ impl ViewTracker {
     }
 }
 
-/// Map drawer (the "Bản Đồ" map switcher sliding in from the right) panel colour, BGR. While it
+/// Map drawer (the map switcher sliding in from the right) panel colour, BGR. While it
 /// is open it covers the right ~third of the M-Map; the tracker keeps tracking the map behind it,
 /// but guidance drawn there would sit on top of the drawer, so the app hides the overlay.
 /// Measured on the e5 recording: 79–80 % of the strip below within ±8 with the drawer open,

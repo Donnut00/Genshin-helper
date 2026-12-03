@@ -33,7 +33,7 @@
 | `src/paths.py` | `gh-core::paths` | `done` | `M1` | `verify_v45_release.py` parity; `gh-core` unit tests (`73/73 nextest, clippy -D warnings, audit_release PASS`) |
 | `src/image_io.py` (atomic JSON/bytes) | `gh-core::atomic_io` | `done` | `M1` | `verify_perf_and_settings_v5.py` parity; `gh-core` retry/atomic tests (`73/73 nextest, clippy -D warnings, audit_release PASS`) |
 | NumPy `.npy`/`.npz` I/O (`u8/i32/i64/f32`) | `gh-core::npz` | `done` | `M1` | Cross-read `data/*.npz` / `scratch/`; `gh-core` `.npy`/`.npz` (`u8/i32/i64/f32`) cross-read tests (`73/73 nextest, clippy -D warnings, audit_release PASS`) |
-| `src/i18n.py` + `assets/locales/*.json` | `gh-core::i18n` | `done` | `M1` | `verify_i18n_and_ext_v5.py` parity; `gh-core` VI/EN 99-key tests (`73/73 nextest, clippy -D warnings, audit_release PASS`) |
+| `src/i18n.py` + `assets/locales/*.json` | `gh-core::i18n` | `done` | `M1` | `verify_i18n_and_ext_v5.py` parity; `gh-core` English bundle tests (`73/73 nextest, clippy -D warnings, audit_release PASS`) |
 | `src/game_settings.py` (CanvasScaler + HDR) | `gh-core::ui_layout` | `done` | `M1` | `verify_perf_and_settings_v5.py`, `verify_minimap_tracker_v5.py` parity; `gh-core` CanvasScaler + HDR tests (`73/73 nextest, clippy -D warnings, audit_release PASS`) |
 | `src/hd_assets.py` (MultimapDb model) | `gh-core::multimap` | `done` | `M1` | `verify_v53_production.py` parity; `gh-core` `MultimapDb` tests (`73/73 nextest, clippy -D warnings, audit_release PASS`) |
 | `src/asset_setup.py` | `gh-core::assets` | `done` | `M1` | `verify_public_readiness_v5.py` parity; `gh-core` MD5/staging/rollback tests (`73/73 nextest, clippy -D warnings, audit_release PASS`) |
@@ -73,7 +73,7 @@
 | `src/nav_hud.py` (layered host + fonts) | `gh-hud::{layered,fonts}` | `done` | `M4` | `WM_APP_CAPTURE_AFFINITY` (`0x8015`), 2s WDA refresh; `35/35 gh-hud nextest (<0.4ms HUD), clippy -D warnings, audit_release PASS` |
 | `src/nav_hud.py` (renderer + Guide Card) | `gh-hud::nav_hud` | `done` | `M4` | `verify_nav_hud_v5.py`, `verify_nav_ux_v54.py` (headless pixel assertions); `35/35 gh-hud nextest (<0.4ms HUD), clippy -D warnings, audit_release PASS` |
 | `src/single_monitor.py` (toast) | `gh-hud::toast` | `done` | `M4` | `verify_single_monitor.py`; `35/35 gh-hud nextest (<0.4ms HUD), clippy -D warnings, audit_release PASS` |
-| `src/diagnostics.py` (image annotation) | `gh-hud::diag_annotate` | `done` | `M4` | Vietnamese UTF-8 PNG render test; `35/35 gh-hud nextest (<0.4ms HUD), clippy -D warnings, audit_release PASS` |
+| `src/diagnostics.py` (image annotation) | `gh-hud::diag_annotate` | `done` | `M4` | UTF-8 PNG render test; `35/35 gh-hud nextest (<0.4ms HUD), clippy -D warnings, audit_release PASS` |
 
 ---
 

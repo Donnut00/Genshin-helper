@@ -822,12 +822,12 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Same-Origin Mobile Companion HTML5 Viewer (Offline Bilingual VI/EN)
+// Same-Origin Mobile Companion HTML5 Viewer (Offline, English)
 // ---------------------------------------------------------------------------
 
 fn render_pin_login_html() -> &'static str {
     r#"<!DOCTYPE html>
-<html lang="vi">
+<html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
@@ -848,9 +848,9 @@ fn render_pin_login_html() -> &'static str {
 <body>
   <div class="card">
     <h1>Genshin Helper LAN</h1>
-    <p>Nhập mã PIN 6 số hiển thị trên PC / Enter the 6-digit PIN shown on your PC.</p>
+    <p>Enter the 6-digit PIN shown on your PC.</p>
     <input id="pin" type="tel" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code"/>
-    <button id="go">Kết nối / Connect</button>
+    <button id="go">Connect</button>
     <div class="err" id="err"></div>
   </div>
 <script>
@@ -859,7 +859,7 @@ const errEl = document.getElementById('err');
 async function submitPin(){
   errEl.textContent = '';
   const pin = (pinEl.value || '').replace(/\D/g, '');
-  if (pin.length !== 6) { errEl.textContent = 'Cần đủ 6 chữ số / Need 6 digits'; return; }
+  if (pin.length !== 6) { errEl.textContent = 'Need 6 digits'; return; }
   try {
     const res = await fetch('/auth/pin', {
       method: 'POST',
@@ -868,8 +868,8 @@ async function submitPin(){
     });
     const data = await res.json();
     if (res.ok && data.companion_path) { location.href = data.companion_path; }
-    else { errEl.textContent = data.error || 'Sai mã PIN / Invalid PIN'; }
-  } catch (e) { errEl.textContent = 'Lỗi kết nối / Network error'; }
+    else { errEl.textContent = data.error || 'Invalid PIN'; }
+  } catch (e) { errEl.textContent = 'Network error'; }
 }
 document.getElementById('go').addEventListener('click', submitPin);
 pinEl.addEventListener('keydown', e => { if (e.key === 'Enter') submitPin(); });
@@ -2866,7 +2866,6 @@ mod tests {
                 .contains("ws:")
         );
         let comp_html = r_comp.text().await.expect("comp html");
-        assert!(comp_html.contains("Theo dõi"));
         assert!(comp_html.contains("Follow"));
 
         // Valid /qr.svg via header
@@ -3302,7 +3301,10 @@ mod tests {
         );
 
         let meta_res: Value = cli
-            .get(format!("{base}/api/map_meta/2?token={}&lang=vi", info.token))
+            .get(format!(
+                "{base}/api/map_meta/2?token={}&lang=en",
+                info.token
+            ))
             .send()
             .await
             .unwrap()

@@ -12,7 +12,7 @@ use crate::mmap_guide::{
 use crate::mmap_view::MMapViewEngine;
 use gh_core::config::{AppConfig, VALID_MMAP_OVERLAY_MODES};
 use gh_core::frame::RectI32;
-use gh_core::i18n::{get_language, set_language, t};
+use gh_core::i18n::{get_language, t};
 use gh_core::map_bridge::PerMapAffineRegistry;
 use gh_core::multimap::MultimapDb;
 use gh_core::nav_controller::{FloorResolver, InitialNavControllerState, NavPin, NavigationController};
@@ -48,7 +48,6 @@ use gh_win32::capture::WindowFinder;
 use gh_win32::game_settings::UipiStatus;
 use gh_win32::hotkey::UnifiedHotkeyManager;
 use gh_win32::hotkey_conflicts::HotkeyConflictAdvisor;
-use gh_win32::locale::Win32LocaleProvider;
 use gh_win32::steam_controller::SteamControllerListener;
 use gh_win32::switcher::WindowSwitcher;
 use gh_win32::tray::{SystemTrayApp, TrayState};
@@ -1367,7 +1366,7 @@ impl AppState {
             }
         };
         let route_map_name = self.localized_map_name(doc.map_id, &doc.map_name, lang);
-        let region = section_area_name(&self.maps_db, &doc, active, lang);
+        let region = section_area_name(&self.maps_db, &doc, active);
         compute_fallback_scene(&FallbackInput {
             doc: &doc,
             active,
@@ -1835,69 +1834,15 @@ impl AppState {
         }))
     }
 
-    pub fn set_language(self: &Arc<Self>, lang: &str) -> CoreResult<Value> {
-        let lower = lang.trim().to_ascii_lowercase();
-        let raw = if matches!(lower.as_str(), "vi" | "en" | "auto") {
-            lower
-        } else {
-            "auto".to_owned()
-        };
-
-        let (_cfg_clone, (resolved, offline_gate), _) = self.mutate_and_save_config(|cfg| {
-            let resolved = set_language(Some(&raw), Some(&Win32LocaleProvider::new()));
-            cfg.language = raw.clone();
-            let offline = !cfg.hoyolab_sync.auto_check_on_startup
-                || cfg.hoyolab_sync.auto_update_mode.eq_ignore_ascii_case("off");
-            (resolved, offline)
+    /// The app is English-only: any requested language (including legacy values) is stored and
+    /// reported as `"en"`. The method stays for the `/set_language` protocol endpoint.
+    pub fn set_language(self: &Arc<Self>, _lang: &str) -> CoreResult<Value> {
+        let _ = self.mutate_and_save_config(|cfg| {
+            cfg.language = "en".to_owned();
         });
-
-        let cur_map_id = self
-            .game_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_pos
-            .as_ref()
-            .and_then(|v| json_i64(v.get("map_id")))
-            .map(|i| i as i32)
-            .unwrap_or(2);
-
-        if !offline_gate {
-            self.label_catalog.prefetch(cur_map_id, Some(&resolved));
-        }
-        let localized_map = HoYoLABLabelCatalog::get_map_name(cur_map_id, Some(&resolved), "");
-        self.server
-            .update_last_sync_map_name(cur_map_id, &localized_map);
-        self.nav_hud.set_language(Some(&resolved));
-
-        let cur_target = {
-            let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
-            let cur_id = nav.current_target().map(|p| p.id.clone());
-            if let Some(ref pid) = cur_id
-                && let Some(pin) = nav.get_pin_mut(pid)
-            {
-                pin.description.clear();
-            }
-            nav.current_target().cloned()
-        };
-        if let Some(ref tgt) = cur_target
-            && !offline_gate
-        {
-            self.ensure_guide(Some(tgt));
-        }
-
-        if let Some(tray) = self
-            .tray
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            tray.set_language(Some(&resolved));
-        }
-        self.refresh_tray_state();
-
         Ok(json!({
-            "language": raw,
-            "resolved": resolved,
+            "language": "en",
+            "resolved": "en",
         }))
     }
 
@@ -4013,42 +3958,47 @@ mod tests {
 
         // View far away on Teyvat -> edge arrow toward the route.
         let s1 = state
-            .build_mmap_guide_scene(rect, centred(0.0, 0.0, 1.9, 2), MMapOverlayMode::Full, "vi")
+            .build_mmap_guide_scene(rect, centred(0.0, 0.0, 1.9, 2), MMapOverlayMode::Full, "en")
             .expect("route arrow");
         assert_eq!(s1.stage, MMapGuideStage::Route);
         assert!(s1.arrow.expect("arrow").label.contains("Nod-Krai Farm"));
 
         // Zoomed into the section -> teleport ring + card.
         let s2 = state
-            .build_mmap_guide_scene(rect, centred(-10700.0, -3220.0, 0.5, 2), MMapOverlayMode::Full, "vi")
+            .build_mmap_guide_scene(
+                rect,
+                centred(-10700.0, -3220.0, 0.5, 2),
+                MMapOverlayMode::Full,
+                "en",
+            )
             .expect("teleport");
         assert_eq!(s2.stage, MMapGuideStage::Teleport);
-        assert_eq!(s2.teleport.expect("teleport").title, "Dịch chuyển tại đây");
+        assert_eq!(s2.teleport.expect("teleport").title, "Teleport here");
 
         // Viewing Enkanomiya -> wrong-map banner naming Teyvat's localised name.
         let s3 = state
-            .build_mmap_guide_scene(rect, centred(0.0, 0.0, 1.0, 7), MMapOverlayMode::Full, "vi")
+            .build_mmap_guide_scene(rect, centred(0.0, 0.0, 1.0, 7), MMapOverlayMode::Full, "en")
             .expect("wrong map");
         assert_eq!(s3.stage, MMapGuideStage::WrongMap);
 
         assert!(
             state
-                .build_mmap_guide_scene(rect, centred(0.0, 0.0, 1.0, 2), MMapOverlayMode::Off, "vi")
+                .build_mmap_guide_scene(rect, centred(0.0, 0.0, 1.0, 2), MMapOverlayMode::Off, "en")
                 .is_none()
         );
 
         // No registered view -> text banner; drawer open -> which map to pick.
         let fb = state
-            .build_mmap_fallback_scene(rect, MMapOverlayMode::Full, "vi", false)
+            .build_mmap_fallback_scene(rect, MMapOverlayMode::Full, "en", false)
             .expect("fallback");
         assert_eq!(fb.stage, MMapGuideStage::Locating);
         let (title, _) = fb.banner.expect("banner");
         assert!(title.contains("Nod-Krai Farm") && title.contains("S1/1"), "{title}");
         let (_, sub) = state
-            .build_mmap_fallback_scene(rect, MMapOverlayMode::Full, "vi", true)
+            .build_mmap_fallback_scene(rect, MMapOverlayMode::Full, "en", true)
             .and_then(|s| s.banner)
             .expect("drawer banner");
-        assert!(sub.starts_with("Chọn bản đồ:"), "{sub}");
+        assert!(sub.starts_with("Pick map:"), "{sub}");
 
         state.mmap_overlay.close();
         state.server.stop().await;
@@ -4550,7 +4500,7 @@ mod tests {
             image_url: "https://a/shot2.jpg".into(),
             image_bytes: None,
             ok: true,
-            lang: "vi-vn".into(),
+            lang: "en-us".into(),
             suggestion: Some((2, 3)),
         };
         merge_guide_into_pin(&mut pin, &guide);

@@ -560,7 +560,7 @@ mod tests {
         QaSessionResult {
             session_name: "sess_demo".to_owned(),
             passed,
-            status: if passed { "ĐẠT" } else { "KHÔNG ĐẠT" }.to_owned(),
+            status: if passed { "PASS" } else { "FAIL" }.to_owned(),
             reason: "ok".to_owned(),
             reasons: if passed { vec![] } else { vec!["fail".to_owned()] },
             notes: vec![],
@@ -603,7 +603,7 @@ mod tests {
         assert_ne!(base_key, session_cache_key(&env_ff, &sess, Some(true)));
 
         let mut env_ocr = env.clone();
-        env_ocr.ocr_lang = "vi-VN".to_owned();
+        env_ocr.ocr_lang = "ja-JP".to_owned();
         assert_ne!(base_key, session_cache_key(&env_ocr, &sess, Some(true)));
 
         let mut env_gt = env.clone();

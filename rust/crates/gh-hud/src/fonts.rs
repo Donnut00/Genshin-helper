@@ -1,6 +1,6 @@
 //! Direct `%WINDIR%\Fonts` loading via `fontdb::Database::load_font_file` +
 //! `cosmic-text::FontSystem::new_with_locale_and_db` (zero full-system scan on standard Windows),
-//! Vietnamese UTF-8 shaping (`Shaping::Advanced`), and premultiplied `tiny-skia` rasterization.
+//! Latin-extended / CJK UTF-8 shaping (`Shaping::Advanced`), and premultiplied `tiny-skia` rasterization.
 
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Metrics,
@@ -1020,9 +1020,9 @@ mod tests {
     }
 
     #[test]
-    fn vietnamese_diacritics_and_symbols_render_premultiplied() {
+    fn latin_diacritics_and_symbols_render_premultiplied() {
         let mut fonts = HudFonts::new();
-        let text = "Đã ghim: Rương Hiếm • Khác tầng! (Ngầm (B1) → Mặt đất (G)) ă â đ ê ô ơ ư Ă Â Đ Ê Ô Ơ Ư á à ả ã ạ ứ ừ ử ữ ự … ↓ ↑ ↕";
+        let text = "Marqué : Coffre précieux • Étage différent ! (Sous-sol (B1) → Surface (G)) à é è ê ë î ï ô ù û ü ç ñ ö ä å ø À É È Ü Ç Ñ Ö Ä Å Ø … ↓ ↑ ↕";
         let style = TextStyle::new(15.0, FontWeightRole::Semibold, [248, 250, 252, 255]);
         let metrics = fonts.measure_text(text, style, None, Wrap::None, Ellipsize::None);
         assert!(metrics.width > 300.0);
@@ -1043,15 +1043,18 @@ mod tests {
             TextEffect::None,
         );
         assert_premultiplied_invariant(&pixmap);
-        let (ink_vn, _) = ink_bounds_and_count(&pixmap);
-        assert!(ink_vn > 400, "expected substantial inked pixels, got {ink_vn}");
+        let (ink_accented, _) = ink_bounds_and_count(&pixmap);
+        assert!(
+            ink_accented > 400,
+            "expected substantial inked pixels, got {ink_accented}"
+        );
 
         // Compare against ASCII-only subset to verify diacritics & symbols actually add glyphs.
         let mut ascii_pm = Pixmap::new(1000, 48).expect("ascii pixmap");
         let mut ascii_mut = ascii_pm.as_mut();
         fonts.draw_text(
             &mut ascii_mut,
-            "Da ghim: Ruong Hiem",
+            "Marque : Coffre precieux",
             8.0,
             8.0,
             None,
@@ -1062,7 +1065,7 @@ mod tests {
             TextEffect::None,
         );
         let (ink_ascii, _) = ink_bounds_and_count(&ascii_pm);
-        assert!(ink_vn > ink_ascii * 2);
+        assert!(ink_accented > ink_ascii * 2);
     }
 
     #[test]
@@ -1103,8 +1106,8 @@ mod tests {
         let style = TextStyle::new(12.0, FontWeightRole::Regular, [255, 255, 255, 255])
             .with_line_height(16.0);
 
-        let long_vn = "Khu vực: Đồng bằng Phong Khởi — Rương Hiếm trên mái nhà phía Đông Bắc gần tượng Thất Thiên";
-        let truncated = fonts.truncate_line(long_vn, style, 160.0);
+        let long_accented = "Région : Plaine de Windrise — Coffre précieux sur le toit de la maison au nord-est près de la statue des Sept éléments";
+        let truncated = fonts.truncate_line(long_accented, style, 160.0);
         assert!(truncated.ends_with("..."));
         let trunc_w = fonts
             .measure_text(&truncated, style, None, Wrap::None, Ellipsize::None)
@@ -1114,7 +1117,7 @@ mod tests {
             "truncated width {trunc_w} exceeded max_width 160"
         );
 
-        let multi = "Đoạn 1: Leo lên vách đá phía Tây.\nĐoạn 2: Dùng nguyên tố Phong kích hoạt.\nĐoạn 3: Nhảy xuống tầng ngầm B1.\nĐoạn 4: Mở rương hiếm và thu thập Thần Đồng.";
+        let multi = "Étape 1 : Grimper la falaise à l'ouest.\nÉtape 2 : Utiliser l'élément Anémo pour l'activer.\nÉtape 3 : Sauter dans le niveau souterrain B1.\nÉtape 4 : Ouvrir le coffre précieux et récupérer l'Oculus.";
         let wrapped = fonts.wrap_lines(multi, style, 180.0, 5);
         assert!(
             wrapped.len() <= 5 && wrapped.len() >= 4,
@@ -1246,8 +1249,8 @@ mod tests {
 
     fn random_text(rng: &mut Rng) -> String {
         const POOL: &[&str] = &[
-            "a", "b", "e", "i", "o", "W", "M", "N", "0", "7", " ", " ", ".", "-", "Đ", "ă", "ơ",
-            "ữ", "ế", "ạ", "→", "•", "…", "漢", "字", "の", "\t",
+            "a", "b", "e", "i", "o", "W", "M", "N", "0", "7", " ", " ", ".", "-", "É", "ç", "ü",
+            "ñ", "è", "ø", "→", "•", "…", "漢", "字", "の", "\t",
         ];
         let len = rng.below(48);
         (0..len).map(|_| POOL[rng.below(POOL.len())]).collect()
@@ -1296,7 +1299,7 @@ mod tests {
             FontWeightRole::Semibold,
         ));
         v.push(mk_case(
-            "Đã ghim: Rương Hiếm • Khác tầng → ữ ạ ế",
+            "Marqué : Coffre précieux • Étage différent → ñ ç è",
             15.0,
             FontWeightRole::Regular,
         ));
@@ -1422,7 +1425,7 @@ mod tests {
             ("short".to_owned(), 500.0),
             ("x".repeat(60), 120.0),
             (
-                "Khu vực: Đồng bằng Phong Khởi — Rương Hiếm trên mái nhà".to_owned(),
+                "Région : Plaine de Windrise — Coffre précieux sur le toit".to_owned(),
                 160.0,
             ),
             ("漢字漢字漢字漢字漢字漢字漢字".to_owned(), 60.0),
@@ -1597,7 +1600,7 @@ mod tests {
             ));
         });
 
-        let long60 = "Khu vực Đồng bằng Phong Khởi: Rương Hiếm trên mái nhà phía Đông";
+        let long60 = "Région Plaine de Windrise : Coffre précieux sur le toit de la maison";
         report("truncate_line 60-char @160px", &mut || {
             black_box(fonts.truncate_line(black_box(long60), l_style, 160.0));
         });
@@ -1652,7 +1655,7 @@ mod tests {
         let mut reference = uncached_fonts();
         let mut cached = HudFonts::new();
         let texts = [
-            "Khu vực Đồng bằng Phong Khởi: Rương Hiếm trên mái nhà phía Đông",
+            "Région Plaine de Windrise : Coffre précieux sur le toit de la maison",
             "Floor: Underground B1",
             "漢字漢字漢字漢字漢字漢字漢字漢字",
             "",
@@ -1768,7 +1771,7 @@ mod tests {
         let mut cached = HudFonts::new();
         let total = LAYOUT_CACHE_CAP * 2 + 37;
         for i in 0..total {
-            let text = format!("entry number {i} Đ");
+            let text = format!("entry number {i} É");
             let a = cached.measure_text(&text, style, None, Wrap::None, Ellipsize::None);
             let b = reference.measure_text(&text, style, None, Wrap::None, Ellipsize::None);
             assert!(bits(a) == bits(b), "entry {i}");
@@ -1776,7 +1779,7 @@ mod tests {
         }
         // Re-query the whole range (older ones were evicted, recent ones may hit).
         for i in (0..total).rev() {
-            let text = format!("entry number {i} Đ");
+            let text = format!("entry number {i} É");
             let a = cached.measure_text(&text, style, None, Wrap::None, Ellipsize::None);
             let b = reference.measure_text(&text, style, None, Wrap::None, Ellipsize::None);
             assert!(bits(a) == bits(b), "re-query entry {i}");

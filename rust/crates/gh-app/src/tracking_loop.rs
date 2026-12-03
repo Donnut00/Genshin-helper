@@ -1735,13 +1735,7 @@ pub fn apply_tick_output(
                                 && !guidance.is_route_mode
                             {
                                 let idle_hint = if !state.server.has_active_client(5.0) {
-                                    if cur_lang == "vi" {
-                                        "Mở / F5 HoYoLAB Map để kết nối"
-                                    } else {
-                                        "Open / F5 HoYoLAB Map to connect"
-                                    }
-                                } else if cur_lang == "vi" {
-                                    "Bật bộ lọc rương/thần đồng trên HoYoLAB"
+                                    "Open / F5 HoYoLAB Map to connect"
                                 } else {
                                     "Enable pin filters on HoYoLAB Map"
                                 };
@@ -3131,7 +3125,8 @@ mod tests {
             debug_included: false,
         };
 
-        for lang in ["en", "vi"] {
+        {
+            let lang = "en";
             let mid = sample.map_id.unwrap_or(2);
             let loc_map = HoYoLABLabelCatalog::get_map_name(
                 mid,

@@ -309,8 +309,8 @@ pub fn compute_fallback_scene(inp: &FallbackInput<'_>) -> Option<MMapGuideScene>
 
 /// Area of the active section: the area of the route map's waypoint nearest to the section's
 /// teleport (or first stop), within [`AREA_MAX_DIST`]. Area names come from the HoYoLAB sync
-/// (`vi-vn`); English UIs get the built-in English name of the Teyvat nations where known.
-pub fn section_area_name(db: &MultimapDb, doc: &RouteDocument, active: usize, lang: &str) -> Option<String> {
+/// (`en-us`); the built-in English name of the Teyvat nations wins where known.
+pub fn section_area_name(db: &MultimapDb, doc: &RouteDocument, active: usize) -> Option<String> {
     let sec = doc.sections.get(active)?;
     let (lat, lng) = sec
         .anchor_teleport
@@ -337,11 +337,7 @@ pub fn section_area_name(db: &MultimapDb, doc: &RouteDocument, active: usize, la
         .then(|| DEFAULT_AREA_NAMES.iter().find(|(id, _)| *id == wp.area_id))
         .flatten()
         .map(|(_, n)| (*n).to_owned());
-    if lang.trim().to_ascii_lowercase().starts_with("en") {
-        builtin.or(from_db)
-    } else {
-        from_db.or(builtin)
-    }
+    builtin.or(from_db)
 }
 
 fn find_nearest_single_pin_anchor(db: &MultimapDb, pin: &NavPin) -> Option<RouteAnchor> {
@@ -480,12 +476,12 @@ mod tests {
     /// x 9000..9300, y 800..900, with its teleport at (9100, 950).
     fn doc() -> RouteDocument {
         RouteDocument {
-            title: "Băng Tuyết".into(),
+            title: "Snowy Trail".into(),
             map_id: 2,
             sections: vec![
                 RouteSection {
                     index: 0,
-                    name: "Đầu tuyến".into(),
+                    name: "Trail Start".into(),
                     color: "#38bdf8".into(),
                     anchor_teleport: Some(RouteAnchor { lat: 520.0, lng: 980.0, ..Default::default() }),
                     stops: vec![stop(500.0, 1000.0), stop(600.0, 1200.0)],
@@ -493,7 +489,7 @@ mod tests {
                 },
                 RouteSection {
                     index: 1,
-                    name: "Vực Hải Sao".into(),
+                    name: "Starfell Valley".into(),
                     color: "#fde047".into(),
                     anchor_teleport: Some(RouteAnchor {
                         lat: 950.0,
@@ -529,7 +525,7 @@ mod tests {
             view: v,
             game_rect: RectI32 { x: 0, y: 0, width: W, height: H },
             mode: MMapOverlayMode::Full,
-            lang: "vi",
+            lang: "en",
             route_map_name: "Teyvat",
             view_map_name: "Enkanomiya",
         })
@@ -557,7 +553,7 @@ mod tests {
         let a = s.arrow.expect("arrow");
         assert!(a.angle_rad.abs() < 0.2, "points east: {}", a.angle_rad);
         assert!(a.x > 0.9 * W as f32, "on the right edge: {}", a.x);
-        assert!(a.label.contains("Băng Tuyết"), "{}", a.label);
+        assert!(a.label.contains("Snowy Trail"), "{}", a.label);
     }
 
     #[test]
@@ -581,7 +577,11 @@ mod tests {
         assert_eq!(s.stage, MMapGuideStage::Section);
         let fb = s.focus_box.expect("outline");
         assert!(fb[2] - fb[0] < 60.0);
-        assert!(s.focus_label.starts_with("S1/2") && s.focus_label.contains("Phóng to"), "{}", s.focus_label);
+        assert!(
+            s.focus_label.starts_with("S1/2") && s.focus_label.contains("Zoom in"),
+            "{}",
+            s.focus_label
+        );
         assert!(s.teleport.is_none() && s.arrow.is_none());
     }
 
@@ -593,8 +593,8 @@ mod tests {
         let tp = s.teleport.expect("teleport");
         // (9100, 950) at scale 0.6 relative to the centre → (1280 - 83, 720 + 133).
         assert!((tp.x - 1197.0).abs() <= 1.0 && (tp.y - 853.0).abs() <= 1.0, "{tp:?}");
-        assert_eq!(tp.title, "Dịch chuyển tại đây");
-        assert!(tp.subtitle.starts_with("S2/2 · Vực Hải Sao"));
+        assert_eq!(tp.title, "Teleport here");
+        assert!(tp.subtitle.starts_with("S2/2 · Starfell Valley"));
         assert!(tp.warn.expect("warn").contains("B1"));
     }
 
@@ -654,16 +654,18 @@ mod tests {
     #[test]
     fn fallback_banner_names_route_section_and_where_to_go() {
         let d = doc();
-        let s = fallback(&d, Some("Natlan"), false, "vi");
+        let s = fallback(&d, Some("Natlan"), false, "en");
         assert_eq!(s.stage, MMapGuideStage::Locating);
         assert!(s.arrow.is_none() && s.teleport.is_none() && s.focus_box.is_none() && s.paths.is_empty());
         let (title, sub) = s.banner.expect("banner");
-        assert_eq!(title, "Tuyến Băng Tuyết • S2/2 · Vực Hải Sao");
+        assert_eq!(title, "Route Snowy Trail • S2/2 · Starfell Valley");
         assert!(sub.contains("Natlan (Teyvat)"), "{sub}");
         let (_, sub) = fallback(&d, None, false, "en").banner.expect("banner");
         assert!(sub.starts_with("Map Teyvat"), "{sub}");
-        let (_, sub) = fallback(&d, Some("Natlan"), true, "vi").banner.expect("banner");
-        assert_eq!(sub, "Chọn bản đồ: Teyvat");
+        let (_, sub) = fallback(&d, Some("Natlan"), true, "en")
+            .banner
+            .expect("banner");
+        assert_eq!(sub, "Pick map: Teyvat");
     }
 
     #[test]
@@ -682,8 +684,14 @@ mod tests {
             MapMeta {
                 id: 2,
                 areas: vec![
-                    AreaEntry { id: 11, name: "Natlan (vi)".into() },
-                    AreaEntry { id: 77, name: "Vùng Mới".into() },
+                    AreaEntry {
+                        id: 11,
+                        name: "Natlan (synced)".into(),
+                    },
+                    AreaEntry {
+                        id: 77,
+                        name: "New Region".into(),
+                    },
                 ],
                 // S2's teleport is at world (9100, 950); S1's at (980, 520).
                 waypoints: vec![wp(9000.0, 1000.0, 11), wp(1000.0, 500.0, 77)],
@@ -691,13 +699,20 @@ mod tests {
             },
         );
         let d = doc();
-        assert_eq!(section_area_name(&db, &d, 1, "vi").as_deref(), Some("Natlan (vi)"));
-        assert_eq!(section_area_name(&db, &d, 1, "en").as_deref(), Some("Natlan"));
-        assert_eq!(section_area_name(&db, &d, 0, "en").as_deref(), Some("Vùng Mới"), "no built-in name");
+        assert_eq!(section_area_name(&db, &d, 1).as_deref(), Some("Natlan"));
+        assert_eq!(
+            section_area_name(&db, &d, 0).as_deref(),
+            Some("New Region"),
+            "no built-in name"
+        );
         let mut far = d.clone();
         far.sections[0].anchor_teleport = None;
         far.sections[0].stops = vec![stop(-9000.0, -9000.0)];
-        assert_eq!(section_area_name(&db, &far, 0, "vi"), None, "beyond AREA_MAX_DIST");
+        assert_eq!(
+            section_area_name(&db, &far, 0),
+            None,
+            "beyond AREA_MAX_DIST"
+        );
     }
 
     #[test]
@@ -779,10 +794,10 @@ mod tests {
         );
 
         // Surface pin selects nearest surface teleport waypoint (101)
-        let mut surface_pin = NavPin::new("pin_sf", "Rương Hiếm", 510.0, 1020.0);
+        let mut surface_pin = NavPin::new("pin_sf", "Luxurious Chest", 510.0, 1020.0);
         surface_pin.map_id = 2;
         let sf_doc = build_single_pin_route_doc(&db, &surface_pin, "Teyvat");
-        assert_eq!(sf_doc.title, "Rương Hiếm");
+        assert_eq!(sf_doc.title, "Luxurious Chest");
         assert_eq!(sf_doc.map_id, 2);
         assert_eq!(sf_doc.map_name, "Teyvat");
         assert_eq!(sf_doc.sections.len(), 1);
@@ -793,7 +808,7 @@ mod tests {
         assert!(!sf_anchor.is_underground);
 
         // Underground pin prefers matching underground waypoint (102) with resolved floor label B1
-        let mut ug_pin = NavPin::new("pin_ug", "Thần Đồng Hang", 520.0, 1025.0);
+        let mut ug_pin = NavPin::new("pin_ug", "Cave Oculus", 520.0, 1025.0);
         ug_pin.map_id = 2;
         ug_pin.is_underground = true;
         ug_pin.floor_id = Some("372".into());
@@ -812,7 +827,7 @@ mod tests {
             view: view(1050.0, 530.0, 0.5),
             game_rect: RectI32 { x: 0, y: 0, width: W, height: H },
             mode: MMapOverlayMode::Full,
-            lang: "vi",
+            lang: "en",
             route_map_name: "Teyvat",
             view_map_name: "Teyvat",
         })
@@ -843,13 +858,13 @@ mod tests {
             active: 0,
             game_rect: RectI32 { x: 0, y: 0, width: W, height: H },
             mode: MMapOverlayMode::Minimal,
-            lang: "vi",
+            lang: "en",
             route_map_name: "Teyvat",
             region_name: None,
             drawer_open: false,
         })
         .expect("fallback scene");
         assert_eq!(fb.stage, MMapGuideStage::Locating);
-        assert!(fb.banner.expect("banner").0.contains("Thần Đồng Hang"));
+        assert!(fb.banner.expect("banner").0.contains("Cave Oculus"));
     }
 }

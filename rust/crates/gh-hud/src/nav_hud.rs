@@ -1829,7 +1829,7 @@ const fn nav_state_code(state: NavState) -> u8 {
 }
 
 // ---------------------------------------------------------------------------
-// Floor Tag & Bilingual Text Formatting
+// Floor Tag & Text Formatting
 // ---------------------------------------------------------------------------
 
 /// Matches `\b(?:F_)?B(\d+)\b` (case-insensitive) without pulling in a regex crate.
@@ -1995,7 +1995,6 @@ fn resolve_texts_and_mode(
             || raw_cat_l.is_empty()
             || raw_name_l == raw_cat_l
             || raw_name_l.starts_with("pin ")
-            || raw_name_l == "điểm đánh dấu"
             || raw_name_l == "map pin";
         if is_generic && let Some(localized) = resolver(target.map_id, Some(label_id), lang) {
             let trimmed = localized.trim();
@@ -2500,7 +2499,7 @@ impl NavHudRenderer {
             }
         }
 
-        // 4. Unified symmetrical Tinh Tú (Star Dart) OR non-directional status glyph
+        // 4. Unified symmetrical Star Dart OR non-directional status glyph
         if directional && angle_bucket >= 0 {
             let deg = (angle_bucket * BADGE_STEP_DEG) as f32;
             let style = if lock_on {
@@ -5688,7 +5687,7 @@ mod tests {
     #[test]
     fn two_layer_prebake_steady_state_hits_zero_reshape() {
         let mut r = NavHudRenderer::new();
-        let pin = NavPin::new("t1", "Rương Hiếm Đồng Bằng Phong Khởi", -28.0, 0.0);
+        let pin = NavPin::new("t1", "Luxurious Chest Windrise Plains", -28.0, 0.0);
         let mut ctrl = NavigationController::with_pins(vec![pin]);
         let g = ctrl.compute_guidance(0.0, 0.0, Some(45.0), 2, None, false, "TRACKING", "");
 
@@ -5697,7 +5696,7 @@ mod tests {
             let rel = ((deg + 180) % 360 - 180) as f64;
             let opts = NavRenderOptions {
                 delta_deg: Some(rel),
-                lang: Some("vi"),
+                lang: Some("en"),
                 ..Default::default()
             };
             r.render(&g, &opts).unwrap();
@@ -5711,7 +5710,7 @@ mod tests {
             let rel = (((i * 4) + 180) % 360 - 180) as f64;
             let opts = NavRenderOptions {
                 delta_deg: Some(rel),
-                lang: Some("vi"),
+                lang: Some("en"),
                 ..Default::default()
             };
             r.render_into(&g, &opts, &mut buf).unwrap();
@@ -5727,7 +5726,7 @@ mod tests {
     #[ignore = "Run via `--cargo-profile cv-bench --run-ignored all` for release-speed frame latency check"]
     fn bench_two_layer_steady_state_under_0_4_ms() {
         let mut r = NavHudRenderer::new();
-        let pin = NavPin::new("t1", "Rương Hiếm Đồng Bằng Phong Khởi", -28.0, 0.0);
+        let pin = NavPin::new("t1", "Luxurious Chest Windrise Plains", -28.0, 0.0);
         let mut ctrl = NavigationController::with_pins(vec![pin]);
         let g = ctrl.compute_guidance(0.0, 0.0, Some(45.0), 2, None, false, "TRACKING", "");
 
@@ -5735,7 +5734,7 @@ mod tests {
             let rel = ((deg + 180) % 360 - 180) as f64;
             let opts = NavRenderOptions {
                 delta_deg: Some(rel),
-                lang: Some("vi"),
+                lang: Some("en"),
                 ..Default::default()
             };
             r.render(&g, &opts).unwrap();
@@ -5748,7 +5747,7 @@ mod tests {
             let rel = (((i * 4) + 180) % 360 - 180) as f64;
             let opts = NavRenderOptions {
                 delta_deg: Some(rel),
-                lang: Some("vi"),
+                lang: Some("en"),
                 ..Default::default()
             };
             r.render_into(&g, &opts, &mut buf).unwrap();
@@ -5765,9 +5764,10 @@ mod tests {
     #[test]
     fn alpha_integrity_and_premultiplied_bgra_across_states() {
         let mut r = NavHudRenderer::new();
-        let mut pin = NavPin::new("p1", "Rương Hiếm Đồng Bằng Phong Khởi", -28.0, 0.0);
+        let mut pin = NavPin::new("p1", "Luxurious Chest Windrise Plains", -28.0, 0.0);
         pin.image_url = "https://example.invalid/spot.png".to_owned();
-        pin.description = "Ẩn sau bụi cây ngay bên cạnh bức tượng cũ trên mỏm đá hướng Bắc.".to_owned();
+        pin.description =
+            "Hidden behind the bush right next to the old statue on the northern ledge.".to_owned();
 
         let mut ctrl = NavigationController::with_pins(vec![pin.clone()]);
         let g_compact =
@@ -5779,7 +5779,7 @@ mod tests {
             state: NavState::FloorMismatch,
             target: Some(NavPin {
                 id: "fm".into(),
-                name: "Rương Hang Động".into(),
+                name: "Cave Chest".into(),
                 floor_id: Some("B1".into()),
                 floor_name: Some("B1".into()),
                 is_underground: true,
@@ -5798,7 +5798,8 @@ mod tests {
         let png = encode_synthetic_png(160, 120, [68, 130, 196, 255]);
         assert!(r.put_guide_image(&pin.image_url, &png));
 
-        for lang in ["vi", "en"] {
+        {
+            let lang = "en";
             let c_pm = r
                 .render(
                     &g_compact,
@@ -5935,7 +5936,7 @@ mod tests {
             &NavRenderOptions {
                 delta_deg: Some(30.0),
                 distance_m: Some(18.0),
-                lang: Some("vi"),
+                lang: Some("en"),
                 ..Default::default()
             },
         )
@@ -5947,7 +5948,7 @@ mod tests {
             &NavRenderOptions {
                 delta_deg: Some(33.0),
                 distance_m: Some(18.3),
-                lang: Some("vi"),
+                lang: Some("en"),
                 ..Default::default()
             },
         )
@@ -5961,7 +5962,7 @@ mod tests {
             &NavRenderOptions {
                 delta_deg: Some(30.0),
                 distance_m: Some(60.0),
-                lang: Some("vi"),
+                lang: Some("en"),
                 ..Default::default()
             },
         )
@@ -5985,7 +5986,7 @@ mod tests {
     #[test]
     fn compact_vs_expanded_heights_and_hold_progress() {
         let mut r = NavHudRenderer::new();
-        let pin = NavPin::new("ns", "Rương Hiếm", -28.0, 0.0);
+        let pin = NavPin::new("ns", "Luxurious Chest", -28.0, 0.0);
         let mut ctrl = NavigationController::with_pins(vec![pin.clone()]);
         let g_compact =
             ctrl.compute_guidance(0.0, 0.0, Some(45.0), 2, None, false, "TRACKING", "");
@@ -5993,7 +5994,7 @@ mod tests {
             .render(
                 &g_compact,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     ..Default::default()
                 },
             )
@@ -6010,7 +6011,7 @@ mod tests {
             .render(
                 &g_arr,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     ..Default::default()
                 },
             )
@@ -6021,8 +6022,8 @@ mod tests {
             .render(
                 &g_compact,
                 &NavRenderOptions {
-                    lang: Some("vi"),
-                    flash_text: "Đã ghim: Rương Hiếm",
+                    lang: Some("en"),
+                    flash_text: "Marked: Luxurious Chest",
                     flash_kind: HudPalette::Success,
                     ..Default::default()
                 },
@@ -6035,7 +6036,7 @@ mod tests {
             .render(
                 &g_compact,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     hold_progress: 0.0,
                     ..Default::default()
                 },
@@ -6045,7 +6046,7 @@ mod tests {
             .render(
                 &g_compact,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     hold_progress: 0.5,
                     ..Default::default()
                 },
@@ -6070,7 +6071,7 @@ mod tests {
     fn floor_tags_utf8_truncation_and_no_numeric_id_leak() {
         let g_ug_to_sf = NavGuidance {
             state: NavState::FloorMismatch,
-            target: Some(NavPin::new("sf", "Rương Mặt Đất", -15.0, 0.0)),
+            target: Some(NavPin::new("sf", "Surface Chest", -15.0, 0.0)),
             distance_m: 15.0,
             target_distance_m: Some(15.0),
             floor_mismatch: true,
@@ -6080,12 +6081,6 @@ mod tests {
             target_is_underground: false,
             ..Default::default()
         };
-        let res_vi = resolve_texts_and_mode(&g_ug_to_sf, "vi", "Alt+K", "Alt+H", None, None);
-        assert_eq!(res_vi.floor_tag, "↑ Mặt đất");
-        assert_eq!(
-            res_vi.subtitle,
-            "Khác tầng! (Ngầm (B1) → Mặt đất (G)) • Alt+H hướng dẫn"
-        );
         let res_en = resolve_texts_and_mode(&g_ug_to_sf, "en", "Alt+K", "Alt+H", None, None);
         assert_eq!(res_en.floor_tag, "↑ Surface");
         assert_eq!(
@@ -6097,7 +6092,7 @@ mod tests {
             state: NavState::FloorMismatch,
             target: Some(NavPin {
                 id: "ug".into(),
-                name: "Rương Ngầm".into(),
+                name: "Underground Chest".into(),
                 floor_id: Some("184".into()),
                 floor_name: None,
                 is_underground: true,
@@ -6112,9 +6107,6 @@ mod tests {
             target_is_underground: true,
             ..Default::default()
         };
-        let r_vi = resolve_texts_and_mode(&g_raw_id, "vi", "Alt+K", "", None, None);
-        assert!(!r_vi.subtitle.contains("184") && !r_vi.floor_tag.contains("184"));
-        assert_eq!(r_vi.floor_tag, "↓ Ngầm");
         let r_en = resolve_texts_and_mode(&g_raw_id, "en", "Alt+K", "", None, None);
         assert!(!r_en.subtitle.contains("184") && r_en.floor_tag == "↓ UG");
 
@@ -6129,14 +6121,14 @@ mod tests {
             target_is_underground: true,
             ..Default::default()
         };
-        assert_eq!(format_floor_tag(&g_b1_b2, "vi"), "↓ B2");
+        assert_eq!(format_floor_tag(&g_b1_b2, "en"), "↓ B2");
 
         let g_b2_b1 = NavGuidance {
             player_floor_name: "B2".into(),
             target_floor_name: "B1".into(),
             ..g_b1_b2.clone()
         };
-        assert_eq!(format_floor_tag(&g_b2_b1, "vi"), "↑ B1");
+        assert_eq!(format_floor_tag(&g_b2_b1, "en"), "↑ B1");
 
         // Surface same-floor tag is empty
         let g_sf = NavGuidance {
@@ -6144,28 +6136,27 @@ mod tests {
             target: Some(NavPin::new("sf", "Chest", -20.0, 0.0)),
             ..Default::default()
         };
-        assert_eq!(format_floor_tag(&g_sf, "vi"), "");
+        assert_eq!(format_floor_tag(&g_sf, "en"), "");
 
-        // Multi-byte Vietnamese floor tag > 12 chars must truncate cleanly on char boundary
-        let g_long_vn = NavGuidance {
+        // Multi-byte (accented) floor tag > 12 chars must truncate cleanly on char boundary
+        let g_long_utf8 = NavGuidance {
             state: NavState::FloorMismatch,
-            target: Some(NavPin::new("vn", "P", -5.0, 0.0)),
+            target: Some(NavPin::new("u8", "P", -5.0, 0.0)),
             floor_mismatch: true,
             player_is_underground: false,
-            target_floor_name: "Tầng Hầm Độ Sâu Lớn".into(),
+            target_floor_name: "Étage Très Profond Souterrain".into(),
             target_is_underground: true,
             ..Default::default()
         };
-        let truncated = format_floor_tag(&g_long_vn, "vi");
+        let truncated = format_floor_tag(&g_long_utf8, "en");
         assert!(truncated.ends_with('…'));
         assert_eq!(truncated.chars().count(), 12);
     }
 
     #[test]
-    fn bilingual_vi_en_and_label_resolver_override() {
+    fn label_resolver_override() {
         let mut r = NavHudRenderer::new();
         let resolver: LabelResolver = Arc::new(|_map_id, label_id, lang| match (label_id, lang) {
-            (Some(42), "vi") => Some("Khiêu Chiến Hạn Giờ".to_owned()),
             (Some(42), "en") => Some("Time Trial Challenge".to_owned()),
             _ => None,
         });
@@ -6189,34 +6180,21 @@ mod tests {
             ..Default::default()
         };
 
-        let pm_vi = r
-            .render(
-                &g,
-                &NavRenderOptions {
-                    lang: Some("vi"),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert!(r.last_meta().title.starts_with("Khiêu Chiến Hạn Giờ"));
-
-        let pm_en = r
-            .render(
-                &g,
-                &NavRenderOptions {
-                    lang: Some("en"),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        r.render(
+            &g,
+            &NavRenderOptions {
+                lang: Some("en"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(r.last_meta().title.starts_with("Time Trial Challenge"));
-        assert_ne!(pm_vi.data(), pm_en.data());
 
         // Specific pin name is NOT overridden
         let specific = NavPin {
             id: "sp".into(),
             map_id: 2,
-            name: "Rương Phía Bắc".into(),
+            name: "Northern Chest".into(),
             category: "Chest".into(),
             label_id: Some(42),
             ..Default::default()
@@ -6236,7 +6214,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(r.last_meta().title.starts_with("Rương Phía Bắc"));
+        assert!(r.last_meta().title.starts_with("Northern Chest"));
     }
 
     #[test]
@@ -6253,9 +6231,9 @@ mod tests {
 
         let pin = NavPin {
             id: "s1".into(),
-            name: "Rương".into(),
+            name: "Chest".into(),
             image_url: "https://example.invalid/spot.png".into(),
-            description: "Ẩn sau bụi cây ngay bên cạnh bức tượng cũ.".into(),
+            description: "Hidden behind the bush right next to the old statue.".into(),
             ..Default::default()
         };
         let g_no_spot = NavGuidance {
@@ -6270,7 +6248,7 @@ mod tests {
             .render(
                 &g_no_spot,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     ..Default::default()
                 },
             )
@@ -6286,7 +6264,7 @@ mod tests {
             .render(
                 &g_spot,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     ..Default::default()
                 },
             )
@@ -6307,9 +6285,9 @@ mod tests {
 
         let pin = NavPin {
             id: "gz1".into(),
-            name: "Rương Thường".into(),
+            name: "Common Chest".into(),
             map_id: 2,
-            description: "Leo lên mỏm đá phía sau tượng.\nRương nằm sau bụi cây.".into(),
+            description: "Climb the ledge behind the statue.\nThe chest is behind the bush.".into(),
             image_url: "https://example.invalid/g_14.png".into(),
             ..Default::default()
         };
@@ -6326,7 +6304,7 @@ mod tests {
             .render(
                 &g,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     guide_open: true,
                     guide_zoomed: false,
                     guide_hotkey_label: "Alt+H",
@@ -6338,7 +6316,7 @@ mod tests {
             .render(
                 &g,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     guide_open: true,
                     guide_zoomed: true,
                     max_guide_w: Some(1344),
@@ -6358,7 +6336,7 @@ mod tests {
             state: NavState::Tracking,
             target: Some(NavPin::new(
                 "x",
-                "Đoạn_tên_tiếng_Việt_siêu_dài_không_có_dấu_cách_để_kiểm_tra_cắt_dòng_UTF8_an_toàn",
+                "Überlange_Namen_ohne_Leerzeichen_für_sichere_UTF8_Umbrüche_éèàùç_日本語",
                 -10.0,
                 0.0,
             )),
@@ -6594,7 +6572,7 @@ mod tests {
     fn nav_mini_hud_offscreen_wda_dib_reuse_guide_zoom_and_zero_leaks() {
         let hud = NavMiniHud::new(NavHudConfig {
             position_mode: PositionMode::UnderMinimap,
-            lang: Some("vi".to_owned()),
+            lang: Some("en".to_owned()),
             guide_zoom_mode: GuideZoomMode::Cycle,
             screen_offset: (-20000, -20000),
             ..Default::default()
@@ -6607,21 +6585,21 @@ mod tests {
         let png = encode_synthetic_png(640, 400, [48, 96, 160, 255]);
         let pin_a = NavPin {
             id: "gz1".into(),
-            name: "Rương Thường".into(),
+            name: "Common Chest".into(),
             map_id: 2,
             lat: -25.0,
             lng: 0.0,
-            description: "Mở rương dưới gốc cây.".into(),
+            description: "Open the chest under the tree.".into(),
             image_url: "https://example.invalid/gz1.png".into(),
             ..Default::default()
         };
         let pin_b = NavPin {
             id: "gz2".into(),
-            name: "Câu đố nhỏ".into(),
+            name: "Mini Puzzle".into(),
             map_id: 2,
             lat: -35.0,
             lng: 0.0,
-            description: "Đẩy hòn đá vào bệ.".into(),
+            description: "Push the stone onto the pedestal.".into(),
             image_url: "https://example.invalid/gz2.png".into(),
             ..Default::default()
         };
@@ -6760,7 +6738,11 @@ mod tests {
         ));
         wait_render(
             &hud,
-            || hud.is_guide_open() && !hud.is_guide_zoomed() && hud.last_render_meta().title.contains("Câu đố nhỏ"),
+            || {
+                hud.is_guide_open()
+                    && !hud.is_guide_zoomed()
+                    && hud.last_render_meta().title.contains("Mini Puzzle")
+            },
             "target switch reset guide_zoomed",
         );
 
@@ -6964,7 +6946,7 @@ mod tests {
 
         // 3. NavHudRenderer::render_into over 54,000 steady-state frames
         let mut r = NavHudRenderer::new();
-        let pin = NavPin::new("p_steady", "Rương Hiếm Đồng Bằng Phong Khởi", -28.0, 0.0);
+        let pin = NavPin::new("p_steady", "Luxurious Chest Windrise Plains", -28.0, 0.0);
         let mut ctrl = NavigationController::with_pins(vec![pin]);
         let g = ctrl.compute_guidance(0.0, 0.0, Some(45.0), 2, None, false, "TRACKING", "");
         let mut buf = Vec::new();
@@ -6973,7 +6955,7 @@ mod tests {
             let rel = ((deg + 180) % 360 - 180) as f64;
             let opts = NavRenderOptions {
                 delta_deg: Some(rel),
-                lang: Some("vi"),
+                lang: Some("en"),
                 ..Default::default()
             };
             r.render_into(&g, &opts, &mut buf).unwrap();
@@ -6988,7 +6970,7 @@ mod tests {
             let rel = (((i * 4) + 180) % 360 - 180) as f64;
             let opts = NavRenderOptions {
                 delta_deg: Some(rel),
-                lang: Some("vi"),
+                lang: Some("en"),
                 ..Default::default()
             };
             r.render_into(&g, &opts, &mut buf).unwrap();
@@ -7020,9 +7002,9 @@ mod tests {
         );
         let pin = NavPin {
             id: "gif1".into(),
-            name: "Rương GIF".into(),
+            name: "GIF Chest".into(),
             map_id: 2,
-            description: "Đi theo đường hầm phía dưới.".into(),
+            description: "Follow the tunnel below.".into(),
             image_url: "https://example.invalid/anim.gif".into(),
             ..Default::default()
         };
@@ -7043,7 +7025,7 @@ mod tests {
             .render(
                 &g,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     guide_open: true,
                     guide_frame_index: 0,
                     guide_hotkey_label: "Alt+H",
@@ -7062,7 +7044,7 @@ mod tests {
             .render(
                 &g,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     guide_open: true,
                     guide_frame_index: 1,
                     guide_hotkey_label: "Alt+H",
@@ -7080,7 +7062,7 @@ mod tests {
             .render(
                 &g,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     guide_open: true,
                     guide_frame_index: 2,
                     guide_hotkey_label: "Alt+H",
@@ -7100,7 +7082,7 @@ mod tests {
             .render(
                 &g,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     guide_open: true,
                     guide_zoomed: true,
                     guide_frame_index: 0,
@@ -7115,7 +7097,7 @@ mod tests {
             .render(
                 &g,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     guide_open: true,
                     guide_zoomed: true,
                     guide_frame_index: 1,
@@ -7182,7 +7164,7 @@ mod tests {
         let mut r = NavHudRenderer::new();
         let pin = NavPin {
             id: "err1".into(),
-            name: "Ghim Lỗi".into(),
+            name: "Broken Pin".into(),
             map_id: 2,
             image_url: "https://example.invalid/broken.gif".into(),
             ..Default::default()
@@ -7195,7 +7177,8 @@ mod tests {
             ..Default::default()
         };
 
-        for lang in ["vi", "en"] {
+        {
+            let lang = "en";
             let pm_err = r
                 .render(
                     &g,
@@ -7239,7 +7222,8 @@ mod tests {
         assert_eq!(guide_source_name("107596"), "HoYoLAB");
         assert_eq!(guide_source_name("appsample:15130"), "AppSample");
         assert_eq!(guide_source_name("kongying:560"), "Kongying");
-        for lang in ["vi", "en"] {
+        {
+            let lang = "en";
             for key in ["hud.guide.empty", "hud.guide.loading", "hud.guide.image_failed"] {
                 let s = gh_core::i18n::t_lang(key, Some(lang), &[("source", "AppSample")]);
                 assert!(
@@ -7256,7 +7240,7 @@ mod tests {
                 state: NavState::Tracking,
                 target: Some(NavPin {
                     id: id.into(),
-                    name: "Ghim".into(),
+                    name: "Pin".into(),
                     map_id: 2,
                     ..Default::default()
                 }),
@@ -7267,7 +7251,7 @@ mod tests {
             r.render(
                 &g,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     guide_open: true,
                     guide_status: "empty",
                     ..Default::default()
@@ -7284,7 +7268,8 @@ mod tests {
 
     #[test]
     fn guide_footer_shows_the_suggestion_position_and_next_hotkey() {
-        for lang in ["vi", "en"] {
+        {
+            let lang = "en";
             let s = gh_core::i18n::t_lang(
                 "hud.guide.suggestion_hint",
                 Some(lang),
@@ -7293,7 +7278,12 @@ mod tests {
             assert!(s.contains("2/5") && s.contains("Alt+N") && !s.contains('{'), "{lang}: {s}");
         }
 
-        let pin = NavPin { id: "appsample:9".into(), name: "Ghim".into(), map_id: 2, ..Default::default() };
+        let pin = NavPin {
+            id: "appsample:9".into(),
+            name: "Pin".into(),
+            map_id: 2,
+            ..Default::default()
+        };
         let g = NavGuidance {
             state: NavState::Tracking,
             target: Some(pin),
@@ -7313,7 +7303,7 @@ mod tests {
             r.render(
                 &g,
                 &NavRenderOptions {
-                    lang: Some("vi"),
+                    lang: Some("en"),
                     guide_open: true,
                     guide_status: "ready",
                     guide_hotkey_label: "Alt+H",
@@ -7339,7 +7329,7 @@ mod tests {
     fn nav_mini_hud_offscreen_advances_animated_gif_frames_without_dib_realloc() {
         let hud = NavMiniHud::new(NavHudConfig {
             position_mode: PositionMode::UnderMinimap,
-            lang: Some("vi".to_owned()),
+            lang: Some("en".to_owned()),
             guide_zoom_mode: GuideZoomMode::Cycle,
             screen_offset: (-20000, -20000),
             ..Default::default()
@@ -7357,11 +7347,11 @@ mod tests {
         );
         let pin = NavPin {
             id: "gif_live".into(),
-            name: "Ghim Ảnh Động".into(),
+            name: "Animated Pin".into(),
             map_id: 2,
             lat: -25.0,
             lng: 0.0,
-            description: "Xem GIF chạy trên HUD.".into(),
+            description: "Watch the GIF play on the HUD.".into(),
             image_url: "https://example.invalid/live.gif".into(),
             ..Default::default()
         };
