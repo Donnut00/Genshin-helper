@@ -98,13 +98,19 @@ pub fn gaussian_blur_f32(
                 }
                 *dst = acc;
             }
-            for x in rx_u..(w - rx_u) {
-                let mut acc = srow[x] * kc_x;
-                for (d, &kd) in right_kx.iter().enumerate() {
-                    let dist = d + 1;
-                    acc += (srow[x - dist] + srow[x + dist]) * kd;
+            // Sweep adjacent outputs per tap, preserving each pixel's center-first reduction.
+            let end = w - rx_u;
+            let interior = &mut trow[rx_u..end];
+            for (dst, &center) in interior.iter_mut().zip(&srow[rx_u..end]) {
+                *dst = center * kc_x;
+            }
+            for (d, &kd) in right_kx.iter().enumerate() {
+                let dist = d + 1;
+                let left = &srow[rx_u - dist..end - dist];
+                let right = &srow[rx_u + dist..end + dist];
+                for ((dst, &l), &r) in interior.iter_mut().zip(left).zip(right) {
+                    *dst += (l + r) * kd;
                 }
-                trow[x] = acc;
             }
             for x in (w - rx_u)..w {
                 let mut acc = 0.0f32;
