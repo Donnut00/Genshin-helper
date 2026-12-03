@@ -1268,7 +1268,8 @@ mod tests {
             let w = 20.0 + rng.below(240) as f32;
             inputs.push((random_text(&mut rng), w));
         }
-        let mut first_round: Vec<(String, ([u32; 4], usize), Vec<String>)> = Vec::new();
+        type Round = (String, ([u32; 4], usize), Vec<String>);
+        let mut first_round: Vec<Round> = Vec::new();
         for round in 0..2 {
             for (k, (text, w)) in inputs.iter().enumerate() {
                 let t = shared.truncate_line(text, style, *w);
