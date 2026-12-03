@@ -5078,3 +5078,355 @@ mod tests {
         assert!(!nav.clear_user_locks());
     }
 }
+
+#[cfg(test)]
+mod rejoin_perf_tests {
+    use super::*;
+    use crate::route_doc::{RouteSection, RouteStop};
+    use std::{hint::black_box, time::Instant};
+
+    fn rejoin_fixture(sections: usize, stops: usize) -> RouteDocument {
+        RouteDocument {
+            map_id: 2,
+            sections: (0..sections)
+                .map(|section| RouteSection {
+                    index: section,
+                    stops: (0..stops)
+                        .map(|stop| RouteStop {
+                            id: format!("{section}:{stop}"),
+                            kind: if stop == 0 {
+                                RouteStopKind::Waypoint
+                            } else {
+                                RouteStopKind::Collectible
+                            },
+                            lat: (section * 1_000 + stop * 100) as f64,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rejoin_ignores_excluded_collectibles_but_can_snap_to_passed_waypoints() {
+        let mut nav = NavigationController::new();
+        let doc = rejoin_fixture(4, 3);
+        assert_eq!(
+            nav.load_route_document(doc, Some(0), &["1:1".into()]),
+            Some(0)
+        );
+        assert!(nav.advance_route_on_position(2, 1_100.0, 0.0).is_none());
+        let pass = nav.advance_route_on_position(2, 2_000.0, 0.0).unwrap();
+        assert_eq!(pass.snapped_from_section, Some(0));
+        assert_eq!(pass.passed_stop_id.as_deref(), Some("2:0"));
+        assert_eq!(pass.passed_kind, Some(RouteStopKind::Waypoint));
+        assert!(nav.select_route_section(0));
+        let snap = nav.advance_route_on_position(2, 2_000.0, 0.0).unwrap();
+        assert_eq!(snap.section_index, 2);
+        assert_eq!(snap.snapped_from_section, Some(0));
+        assert_eq!(snap.passed_stop_id, None);
+        assert_eq!(nav.route_status_json()["route_done"], 1);
+        assert_eq!(
+            nav.route_status_json()["active_stops"][0]["collected"],
+            true
+        );
+        assert_eq!(nav.current_target().unwrap().id, "2:1");
+    }
+
+    #[test]
+    fn rejoin_matches_legacy_on_seeded_route_updates() {
+        let doc = rejoin_fixture(6, 4);
+        let mut live = NavigationController::new();
+        let mut old = NavigationController::new();
+        for nav in [&mut live, &mut old] {
+            nav.load_route_document(doc.clone(), None, &["0:1".into(), "2:1".into()]);
+            nav.skipped_ids.insert("3:1".into());
+            nav.blacklisted_ids.insert("4:1".into());
+        }
+        let mut rng = 0x7dc7_529b_u32;
+        for _ in 0..512 {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let map = if rng.is_multiple_of(11) { 7 } else { 2 };
+            let lat = f64::from(rng % 6_000);
+            let lng = f64::from((rng >> 16) % 161) - 80.0;
+            assert_eq!(
+                live.advance_route_on_position_on_floor(map, lat, lng, None),
+                old.legacy_advance_route_on_position_on_floor(map, lat, lng, None),
+            );
+            assert_eq!(live.route_index, old.route_index);
+            assert_eq!(live.passed_waypoint_ids, old.passed_waypoint_ids);
+            assert_eq!(
+                serde_json::to_vec(&live.route_status_json()).unwrap(),
+                serde_json::to_vec(&old.legacy_route_status_json()).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_ap1() {
+        const UPDATES: u128 = 500;
+        for exclusions in [0, 250, 2_000] {
+            let mut nav = NavigationController::new();
+            nav.load_route_document(rejoin_fixture(32, 40), Some(0), &[]);
+            for i in 0..exclusions {
+                let set = match i % 3 {
+                    0 => &mut nav.collected_ids,
+                    1 => &mut nav.skipped_ids,
+                    _ => &mut nav.blacklisted_ids,
+                };
+                set.insert(format!("excluded:{i}"));
+            }
+            for _ in 0..5 {
+                assert!(
+                    nav.advance_route_on_position(2, -10_000.0, -10_000.0)
+                        .is_none()
+                );
+            }
+            let mut samples = [0; 5];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..UPDATES {
+                    black_box(nav.advance_route_on_position(2, black_box(-10_000.0), -10_000.0));
+                }
+                *sample = start.elapsed().as_nanos() / UPDATES;
+                assert_eq!(nav.active_section_idx, 0);
+            }
+            samples.sort_unstable();
+            println!(
+                "AP1 excluded={exclusions}: median={} min={} ns/update",
+                samples[2], samples[0]
+            );
+        }
+    }
+
+    // Legacy implementations used as differential oracles.
+    impl NavigationController {
+        fn legacy_advance_route_on_position_on_floor(
+            &mut self,
+            player_map_id: i32,
+            player_lat: f64,
+            player_lng: f64,
+            player_floor_id: Option<&str>,
+        ) -> Option<RouteAdvanceEvent> {
+            if !player_lat.is_finite() || !player_lng.is_finite() || self.target_lock_pin.is_some()
+            {
+                return None;
+            }
+            let doc = self.active_route.as_ref()?;
+            if doc.map_id != player_map_id || doc.sections.is_empty() {
+                return None;
+            }
+
+            let cur_idx = self.active_section_idx.min(doc.sections.len() - 1);
+            let cur_sec = &doc.sections[cur_idx];
+            let min_dist_cur = {
+                let mut best = f64::INFINITY;
+                if let Some(ref anchor) = cur_sec.anchor_teleport {
+                    best = best.min((anchor.lat - player_lat).hypot(anchor.lng - player_lng));
+                }
+                for s in &cur_sec.stops {
+                    if !self.is_route_stop_done(&s.id) {
+                        best = best.min((s.lat - player_lat).hypot(s.lng - player_lng));
+                    }
+                }
+                best
+            };
+
+            let mut snapped_from: Option<usize> = None;
+            if min_dist_cur > 300.0 {
+                let mut best_sec: Option<(usize, f64)> = None;
+                for (idx, sec) in doc.sections.iter().enumerate() {
+                    if idx == cur_idx {
+                        continue;
+                    }
+                    let has_uncollected = sec.stops.iter().any(|s| {
+                        s.kind == RouteStopKind::Collectible && !self.excluded_ids().contains(&s.id)
+                    });
+                    if !has_uncollected {
+                        continue;
+                    }
+                    let mut d_min = sec
+                        .anchor_teleport
+                        .as_ref()
+                        .map(|a| (a.lat - player_lat).hypot(a.lng - player_lng))
+                        .unwrap_or(f64::INFINITY);
+                    for s in &sec.stops {
+                        if !self.excluded_ids().contains(&s.id) {
+                            d_min = d_min.min((s.lat - player_lat).hypot(s.lng - player_lng));
+                        }
+                    }
+                    if d_min <= 65.0 && best_sec.is_none_or(|(_, bd)| d_min < bd) {
+                        best_sec = Some((idx, d_min));
+                    }
+                }
+                if let Some((next_idx, _)) = best_sec {
+                    self.install_active_route_section(next_idx);
+                    snapped_from = Some(cur_idx);
+                }
+            }
+
+            let norm_p_floor = norm_floor_id(player_floor_id);
+            let mut passed_stop_id: Option<String> = None;
+            let mut passed_kind: Option<RouteStopKind> = None;
+            for _ in 0..4 {
+                let cur_pin = self.current_target().cloned();
+                let Some(pin) = cur_pin else {
+                    break;
+                };
+                let threshold = match pin.stop_kind.as_deref() {
+                    Some("teleport") => 55.0,
+                    Some("waypoint") => 22.0,
+                    _ => break,
+                };
+                if pin.stop_kind.as_deref() == Some("waypoint")
+                    && let (Some(pf), Some(wf)) = (
+                        norm_p_floor.as_deref(),
+                        pin.floor_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                    )
+                    && pf != wf
+                {
+                    break;
+                }
+                let dist = (pin.lat - player_lat).hypot(pin.lng - player_lng);
+                if dist > threshold {
+                    break;
+                }
+                let kind = if pin.stop_kind.as_deref() == Some("teleport") {
+                    RouteStopKind::Teleport
+                } else {
+                    RouteStopKind::Waypoint
+                };
+                self.passed_waypoint_ids.insert(pin.id.clone());
+                passed_stop_id = Some(pin.id.clone());
+                passed_kind = Some(kind);
+                if let Some(ref rq) = self.route_queue
+                    && self.route_index < rq.len()
+                    && rq[self.route_index] == pin.id
+                {
+                    self.route_index = rq.len().min(self.route_index + 1);
+                }
+                let _ = self.sync_route_index_forward();
+            }
+
+            if snapped_from.is_none() && passed_stop_id.is_none() {
+                return None;
+            }
+            let next_name = self
+                .current_target()
+                .map(NavPin::display_name)
+                .unwrap_or_default();
+            Some(RouteAdvanceEvent {
+                section_index: self.active_section_idx,
+                passed_stop_id,
+                passed_kind,
+                snapped_from_section: snapped_from,
+                next_target_name: next_name,
+            })
+        }
+
+        fn legacy_route_status_json(&self) -> Value {
+            let Some(doc) = self.active_route.as_ref() else {
+                return json!({ "active": false });
+            };
+            let sec_idx = self
+                .active_section_idx
+                .min(doc.sections.len().saturating_sub(1));
+            let excluded = self.excluded_ids();
+            let mut route_done = 0usize;
+            let mut route_total = 0usize;
+            let sections_summary: Vec<Value> = doc
+                .sections
+                .iter()
+                .enumerate()
+                .map(|(i, sec)| {
+                    let sec_total = sec.collectible_count();
+                    let sec_done = sec
+                        .stops
+                        .iter()
+                        .filter(|s| {
+                            s.kind == RouteStopKind::Collectible && excluded.contains(&s.id)
+                        })
+                        .count();
+                    route_done += sec_done;
+                    route_total += sec_total;
+                    json!({
+                        "index": i,
+                        "name": sec.name,
+                        "color": sec.color,
+                        "done": sec_done,
+                        "total": sec_total,
+                        "anchor_teleport": sec.anchor_teleport,
+                    })
+                })
+                .collect();
+
+            let cur_sec = doc.sections.get(sec_idx);
+            let section_done = cur_sec
+                .map(|sec| {
+                    sec.stops
+                        .iter()
+                        .filter(|s| {
+                            s.kind == RouteStopKind::Collectible && excluded.contains(&s.id)
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            let section_total = cur_sec.map(|s| s.collectible_count()).unwrap_or(0);
+            let active_stops: Vec<Value> = cur_sec
+                .map(|sec| {
+                    sec.stops
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, s)| {
+                            json!({
+                                "index": idx,
+                                "id": s.id,
+                                "kind": s.kind.as_str(),
+                                "lat": s.lat,
+                                "lng": s.lng,
+                                "label_id": s.label_id,
+                                "floor_id": s.floor_id,
+                                "floor_name": s.floor_name,
+                                "is_underground": s.is_underground,
+                                "name": s.name,
+                                "collected": self.is_route_stop_done(&s.id),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            json!({
+                "active": true,
+                "title": doc.title,
+                "description": doc.description,
+                "map_id": doc.map_id,
+                "map_name": doc.map_name,
+                "provider": doc.source.provider,
+                "path_id": doc.source.path_id,
+                "share_url": doc.source.share_url,
+                "active_section": sec_idx,
+                "section_count": doc.sections.len(),
+                "section_name": cur_sec.map(|s| s.name.as_str()).unwrap_or(""),
+                "section_color": cur_sec.map(|s| s.color.as_str()).unwrap_or("#38bdf8"),
+                "section_done": section_done,
+                "section_total": section_total,
+                "route_done": route_done,
+                "route_total": route_total,
+                "anchor_teleport": cur_sec.and_then(|s| s.anchor_teleport.as_ref()),
+                "active_edges": cur_sec.map(|s| &s.edges),
+                "active_stops": active_stops,
+                "sections_summary": sections_summary,
+            })
+        }
+    }
+}
