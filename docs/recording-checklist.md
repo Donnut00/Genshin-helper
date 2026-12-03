@@ -1,47 +1,47 @@
-# Checklist quay phiên test
+# Test-session recording checklist
 
-Mỗi phiên quay là dữ liệu thật để bộ test (`gh-sim`) phát lại qua đúng code của app. Một số phần của bộ test
-chỉ có số khi có phiên quay mới, vì 12 phiên hiện có được quay trước khi các phần đó tồn tại:
+Each recording session is real data that the test suite (`gh-sim`) replays through the app's own code. Some parts of the suite
+only produce numbers when a fresh session exists, because the 12 current sessions were recorded before those parts existed:
 
-| Cột `qa` | Đo gì | Phiên cũ |
+| `qa` column | What it measures | Old sessions |
 |---|---|---|
-| `InGame` | Mỗi lần web xác nhận đồng bộ M-Map, game có hiện toast và bíp không | `n/a` |
-| `Prov` | Bản quay dùng commit nào và bộ dữ liệu nào, so với lúc replay | `n/a` |
-| `Unrec` | Số tick app chạy mà bộ ghi không giữ (`set` phải là 0) | `n/a` |
-| `Nav` | Hotkey và dữ liệu web được phát lại; trạng thái nav replay lệch bao nhiêu frame so với lúc chơi | `n/a` (trừ 2 phiên có vài hotkey) |
+| `InGame` | Each time the web confirms an M-Map sync, whether the game showed the toast and beep | `n/a` |
+| `Prov` | Which commit and dataset the recording used, compared with replay time | `n/a` |
+| `Unrec` | Number of app ticks that ran without the recorder keeping them (`set` must be 0) | `n/a` |
+| `Nav` | Hotkeys and web data are replayed; how many frames the replayed nav state drifts from live play | `n/a` (except 2 sessions with a few hotkeys) |
 
-## Trước khi quay
+## Before recording
 
-1. Tắt GenshinHelper nếu đang chạy, rồi build bản mới: `.\installer\build_release.ps1`.
-   Script quay dùng `dist\GenshinHelper\GenshinHelper.exe`, nên bản build phải có các thay đổi mới nhất.
-2. Mở bản đồ HoYoLAB trong trình duyệt có extension, đăng nhập và bật bộ lọc pin như khi chơi. Nếu không mở thì
-   app không nhận được pin, và cột `Nav` chỉ có hotkey.
-3. Chạy `scripts\record_session.bat`. App mở ở chế độ chờ. Trong game bấm `Alt+F8` để bắt đầu quay, bấm lần nữa
-   để dừng. Mỗi lần dừng tạo một thư mục `sess_<ngày>_<giờ>` trong `%APPDATA%\GenshinHelper\session_rec`.
-4. Bản quay là video nén không mất dữ liệu (lossless), nên rất nặng: 5 phiên ngày 2026-11-27, mỗi phiên 1–3 phút, tổng cộng
-   13,7 GB. Kiểm tra ổ đĩa còn trống trước khi quay nhiều phiên.
+1. Close GenshinHelper if it is running, then build a fresh release: `.\installer\build_release.ps1`.
+   The recording script uses `dist\GenshinHelper\GenshinHelper.exe`, so the build must include the latest changes.
+2. Open the HoYoLAB map in a browser with the extension, sign in and enable the pin filters as you would when playing. If it is not
+   open, the app receives no pins and the `Nav` column only has hotkeys.
+3. Run `scripts\record_session.bat`. The app starts in standby. In game, press `Alt+F8` to start recording and press it again
+   to stop. Each stop creates a `sess_<date>_<time>` folder in `%APPDATA%\GenshinHelper\session_rec`.
+4. Recordings are lossless video, so they are heavy: 5 sessions on 2026-11-27, 1-3 minutes each, totalled
+   13.7 GB. Check free disk space before recording several sessions.
 
-## Trong lúc quay
+## While recording
 
-Mỗi phiên nên dài 1–3 phút và có một mục tiêu rõ ràng. Nhớ thứ tự mình đã làm để ghi lại sau.
+Each session should last 1-3 minutes and have one clear goal. Remember the order of what you did so you can note it afterwards.
 
-| Mục tiêu | Làm gì | Cột hoặc lỗi được đo |
+| Goal | What to do | Column or bug measured |
 |---|---|---|
-| M-Map và toast | Bấm `M` trên map thường, rồi trên một sub-map (ví dụ Sương Nguyệt, map 40). Làm một lượt khi tab HoYoLAB đang hiện ở màn hình 2, một lượt khi tab bị thu nhỏ | `InGame`, `HUD`, `MMap`, `Unrec` |
-| Hotkey điều hướng | Giữ tab HoYoLAB mở, đi về phía một nhóm pin. Bấm `Alt+E` vài lần, rồi `Alt+F6`, `Alt+H`, `Alt+X`, `Alt+F7`, `` Alt+` `` | `Nav`; lỗi `Alt+F6` không gỡ khóa của `Alt+E` |
-| Mũi tên và nón camera | Đứng yên, xoay camera 360° chậm rồi nhanh; sau đó chạy vòng tròn | Số lần mũi tên/nón giật; lỗi mũi tên bám theo nón; nón giật ở vài góc |
-| Vùng còn thiếu | Vùng tối Mặt Trăng, Biển Trăng Dạt Dào, hầm có đổi tầng | Theo dõi vị trí, map, tầng hầm |
+| M-Map and toast | Press `M` on the normal map, then on a sub-map (for example Frost Moon, map 40). Do one pass with the HoYoLAB tab visible on screen 2, one pass with the tab minimized | `InGame`, `HUD`, `MMap`, `Unrec` |
+| Navigation hotkeys | Keep the HoYoLAB tab open and walk toward a cluster of pins. Press `Alt+E` a few times, then `Alt+F6`, `Alt+H`, `Alt+X`, `Alt+F7`, `` Alt+` `` | `Nav`; the bug where `Alt+F6` does not clear the `Alt+E` lock |
+| Arrow and camera cone | Stand still and rotate the camera 360°, slowly then quickly; then run in circles | Arrow/cone jitter count; the arrow-follows-cone bug; cone jitter at some angles |
+| Missing areas | The Moon's dark zone, the Surging Moon Sea, caves with floor changes | Position, map and cave-floor tracking |
 
-`Alt+F` đánh dấu pin là thật trên tài khoản HoYoLAB. Chỉ bấm khi chấp nhận điều đó; `Alt+T` hoàn tác.
+`Alt+F` marks a pin for real on your HoYoLAB account. Press it only if you accept that; `Alt+T` undoes it.
 
-`Prov` và `Unrec` tự có trong mọi phiên quay mới, không cần làm gì thêm.
+`Prov` and `Unrec` are present in every new recording automatically, with nothing extra to do.
 
-## Sau khi quay
+## After recording
 
-1. Ghi lại cho agent: tên phiên, mục tiêu, và những gì đã thấy bất thường lúc chơi (ví dụ "bấm M ở map 40 không
-   có bíp", "mũi tên giật khi xoay camera").
-2. Không xóa bản quay gốc trong `session_rec`. Bản nén có thể mất màu hoặc chi tiết, nên bản gốc là bản duy nhất
-   đáng tin để điều tra lại.
-3. Agent phát lại phiên mới bằng `gh-sim` để đọc các cột ở trên và so với điều bạn ghi lại.
-4. Chỉ khi bạn đồng ý, agent mới nén phiên vào `scratch\qa_sessions` (`gh-sim compact`) và bless nó. Từ lúc đó,
-   phiên mới trở thành một phần của gate `qa`.
+1. Write down for the agent: the session name, the goal, and anything unusual you noticed while playing (for example "pressing M on
+   map 40 gave no beep", "the arrow jitters when rotating the camera").
+2. Do not delete the original recording in `session_rec`. The compressed copy can lose color or detail, so the original is the only
+   reliable source for later investigation.
+3. The agent replays the new session with `gh-sim` to read the columns above and compare them with what you noted.
+4. Only with your approval does the agent compress the session into `scratch\qa_sessions` (`gh-sim compact`) and bless it. From then on,
+   the new session is part of the `qa` gate.

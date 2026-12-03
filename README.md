@@ -3,15 +3,11 @@
   <h1>Genshin-Helper v5.8.0</h1>
   <p><strong>100% Passive Computer Vision Map Sync, 60 fps Live Radar &amp; 360° Navigation Overlay for HoYoLAB Interactive Map</strong></p>
   <p>
-    <strong>English</strong> | <a href="README.vi.md">Tiếng Việt</a>
-  </p>
-  <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.8.0-38bdf8?style=flat-square" alt="Release v5.8.0"></a>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tuanminh26596/Genshin-helper/ci.yml?branch=main&label=CI&style=flat-square" alt="CI"></a>
+    <a href="https://github.com/Donnut00/Genshin-helper/releases"><img src="https://img.shields.io/github/v/release/Donnut00/Genshin-helper?style=flat-square" alt="Latest release"></a>
+    <a href="https://github.com/Donnut00/Genshin-helper/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Donnut00/Genshin-helper/ci.yml?branch=main&label=CI&style=flat-square" alt="CI"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Windows 10/11 x64">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License"></a>
     <a href="https://discord.gg/DdA4qyvqH3"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord Community"></a>
-    <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Ko--fi-minmories-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi"></a>
   </p>
   <p>
     <img src="docs/media/demo-v57-en.gif" alt="Genshin-Helper v5.8.0 demo: 60 Hz Web Map Sync, M-Map Route Overlay, Live Radar + Guide Card, Mobile LAN Companion, and 100% Passive CV proof" width="800" />
@@ -19,13 +15,11 @@
     <sub><em>60 Hz Web Map Sync · M-Map Route Overlay · Live Radar &amp; Guide Card · Mobile LAN Companion · ~2% CPU 100% Passive CV</em></sub>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><strong>⬇ Download Setup v5.8.0 (~8.5 MB)</strong></a>
+    <a href="https://github.com/Donnut00/Genshin-helper/releases/latest"><strong>⬇ Download the latest Setup</strong></a>
     &nbsp;·&nbsp;
     <a href="#quick-start">Quick Start</a>
     &nbsp;·&nbsp;
     <a href="https://discord.gg/DdA4qyvqH3">Discord Support</a>
-    &nbsp;·&nbsp;
-    <a href="#support-the-project">☕ Support / Donate</a>
   </p>
 </div>
 
@@ -65,7 +59,7 @@
 
 ## Quick Start
 
-1. Download **`GenshinHelper-Setup-v5.8.0.exe`** (`~8.5 MB`, `0` external DLLs) from [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) and run as **Administrator** (required by Windows UIPI so hotkeys/HUD work over Genshin).
+1. Download **`GenshinHelper-Setup-v5.8.0.exe`** (`~8.5 MB`, `0` external DLLs) from [**GitHub Releases**](https://github.com/Donnut00/Genshin-helper/releases/latest) and run as **Administrator** (required by Windows UIPI so hotkeys/HUD work over Genshin).
 2. When Setup finishes, follow the auto-opened **Extension Setup Guide** (`install_extension.html`): open `chrome://extensions` (or Edge / Brave) → enable **Developer mode** → **Load unpacked** → paste the shown `extension` folder path & pin the icon.
 3. On first launch, `GenshinHelper.exe` auto-downloads public HoYoLAB map metadata (~15 MB) into `%LOCALAPPDATA%\GenshinHelper\data` (~10–20s once).
 4. Open [**HoYoLAB Interactive Map**](https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2), set Genshin Impact to **Borderless Windowed**, press **`M`** once to lock position, and explore!
@@ -77,7 +71,7 @@
 Prerequisites: [Rustup (`msvc` stable)](https://rustup.rs/) and Visual Studio Build Tools (C++ workload).
 
 ```powershell
-git clone https://github.com/tuanminh26596/Genshin-helper.git
+git clone https://github.com/Donnut00/Genshin-helper.git
 cd Genshin-helper
 
 Copy-Item config.example.json config.json
@@ -150,13 +144,3 @@ Shift/Ctrl-free left-hand `Alt` combos — fully customizable in **Extension Pop
 - **Docs:** [extension/README.md](extension/README.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 </details>
-
----
-
-## Support the Project
-
-Genshin-Helper is **100% free, open-source, and ad-free** — every feature stays unlocked forever. Updating map datasets, cave layers, and CV tracking for every new Genshin region (Nod-Krai, upcoming Snezhnaya) takes dedicated time. If it saves you hours exploring Teyvat, a voluntary coffee helps keep updates fast and sustainable:
-
-| International Supporters | Supporters in Vietnam (MoMo / VietQR) |
-| :---: | :---: |
-| <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Support%20on%20Ko--fi-minmories-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white" alt="Support on Ko-fi" /></a><br/><br/><strong>Ko-fi:</strong> <https://ko-fi.com/minmories><br/><strong>GitHub Sponsors:</strong> <code>@tuanminh26596</code> <em>(pending review)</em><br/><strong>Discord:</strong> <https://discord.gg/DdA4qyvqH3><br/><br/><sub>100% voluntary tip — thank you for keeping this project alive!</sub> | <img src="assets/donate/momo_qr.jpg" alt="MoMo VietQR Support" width="180" /><br/><sub>Scan with MoMo or any VN banking app</sub> |

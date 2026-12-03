@@ -12,7 +12,7 @@ Prerequisites:
 - **Node.js 20+** (for Extension JS syntax/runtime checks) & **Python 3.12+** (only for stdlib-based release/audit/black-box tooling; `cv2`+`numpy` in `.venv` only needed for optional `cv-heavy` Python-oracle parity benchmarks)
 
 ```powershell
-git clone https://github.com/tuanminh26596/Genshin-helper.git
+git clone https://github.com/Donnut00/Genshin-helper.git
 cd Genshin-helper
 Copy-Item config.example.json config.json
 ```
@@ -28,7 +28,7 @@ Copy-Item config.example.json config.json
 
 ### Build Cache & Dataset Hydration
 - Keep build artifacts out of `rust/target/` (`0` bytes in `rust/target/`). Configure `CARGO_TARGET_DIR` via root `/.cargo/config.toml` (gitignored, e.g. `C:\CargoTarget\Genshin-Helper`).
-- Static non-IP assets live in `assets/` (`assets/data/category_aliases.json`, `assets/locales/{vi,en}.json`, `assets/zoom_thumb_template.png`, `assets/icons/*`).
+- Static non-IP assets live in `assets/` (`assets/data/category_aliases.json`, `assets/locales/en.json`, `assets/zoom_thumb_template.png`, `assets/icons/*`).
 - Hydrate local HoYoLAB dev datasets into `%LOCALAPPDATA%\GenshinHelper\data` (or gitignored `data/`) via:
 
 ```powershell
@@ -88,5 +88,5 @@ cargo nextest run --manifest-path rust/Cargo.toml --workspace --profile cv-heavy
 ## 4. Pull Request Guidelines
 
 - Keep PRs focused, well-scoped, and accompanied by a deterministic offline verification check when adding non-trivial logic.
-- Update both `README.md` (English) and `README.vi.md` (Vietnamese) when changing user-facing features, hotkeys, or compatibility behavior.
+- Update `README.md` when changing user-facing features, hotkeys, or compatibility behavior.
 - Fill out `.github/PULL_REQUEST_TEMPLATE.md` honestly; never claim a test passed without running it.

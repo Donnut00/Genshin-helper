@@ -23,4 +23,4 @@ Check all verification commands run locally:
 - [ ] `.\.venv\Scripts\python.exe tests/test_blackbox_contracts.py --backend rust -v`
 - [ ] `.\.venv\Scripts\python.exe scripts/audit_release.py --strict-ip`
 - [ ] `.\.venv\Scripts\python.exe scripts/audit_release.py --dir rust --strict-ip`
-- [ ] Updated `README.md` / `README.vi.md` if user-facing behavior changed
+- [ ] Updated `README.md` if user-facing behavior changed

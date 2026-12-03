@@ -38,7 +38,7 @@ Run `.\.venv\Scripts\python.exe scripts/collect_licenses.py --cargo-manifest rus
 | Rust (`windows` / `windows-rs`) | Typed Win32 GDI capture, hooks, OCR & tray bindings | MIT / Apache-2.0 | <https://github.com/microsoft/windows-rs> |
 | `axum` + `tower-http` + `tokio` | Localhost Sync Server, WebSocket & LAN Companion HTTP/WS | MIT | <https://github.com/tokio-rs/axum> |
 | `reqwest` (`rustls`) | HoYoLAB asset hydration & version checks (pure-Rust TLS) | MIT / Apache-2.0 | <https://github.com/seanmonstar/reqwest> |
-| `tiny-skia` + `cosmic-text` | Layered HUD vector rendering & bilingual `%WINDIR%\Fonts` text | BSD-3-Clause / MIT / Apache-2.0 | <https://github.com/RazrFalcon/tiny-skia> |
+| `tiny-skia` + `cosmic-text` | Layered HUD vector rendering & multi-script `%WINDIR%\Fonts` text | BSD-3-Clause / MIT / Apache-2.0 | <https://github.com/RazrFalcon/tiny-skia> |
 | `image` + `ndarray` + `rustfft` | Pure-Rust image decoding, arrays & FFT/CV ops | MIT / Apache-2.0 | <https://github.com/image-rs/image> |
 | `zip` + `md-5` + `serde` / `serde_json` | `.npz` archive I/O, checksum validation & protocol JSON | MIT / Apache-2.0 | <https://serde.rs/> |
 | `clap` + `tracing` + `subtle` + `rand` + `thiserror` | CLI parsing, logging, constant-time auth & RNG | MIT / Apache-2.0 / BSD-3-Clause | <https://crates.io/> |
