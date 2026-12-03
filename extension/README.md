@@ -1,4 +1,4 @@
-# Genshin Helper — Browser Extension Control Center (MV3, v5.8.6)
+# Genshin Helper — Browser Extension Control Center (MV3, v5.8.7)
 
 Manifest V3 extension for **Google Chrome**, **Microsoft Edge**, and **Brave**. Acts as the Control Center and passive HoYoLAB Interactive Map bridge:
 
