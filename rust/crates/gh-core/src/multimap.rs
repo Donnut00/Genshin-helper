@@ -857,3 +857,175 @@ mod tests {
         assert_eq!(db.resolve_floor_label(2, -1), None);
     }
 }
+
+#[cfg(test)]
+mod nearest_area_perf_tests {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    fn coordinate(state: &mut u32) -> f64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        f64::from(*state % 20_001) - 10_000.0
+    }
+
+    fn waypoint(x_pos: f64, y_pos: f64, area_id: i32) -> WaypointEntry {
+        WaypointEntry {
+            x_pos,
+            y_pos,
+            area_id,
+            ..Default::default()
+        }
+    }
+
+    fn area_db(waypoints: Vec<WaypointEntry>) -> MultimapDb {
+        let meta = MapMeta {
+            areas: ["  Mondstadt  ", " ", "Liyue"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| AreaEntry {
+                    id: i as i32 + 1,
+                    name: name.into(),
+                })
+                .collect(),
+            waypoints,
+            ..Default::default()
+        };
+        MultimapDb {
+            maps: [(2, meta)].into(),
+            ..Default::default()
+        }
+    }
+
+    fn seeded_waypoints(count: i32, state: &mut u32) -> Vec<WaypointEntry> {
+        (0..count)
+            .map(|i| waypoint(coordinate(state), coordinate(state), i % 7 - 2))
+            .collect()
+    }
+
+    #[test]
+    fn nearest_area_preserves_first_tie_and_name_fallbacks() {
+        let db = area_db(vec![
+            waypoint(0.0, 0.0, 0),
+            waypoint(0.0, 0.0, -1),
+            waypoint(-1.0, 0.0, 1),
+            waypoint(1.0, 0.0, 3),
+            waypoint(5.0, 0.0, 2),
+            waypoint(9.0, 0.0, 4),
+        ]);
+        assert_eq!(
+            db.nearest_area_for_pos(2, 0.0, 0.0),
+            Some((1, Some("Mondstadt".into())))
+        );
+        assert_eq!(db.nearest_area_for_pos(2, 5.0, 0.0), Some((2, None)));
+        assert_eq!(db.nearest_area_for_pos(2, 9.0, 0.0), Some((4, None)));
+        for (map, x, y) in [(2, 0.0, 0.0), (2, 5.0, 0.0), (2, 9.0, 0.0), (9, 0.0, 0.0)] {
+            assert_eq!(
+                db.nearest_area_for_pos(map, x, y),
+                db.legacy_nearest_area_for_pos(map, x, y)
+            );
+        }
+    }
+
+    #[test]
+    fn nearest_area_matches_legacy_for_seeded_inputs_and_nonfinite_waypoints() {
+        let mut state = 0xb097_8450;
+        let points = seeded_waypoints(121, &mut state);
+        for extra in [
+            None,
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(f64::NAN),
+            Some(-f64::NAN),
+            Some(f64::MAX),
+        ] {
+            let mut waypoints = points.clone();
+            let mut queries: Vec<_> = (0..256)
+                .map(|_| (coordinate(&mut state), coordinate(&mut state)))
+                .collect();
+            queries.extend([
+                (f64::NAN, 1.0),
+                (1.0, f64::INFINITY),
+                (f64::NEG_INFINITY, 1.0),
+                (-0.0, 0.0),
+                (f64::MAX, f64::MIN),
+            ]);
+            if let Some(edge) = extra {
+                waypoints.insert(0, waypoint(edge, 0.0, 1));
+                waypoints.push(waypoint(0.0, edge, 3));
+            }
+            for db in [
+                area_db(waypoints),
+                area_db(vec![waypoint(0.0, 0.0, -1)]),
+                area_db(Vec::new()),
+            ] {
+                for &(x, y) in &queries {
+                    assert_eq!(
+                        db.nearest_area_for_pos(2, x, y),
+                        db.legacy_nearest_area_for_pos(2, x, y),
+                        "extra={extra:?}, x={x}, y={y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_ap10() {
+        let mut state = 0xb097_8450;
+        let queries: Vec<_> = (0..10_000)
+            .map(|_| (coordinate(&mut state), coordinate(&mut state)))
+            .collect();
+        for count in [500, 2_000, 10_000] {
+            let db = area_db(seeded_waypoints(count, &mut state));
+            for &(x, y) in &queries[..1_000] {
+                black_box(db.nearest_area_for_pos(2, black_box(x), black_box(y)));
+            }
+            let mut samples = [0; 5];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for &(x, y) in &queries {
+                    black_box(db.nearest_area_for_pos(2, black_box(x), black_box(y)));
+                }
+                *sample = start.elapsed().as_nanos() / queries.len() as u128;
+            }
+            samples.sort_unstable();
+            println!(
+                "AP10 waypoints={count}: median={} min={} ns/query",
+                samples[2], samples[0]
+            );
+        }
+    }
+
+    impl MultimapDb {
+        fn legacy_nearest_area_for_pos(
+            &self,
+            map_id: i32,
+            world_x: f64,
+            world_y: f64,
+        ) -> Option<(i32, Option<String>)> {
+            if !world_x.is_finite() || !world_y.is_finite() {
+                return None;
+            }
+            let meta = self.maps.get(&map_id)?;
+            let wp = meta
+                .waypoints
+                .iter()
+                .filter(|w| w.area_id > 0)
+                .min_by(|a, b| {
+                    let da = (a.x_pos - world_x).powi(2) + (a.y_pos - world_y).powi(2);
+                    let db = (b.x_pos - world_x).powi(2) + (b.y_pos - world_y).powi(2);
+                    da.total_cmp(&db)
+                })?;
+            let name = meta
+                .areas
+                .iter()
+                .find(|a| a.id == wp.area_id)
+                .map(|a| a.name.trim().to_owned())
+                .filter(|n| !n.is_empty());
+            Some((wp.area_id, name))
+        }
+    }
+}
