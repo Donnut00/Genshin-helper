@@ -23,7 +23,10 @@ use gh_app::state::{
 use gh_app::tracking_loop::run_tracking_loop;
 use gh_app::tracking_stack::{TrackingStackOptions, build_tracking_stack};
 use gh_app::updater::AppUpdater;
-use gh_core::assets::{EnsureDataOptions, REQUIRED_ASSETS, ensure_data_ready};
+use gh_core::assets::{
+    ApplyDatasetStatus, EnsureDataOptions, REQUIRED_ASSETS, StageDatasetStatus,
+    ensure_data_ready_with_migration_status,
+};
 use gh_core::config::AppConfig;
 use gh_core::i18n::{get_language, set_language, t};
 use gh_core::map_bridge::PerMapAffineRegistry;
@@ -271,7 +274,29 @@ async fn main() {
         auto_sync: !offline_mode,
         sync_cfg: &cfg.hoyolab_sync,
     };
-    match ensure_data_ready(&ensure_opts, Some(&sync_client)) {
+    let report_migration = |status| match status {
+        ApplyDatasetStatus::NoPending => {}
+        ApplyDatasetStatus::Applied => {
+            tracing::info!("[Startup] Applied pending English dataset.");
+        }
+        ApplyDatasetStatus::RecoveredOld => {
+            tracing::info!("[Startup] Recovered previous dataset after an interrupted swap.");
+        }
+        ApplyDatasetStatus::KeptForRetry { reason } => {
+            tracing::warn!("[Startup] Dataset migration deferred: {reason}");
+        }
+        ApplyDatasetStatus::Discarded { reason } => {
+            tracing::warn!("[Startup] Discarded pending English dataset: {reason}");
+        }
+        ApplyDatasetStatus::RestoredOld { reason } => {
+            tracing::warn!("[Startup] Restored previous dataset after swap failure: {reason}");
+        }
+    };
+    match ensure_data_ready_with_migration_status(
+        &ensure_opts,
+        Some(&sync_client),
+        report_migration,
+    ) {
         Ok(dir) => tracing::info!("[Startup] Map data ready: {}", dir.display()),
         Err(err) => {
             tracing::warn!("[Startup] Map data hydration skipped/incomplete ({err}); using available assets.");
@@ -948,7 +973,7 @@ async fn main() {
                             }
                         }
                         st_map_up.handle_map_data_update_outcome(&outcome, false);
-                        gh_core::assets::stage_english_dataset(
+                        match gh_core::assets::stage_english_dataset(
                             &paths_up.data_dir,
                             !matches!(outcome, StartupUpdateOutcome::Disabled),
                             std::time::SystemTime::now,
@@ -957,7 +982,17 @@ async fn main() {
                                     &runner, stage, &sync_up,
                                 )
                             },
-                        );
+                        ) {
+                            StageDatasetStatus::Skipped => {}
+                            StageDatasetStatus::Staged => {
+                                tracing::info!("[Startup] English dataset staged for next launch.");
+                            }
+                            StageDatasetStatus::Failed { reason } => {
+                                tracing::warn!(
+                                    "[Startup] Could not stage English dataset; retaining live cache: {reason}"
+                                );
+                            }
+                        }
                     }
                     Err(e) => {
                         tracing::debug!("[Startup] HoYoLAB version check skipped: {e}");

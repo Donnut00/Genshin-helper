@@ -530,6 +530,30 @@ struct MigrationFailure {
     error: String,
 }
 
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn record_migration_failure(live: &Path, time: SystemTime, mut reason: String) -> String {
+    let failure = MigrationFailure {
+        failed_at: unix_seconds(time),
+        error: reason.clone(),
+    };
+    if let Err(error) = atomic_io::write_json_atomic(&live.with_file_name(COOLDOWN), &failure) {
+        reason.push_str(&format!("; could not save migration cooldown: {error}"));
+    }
+    reason
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StageDatasetStatus {
+    Skipped,
+    Staged,
+    Failed { reason: String },
+}
+
 /// Download a replacement beside the live cache. Only call from a background worker;
 /// `enabled` requires an actual successful startup version check and sync not disabled.
 pub fn stage_english_dataset(
@@ -537,9 +561,9 @@ pub fn stage_english_dataset(
     enabled: bool,
     now: impl Fn() -> SystemTime,
     hydrate: impl FnOnce(&Path) -> CoreResult<()>,
-) {
+) -> StageDatasetStatus {
     if !enabled {
-        return;
+        return StageDatasetStatus::Skipped;
     }
     let _guard = MIGRATION.lock().unwrap_or_else(|e| e.into_inner());
     let pending = live.with_added_extension("pending");
@@ -547,21 +571,16 @@ pub fn stage_english_dataset(
         || !verify_data_dir(live, &REQUIRED_ASSETS, true, "cache").ready
         || english_dataset_ready(&pending)
     {
-        return;
+        return StageDatasetStatus::Skipped;
     }
-    let unix_now = || {
-        now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-    };
     let marker = live.with_file_name(COOLDOWN);
     if std::fs::read(&marker)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<MigrationFailure>(&bytes).ok())
-        .is_some_and(|failure| unix_now().saturating_sub(failure.failed_at) < COOLDOWN_SECS)
+        .and_then(|failure| unix_seconds(now()).checked_sub(failure.failed_at))
+        .is_some_and(|age| age < COOLDOWN_SECS)
     {
-        return;
+        return StageDatasetStatus::Skipped;
     }
 
     let stage = StageDirGuard(live.with_added_extension("pending.tmp"));
@@ -592,66 +611,136 @@ pub fn stage_english_dataset(
         rename_dataset(stage.path(), &pending)
     })();
     drop(stage);
-    if let Err(error) = result {
-        eprintln!("English dataset download failed; retaining the live cache: {error}");
-        let failure = MigrationFailure {
-            failed_at: unix_now(),
-            error: error.to_string(),
-        };
-        if let Err(error) = atomic_io::write_json_atomic(&marker, &failure) {
-            eprintln!("Could not save dataset migration cooldown: {error}");
+    match result {
+        Ok(()) => {
+            let _ = remove_path(&marker);
+            StageDatasetStatus::Staged
         }
-    } else {
-        let _ = remove_path(&marker);
+        Err(error) => StageDatasetStatus::Failed {
+            reason: record_migration_failure(live, now(), error.to_string()),
+        },
     }
 }
 
-fn discard_pending_dataset(pending: &Path) {
-    // If a Windows handle prevents deleting the whole tree, invalidate its manifest first
-    // so the abandoned candidate is never retried as a verified pending dataset.
+fn discard_pending_dataset(live: &Path, pending: &Path, mut reason: String) -> String {
+    // Invalidate the manifest first in case a Windows handle blocks recursive deletion.
     let _ = remove_path(&pending.join(MANIFEST_FILENAME));
     if let Err(error) = remove_path(pending) {
-        eprintln!("Could not remove rejected pending dataset: {error}");
+        reason.push_str(&format!("; could not remove rejected dataset: {error}"));
+    }
+    record_migration_failure(live, SystemTime::now(), reason)
+}
+
+fn clean_stale_old_dirs(old: &Path) {
+    let Some(name) = old.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let prefix = format!("{name}.");
+    if let Ok(entries) = std::fs::read_dir(old.with_file_name(".")) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(&prefix))
+                .is_some_and(|suffix| suffix.parse::<u64>().is_ok())
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                let _ = remove_path(&entry.path());
+            }
+        }
     }
 }
 
-fn apply_pending_dataset(live: &Path, required: &[&str]) {
+fn move_old_aside(old: &Path) -> CoreResult<()> {
+    for _ in 0..256 {
+        let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let aside = old.with_added_extension(seq.to_string());
+        match std::fs::symlink_metadata(&aside) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return rename_dataset(old, &aside);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(CoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a spare name for the old dataset",
+    )))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ApplyDatasetStatus {
+    NoPending,
+    Applied,
+    RecoveredOld,
+    KeptForRetry { reason: String },
+    Discarded { reason: String },
+    RestoredOld { reason: String },
+}
+
+fn apply_pending_dataset(live: &Path, required: &[&str]) -> ApplyDatasetStatus {
     let old = live.with_added_extension("old");
     let pending = live.with_added_extension("pending");
+    clean_stale_old_dirs(&old);
     let ready = |dir| verify_data_dir(dir, required, true, "cache").ready;
     let restore_old = || -> CoreResult<()> {
         remove_path(live)?;
         rename_dataset(&old, live)
     };
+    let mut recovered = false;
+    let mut old_removal = Ok(());
     if old.exists() {
         if ready(live) {
-            let _ = remove_path(&old);
-        } else if ready(&old)
-            && let Err(error) = restore_old()
-        {
-            eprintln!("Could not recover previous dataset: {error}");
-            return;
+            old_removal = remove_path(&old);
+        } else if ready(&old) {
+            if let Err(error) = restore_old() {
+                return ApplyDatasetStatus::KeptForRetry {
+                    reason: format!("could not recover previous dataset: {error}"),
+                };
+            }
+            recovered = true;
         }
     }
     if !pending.exists() {
-        return;
+        return if recovered {
+            ApplyDatasetStatus::RecoveredOld
+        } else {
+            ApplyDatasetStatus::NoPending
+        };
+    }
+    let discard = |reason| ApplyDatasetStatus::Discarded {
+        reason: discard_pending_dataset(live, &pending, reason),
+    };
+    if read_manifest(live).is_some_and(|m| m.lang.as_deref() == Some(DATASET_LANG)) {
+        return discard("live dataset is already English".into());
     }
     if !english_dataset_ready(&pending) {
-        eprintln!("Discarding unverified pending dataset");
-        discard_pending_dataset(&pending);
-        return;
+        return discard("pending dataset failed verification".into());
+    }
+    if let Err(error) = verify_no_dataset_loss(live, &pending) {
+        return discard(error.to_string());
+    }
+    if let Err(remove_error) = old_removal.and_then(|()| remove_path(&old))
+        && let Err(rename_error) = move_old_aside(&old)
+    {
+        return ApplyDatasetStatus::KeptForRetry {
+            reason: format!(
+                "could not clear the old dataset directory: {remove_error}; rename failed: {rename_error}"
+            ),
+        };
     }
 
     let mut saved_live = false;
+    let mut promoted_pending = false;
     let swap: CoreResult<()> = (|| {
-        remove_path(&old)?;
         if live.exists() {
             rename_dataset(live, &old)?;
             saved_live = true;
         }
         rename_dataset(&pending, live)?;
+        promoted_pending = true;
         if !english_dataset_ready(live) {
-            remove_path(live)?;
             return Err(CoreError::InvalidData(
                 "swapped dataset failed verification".into(),
             ));
@@ -659,29 +748,48 @@ fn apply_pending_dataset(live: &Path, required: &[&str]) {
         Ok(())
     })();
     if let Err(error) = swap {
-        eprintln!("Pending dataset swap failed: {error}");
-        if saved_live
-            && ready(&old)
-            && let Err(error) = restore_old()
-        {
-            eprintln!("Could not restore previous dataset after swap failure: {error}");
+        let mut reason = format!("pending dataset swap failed: {error}");
+        if saved_live && ready(&old) {
+            match restore_old() {
+                Ok(()) => {
+                    return ApplyDatasetStatus::RestoredOld {
+                        reason: discard_pending_dataset(live, &pending, reason),
+                    };
+                }
+                Err(error) => {
+                    reason.push_str(&format!("; could not restore previous dataset: {error}"));
+                }
+            }
         }
-        discard_pending_dataset(&pending);
-    } else {
-        let _ = remove_path(&old);
+        let rejected = if promoted_pending { live } else { &pending };
+        return ApplyDatasetStatus::Discarded {
+            reason: discard_pending_dataset(live, rejected, reason),
+        };
     }
+
+    let _ = remove_path(&old);
+    ApplyDatasetStatus::Applied
 }
 
 pub fn ensure_data_ready(
     opts: &EnsureDataOptions<'_>,
     sync_runner: Option<&dyn DatasetSyncRunner>,
 ) -> CoreResult<PathBuf> {
+    ensure_data_ready_with_migration_status(opts, sync_runner, |_| {})
+}
+
+/// Like `ensure_data_ready`, but reports the startup swap result before cache selection.
+pub fn ensure_data_ready_with_migration_status(
+    opts: &EnsureDataOptions<'_>,
+    sync_runner: Option<&dyn DatasetSyncRunner>,
+    report_migration: impl FnOnce(ApplyDatasetStatus),
+) -> CoreResult<PathBuf> {
     let target_cache = opts
         .cache_dir
         .map(PathBuf::from)
         .unwrap_or_else(get_user_data_cache_dir);
 
-    apply_pending_dataset(&target_cache, opts.required_assets);
+    report_migration(apply_pending_dataset(&target_cache, opts.required_assets));
     let cache_status = verify_data_dir(&target_cache, opts.required_assets, true, "cache");
     if cache_status.ready {
         return Ok(target_cache);
@@ -941,6 +1049,32 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
+    #[test]
+    fn dataset_migration_ignores_cooldown_from_the_future() {
+        let base = StageDirGuard(make_temp_dir("future_cooldown"));
+        let live = base.path().join("data");
+        write_dataset(&live);
+        dataset_manifest(&live, false);
+        atomic_io::write_json_atomic(
+            &base.path().join(COOLDOWN),
+            &MigrationFailure {
+                failed_at: 101,
+                error: "failure before clock moved back".into(),
+            },
+        )
+        .unwrap();
+        stage_english_dataset(
+            &live,
+            true,
+            || UNIX_EPOCH + Duration::from_secs(100),
+            |stage| {
+                write_dataset(stage);
+                Ok(())
+            },
+        );
+        assert!(english_dataset_ready(&live.with_added_extension("pending")));
+    }
+
     macro_rules! dataset_cases {
         ($case:ident; $($test:ident => $input:literal),+ $(,)?) => {$ (
             #[test]
@@ -1057,6 +1191,100 @@ mod tests {
         assert_eq!(start_with_cache(&live).unwrap(), live);
         assert!(!pending.exists(), "{fault}");
         assert_eq!(dataset_snapshot(&live), before);
+        assert!(base.path().join(COOLDOWN).is_file());
+        stage_english_dataset(&live, true, SystemTime::now, |_| {
+            panic!("discarded pending must not trigger an immediate download");
+        });
+    }
+
+    #[test]
+    fn dataset_migration_startup_discards_pending_when_live_is_english() {
+        let base = StageDirGuard(make_temp_dir("english_live"));
+        let live = base.path().join("data");
+        let pending = base.path().join("data.pending");
+        write_dataset(&live);
+        write_dataset(&pending);
+        write_sample_npz(&live.join("terrain_n2_v4.npz"), "map_2_gray", vec![2]);
+        dataset_manifest(&live, true);
+        dataset_manifest(&pending, true);
+        let before = dataset_snapshot(&live);
+
+        assert_eq!(start_with_cache(&live).unwrap(), live);
+        assert_eq!(dataset_snapshot(&live), before);
+        assert!(!pending.exists());
+    }
+
+    #[test]
+    fn dataset_migration_startup_rechecks_dataset_loss_against_current_live() {
+        let base = StageDirGuard(make_temp_dir("changed_live"));
+        let live = base.path().join("data");
+        let pending = base.path().join("data.pending");
+        write_dataset(&live);
+        write_dataset(&pending);
+        dataset_manifest(&pending, true);
+        let mm = live.join("multimap_v4.json");
+        let mut db: Value = serde_json::from_slice(&std::fs::read(&mm).unwrap()).unwrap();
+        db["maps"]["9"] = serde_json::json!({});
+        atomic_io::write_json_atomic(&mm, &db).unwrap();
+        dataset_manifest(&live, false);
+        let before = dataset_snapshot(&live);
+
+        assert_eq!(start_with_cache(&live).unwrap(), live);
+        assert_eq!(dataset_snapshot(&live), before);
+        assert!(!pending.exists());
+        assert!(base.path().join(COOLDOWN).is_file());
+    }
+
+    #[test]
+    fn dataset_migration_startup_cleans_up_renamed_old_dirs() {
+        let base = StageDirGuard(make_temp_dir("stale_old"));
+        let live = base.path().join("data");
+        let stale = base.path().join("data.old.1");
+        write_dataset(&live);
+        dataset_manifest(&live, true);
+        write_dataset(&stale);
+
+        assert_eq!(start_with_cache(&live).unwrap(), live);
+        assert!(!stale.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dataset_migration_startup_keeps_verified_pending_when_old_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = StageDirGuard(make_temp_dir("locked_old"));
+        let live = base.path().join("data");
+        let old = base.path().join("data.old");
+        let pending = base.path().join("data.pending");
+        write_dataset(&live);
+        dataset_manifest(&live, false);
+        write_dataset(&pending);
+        dataset_manifest(&pending, true);
+        std::fs::create_dir(&old).unwrap();
+        let lock_file = old.join("locked");
+        std::fs::write(&lock_file, b"locked").unwrap();
+        let held = File::options()
+            .read(true)
+            .share_mode(3)
+            .open(&lock_file)
+            .unwrap();
+        assert!(std::fs::remove_dir_all(&old).is_err());
+        assert!(std::fs::rename(&old, base.path().join("probe")).is_err());
+        let live_before = dataset_snapshot(&live);
+        let pending_before = dataset_snapshot(&pending);
+
+        assert_eq!(start_with_cache(&live).unwrap(), live);
+        assert!(english_dataset_ready(&pending));
+        assert_eq!(dataset_snapshot(&pending), pending_before);
+        assert_eq!(dataset_snapshot(&live), live_before);
+        assert!(!base.path().join(COOLDOWN).exists());
+
+        drop(held);
+        assert_eq!(start_with_cache(&live).unwrap(), live);
+        assert_eq!(dataset_snapshot(&live), pending_before);
+        assert!(!old.exists());
+        assert!(!pending.exists());
     }
 
     dataset_cases!(recover_dataset;
@@ -1109,6 +1337,7 @@ mod tests {
         assert_eq!(start_with_cache(&live).unwrap(), live);
         assert_eq!(dataset_snapshot(&live), before);
         assert!(!base.path().join("data.old").exists());
+        assert!(base.path().join(COOLDOWN).is_file());
         drop(held);
         assert_eq!(start_with_cache(&live).unwrap(), live);
         assert!(!pending.exists());
