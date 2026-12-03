@@ -100,11 +100,14 @@ class TestTier2SyncBoundaries(unittest.TestCase):
         self.assertFalse(missing_json["ok"])
         self.assertTrue(missing_json["not_found"])
 
-    def test_08_set_language_invalid_returns_400(self) -> None:
-        resp = self.client.post_json("/set_language", {"language": "fr"})
-        self.assertEqual(resp.status, 400)
-        assert_cors_pna_headers(self, resp)
-        self.assertFalse(resp.json()["ok"])
+    def test_08_set_language_any_value_resolves_to_english(self) -> None:
+        # English-only app: legacy/unknown values are accepted and resolve to "en" (never 400).
+        for value in ("fr", "vi", "auto", "en"):
+            with self.subTest(language=value):
+                resp = self.client.post_json("/set_language", {"language": value})
+                self.assertEqual(resp.status, 200)
+                assert_cors_pna_headers(self, resp)
+                self.assertEqual(resp.json(), {"ok": True, "language": "en", "resolved": "en"})
 
     def test_09_nav_command_invalid_action_returns_400(self) -> None:
         resp = self.client.post_json("/nav_command", {"action": "invalid_nav_action"})
