@@ -1911,7 +1911,6 @@ impl NavigationController {
             return None;
         }
 
-        let excluded = self.excluded_ids();
         let chosen_idx = match section_idx {
             Some(i) if i < doc.sections.len() => i,
             _ => doc
@@ -1920,7 +1919,7 @@ impl NavigationController {
                 .position(|sec| {
                     sec.stops
                         .iter()
-                        .any(|s| s.kind == RouteStopKind::Collectible && !excluded.contains(&s.id))
+                        .any(|s| s.kind == RouteStopKind::Collectible && !self.is_excluded(&s.id))
                 })
                 .unwrap_or(0),
         };
@@ -2080,9 +2079,10 @@ impl NavigationController {
                 if idx == cur_idx {
                     continue;
                 }
-                let has_uncollected = sec.stops.iter().any(|s| {
-                    s.kind == RouteStopKind::Collectible && !self.excluded_ids().contains(&s.id)
-                });
+                let has_uncollected = sec
+                    .stops
+                    .iter()
+                    .any(|s| s.kind == RouteStopKind::Collectible && !self.is_excluded(&s.id));
                 if !has_uncollected {
                     continue;
                 }
@@ -2092,7 +2092,7 @@ impl NavigationController {
                     .map(|a| (a.lat - player_lat).hypot(a.lng - player_lng))
                     .unwrap_or(f64::INFINITY);
                 for s in &sec.stops {
-                    if !self.excluded_ids().contains(&s.id) {
+                    if !self.is_excluded(&s.id) {
                         d_min = d_min.min((s.lat - player_lat).hypot(s.lng - player_lng));
                     }
                 }
@@ -2176,11 +2176,10 @@ impl NavigationController {
         if cur_collectibles == 0 {
             return None;
         }
-        let excluded = self.excluded_ids();
         let cur_remaining = cur_sec
             .stops
             .iter()
-            .filter(|s| s.kind == RouteStopKind::Collectible && !excluded.contains(&s.id))
+            .filter(|s| s.kind == RouteStopKind::Collectible && !self.is_excluded(&s.id))
             .count();
         if cur_remaining > 0 {
             return None;
@@ -2195,7 +2194,7 @@ impl NavigationController {
             if cand_sec
                 .stops
                 .iter()
-                .any(|s| s.kind == RouteStopKind::Collectible && !excluded.contains(&s.id))
+                .any(|s| s.kind == RouteStopKind::Collectible && !self.is_excluded(&s.id))
             {
                 next_idx_opt = Some(cand_idx);
                 break;
@@ -2228,7 +2227,6 @@ impl NavigationController {
             return json!({ "active": false });
         };
         let sec_idx = self.active_section_idx.min(doc.sections.len().saturating_sub(1));
-        let excluded = self.excluded_ids();
         let mut route_done = 0usize;
         let mut route_total = 0usize;
         let sections_summary: Vec<Value> = doc
@@ -2240,7 +2238,7 @@ impl NavigationController {
                 let sec_done = sec
                     .stops
                     .iter()
-                    .filter(|s| s.kind == RouteStopKind::Collectible && excluded.contains(&s.id))
+                    .filter(|s| s.kind == RouteStopKind::Collectible && self.is_excluded(&s.id))
                     .count();
                 route_done += sec_done;
                 route_total += sec_total;
@@ -2260,7 +2258,7 @@ impl NavigationController {
             .map(|sec| {
                 sec.stops
                     .iter()
-                    .filter(|s| s.kind == RouteStopKind::Collectible && excluded.contains(&s.id))
+                    .filter(|s| s.kind == RouteStopKind::Collectible && self.is_excluded(&s.id))
                     .count()
             })
             .unwrap_or(0);
@@ -2823,12 +2821,11 @@ impl NavigationController {
             .cloned()
             .collect();
         let same_ids: HashSet<String> = same_floor_cands.iter().map(|p| p.id.clone()).collect();
-        let excluded = self.excluded_ids();
         let map_id = active.map_id;
         let mut cross_floor_cands: Vec<NavPin> = self
             .pin_order
             .iter()
-            .filter(|pid| !excluded.contains(*pid) && !same_ids.contains(*pid))
+            .filter(|pid| !self.is_excluded(pid) && !same_ids.contains(*pid))
             .filter_map(|pid| self.pins_by_id.get(pid))
             .filter(|pin| pin.map_id == map_id)
             .cloned()
@@ -3329,11 +3326,10 @@ impl NavigationController {
         self.pinned_override_id = None;
         if let Some(ref rq) = self.route_queue {
             let pos = self.last_pos_by_space.get(&active).copied();
-            let excluded = self.excluded_ids();
             let mut best_idx: Option<usize> = None;
             let mut best_dist = f64::INFINITY;
             for (idx, pid) in rq.iter().enumerate() {
-                if excluded.contains(pid) {
+                if self.is_excluded(pid) {
                     continue;
                 }
                 let Some(pin) = self.pins_by_id.get(pid) else {
