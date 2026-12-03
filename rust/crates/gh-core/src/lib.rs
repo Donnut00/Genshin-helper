@@ -8,6 +8,8 @@ pub mod atomic_io;
 pub mod config;
 pub mod cross_map_import;
 pub mod frame;
+pub mod guide_cycle;
+pub mod guide_xref;
 pub mod i18n;
 pub mod map_bridge;
 pub mod multimap;
