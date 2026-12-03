@@ -4747,12 +4747,12 @@ mod tests {
             );
         }
 
-        // 4. /status returns all 62 keys (Radar, nav_unlock, nav_guide_next, nav_prev/nav_reset)
+        // 4. /status returns all 64 keys (Radar, nav_unlock, nav_guide_next, nav_prev/nav_reset)
         let r_st = cli.get(format!("{base}/status")).send().await.expect("status");
         assert_eq!(r_st.status(), 200);
         assert_cors_pna(r_st.headers());
         let st_json: Value = r_st.json().await.expect("status json");
-        assert_eq!(st_json.as_object().expect("obj").len(), 62);
+        assert_eq!(st_json.as_object().expect("obj").len(), 64);
         assert_eq!(st_json["hotkey_nav_guide_source"], "alt+k");
         assert_eq!(st_json["display_name_nav_guide_source"], "Alt + K");
         assert_eq!(st_json["hotkey_nav_guide_next"], "alt+n");

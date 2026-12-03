@@ -154,9 +154,22 @@ pub struct StatusResponse {
     pub audio_enabled: bool,
     pub audio_volume: i32,
     pub lan_companion_running: bool,
+    pub open_maps_on_start: bool,
+    /// Startup unix ms of this app process; lets the extension act once per app run.
+    pub app_session_id: u64,
     pub uipi_mismatch: bool,
     pub uipi_status: Value,
     pub last_sync: Option<Value>,
+}
+
+/// Unix ms at which this process first asked; constant for the process lifetime.
+fn app_session_id() -> u64 {
+    static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64)
+    })
 }
 
 impl Default for StatusResponse {
@@ -230,6 +243,8 @@ impl StatusResponse {
             audio_enabled: cfg.audio_enabled,
             audio_volume: cfg.audio_volume,
             lan_companion_running: false,
+            open_maps_on_start: cfg.open_maps_on_start,
+            app_session_id: app_session_id(),
             uipi_mismatch: false,
             uipi_status: Value::Null,
             last_sync: None,
@@ -388,7 +403,13 @@ mod tests {
         let status = StatusResponse::default();
         let val = serde_json::to_value(&status).expect("serialize StatusResponse");
         let obj = val.as_object().expect("json object");
-        assert_eq!(obj.len(), 62);
+        assert_eq!(obj.len(), 64);
+        assert_eq!(obj["open_maps_on_start"], false);
+        assert!(obj["app_session_id"].as_u64().unwrap() > 0);
+        assert_eq!(
+            obj["app_session_id"],
+            serde_json::to_value(StatusResponse::default()).unwrap()["app_session_id"]
+        );
         assert_eq!(obj["hotkey_nav_guide_source"], "alt+k");
         assert_eq!(obj["display_name_nav_guide_source"], "Alt + K");
         assert_eq!(obj["hotkey_nav_guide_next"], "alt+n");

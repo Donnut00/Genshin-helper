@@ -360,6 +360,8 @@ pub struct AppConfig {
     pub radar_opacity: f64,
     pub lan_companion_enabled: bool,
     pub lan_companion_port: u16,
+    /// Ask the browser extension to open the three web maps once per app run (default off).
+    pub open_maps_on_start: bool,
     /// App update policy: `"auto"` (background check + SHA-256 pre-download + restart/exit install),
     /// `"notify"` (check & notify only), or `"off"` (manual check only).
     pub app_update_mode: String,
@@ -411,6 +413,7 @@ impl Default for AppConfig {
             radar_opacity: DEFAULT_RADAR_OPACITY,
             lan_companion_enabled: false,
             lan_companion_port: crate::DEFAULT_LAN_PORT,
+            open_maps_on_start: false,
             app_update_mode: "auto".to_owned(),
             auto_check_app_updates: true,
             hoyolab_sync: HoyolabSyncConfig::default(),
@@ -537,6 +540,8 @@ impl AppConfig {
         cfg.lan_companion_enabled =
             parse_bool_or(map.get("lan_companion_enabled"), cfg.lan_companion_enabled);
         cfg.lan_companion_port = parse_port(map.get("lan_companion_port"), cfg.lan_companion_port);
+        cfg.open_maps_on_start =
+            parse_bool_or(map.get("open_maps_on_start"), cfg.open_maps_on_start);
         if let Some(raw_mode) = map.get("app_update_mode").and_then(Value::as_str) {
             cfg.app_update_mode = raw_mode.to_owned();
             cfg.auto_check_app_updates = !raw_mode.trim().eq_ignore_ascii_case("off");
@@ -1004,6 +1009,7 @@ mod tests {
         assert_eq!(cfg.ws_port, 8765);
         assert_eq!(cfg.lan_companion_port, 8766);
         assert!(!cfg.lan_companion_enabled);
+        assert!(!cfg.open_maps_on_start);
         assert!(!cfg.nav_hud_capture_visible);
         assert_eq!(cfg.mmap_overlay_mode, "full");
         assert!(cfg.hotkey_suppress_conflicts);

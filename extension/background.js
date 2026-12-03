@@ -1,6 +1,6 @@
 'use strict';
 
-importScripts('providers_registry.js');
+importScripts('providers_registry.js', 'open_maps.js');
 
 const API_BASE = 'http://127.0.0.1:8765';
 const ALARM_NAME = 'gh-keepalive-poll';
@@ -549,7 +549,29 @@ function sendNativeHostMessage(payload) {
 }
 
 async function refreshStatusQuietly() {
-  return fetchApi('/status', 'GET', undefined, 2500);
+  const res = await fetchApi('/status', 'GET', undefined, 2500);
+  if (res && res.ok && res.data) maybeOpenMaps(res.data);
+  return res;
+}
+
+// Opens missing map tabs once per app session (opt-in via open_maps_on_start). Serialized so
+// overlapping status refreshes cannot open duplicates; the session is recorded before opening.
+let openMapsChain = Promise.resolve();
+function maybeOpenMaps(status) {
+  openMapsChain = openMapsChain.then(async () => {
+    try {
+      const stored = await chrome.storage.local.get('gh_open_maps_session');
+      const last = stored ? stored.gh_open_maps_session : null;
+      const sid = GHOpenMaps.sessionToHandle(status, last);
+      if (sid === null) return;
+      const tabs = await chrome.tabs.query({});
+      const urls = GHOpenMaps.planOpenMaps(status, last, tabs.map((t) => t.url || t.pendingUrl || ''), GHMapProviders);
+      await chrome.storage.local.set({ gh_open_maps_session: sid });
+      for (const url of urls) await chrome.tabs.create({ url, active: false });
+    } catch (e) {
+      // best effort: never break status polling
+    }
+  });
 }
 
 async function handleSetEnginePower(active) {
