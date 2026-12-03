@@ -5,10 +5,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
+use gh_core::cross_map_import::HoyolabPointLite;
 use gh_core::guide_cycle::{
     Avail, AvailMap, CycleState, FlashIntent, badge_position, cycle_next, cycle_resolved,
 };
-use gh_core::guide_xref::{GuideSource, find_counterpart, hoyolab_point_to_pin};
+use gh_core::guide_xref::{GuideSource, find_counterpart, find_hoyolab_counterpart};
 use gh_core::map_bridge::{CategoryRegistry, MatchOptions};
 use gh_core::nav_controller::{NavPin, normalize_raw_nav_pin};
 use gh_hud::nav_hud::{GuideOverride, HudPalette, guide_source_name};
@@ -36,7 +37,7 @@ pub struct GuideSourceState {
     misses: [Option<Instant>; 3],
     foreign: [Option<PinGuide>; 3],
     candidates: HashMap<GuideSource, Candidates>,
-    hoyo_pts: HashMap<i32, Arc<Vec<NavPin>>>,
+    hoyo_pts: HashMap<i32, Arc<Vec<HoyolabPointLite>>>,
     generation: u64,
 }
 
@@ -359,18 +360,22 @@ impl AppState {
     fn lookup_guide(&self, lookup: &Lookup) -> Found {
         let target = &lookup.target;
         let source = lookup.source;
-        let pins = if source == GuideSource::HoyoLab {
-            let Some(pins) = self.hoyolab_guide_points(target.map_id) else {
+        let opts = MatchOptions::default();
+        let (counterpart, inline_pins) = if source == GuideSource::HoyoLab {
+            let Some(points) = self.hoyolab_guide_points(target.map_id) else {
                 return if self.guide_fetcher.is_offline() {
                     Found::Offline
                 } else {
                     Found::Missing
                 };
             };
-            pins
+            (
+                find_hoyolab_counterpart(target, &points, CategoryRegistry::embedded(), opts),
+                None,
+            )
         } else {
             let deadline = Instant::now() + CANDIDATE_WAIT;
-            loop {
+            let pins = loop {
                 {
                     let session = self.guide_session();
                     if !lookup.is_current(&session) {
@@ -385,17 +390,25 @@ impl AppState {
                     return Found::Missing;
                 }
                 std::thread::sleep(remaining.min(Duration::from_millis(25)));
-            }
+            };
+            (
+                find_counterpart(target, &pins, CategoryRegistry::embedded(), opts),
+                Some(pins),
+            )
         };
-        let registry = CategoryRegistry::embedded();
-        let counterpart = find_counterpart(target, &pins, registry, MatchOptions::default());
         let Some(counterpart) = counterpart else {
             return Found::Missing;
         };
         if !lookup.is_current(&self.guide_session()) {
             return Found::Missing;
         }
-        let guide = if source == GuideSource::HoyoLab {
+        let guide = if let Some(pins) = inline_pins {
+            let Some(pin) = pins.iter().find(|pin| pin.id == counterpart.id) else {
+                return Found::Missing;
+            };
+            self.guide_fetcher
+                .load_inline_override(&pin.id, &pin.description, &pin.image_url)
+        } else {
             if !PinGuideFetcher::is_fetchable_id(&counterpart.id) {
                 return Found::Missing;
             }
@@ -409,12 +422,6 @@ impl AppState {
                 self.guide_fetcher
                     .fetch_sync(&counterpart.id, target.map_id, None)
             }
-        } else {
-            let Some(pin) = pins.iter().find(|pin| pin.id == counterpart.id) else {
-                return Found::Missing;
-            };
-            self.guide_fetcher
-                .load_inline_override(&pin.id, &pin.description, &pin.image_url)
         };
         if guide.ok && (!guide.description.is_empty() || guide.image_bytes.is_some()) {
             Found::Guide(guide)
@@ -423,9 +430,9 @@ impl AppState {
         }
     }
 
-    fn hoyolab_guide_points(&self, map_id: i32) -> Option<Arc<Vec<NavPin>>> {
-        if let Some(pins) = self.guide_session().hoyo_pts.get(&map_id).cloned() {
-            return Some(pins);
+    fn hoyolab_guide_points(&self, map_id: i32) -> Option<Arc<Vec<HoyolabPointLite>>> {
+        if let Some(points) = self.guide_session().hoyo_pts.get(&map_id).cloned() {
+            return Some(points);
         }
         let points =
             load_cached_hoyolab_points(&self.paths.cache_dir, i64::from(map_id)).or_else(|| {
@@ -449,17 +456,11 @@ impl AppState {
         if points.is_empty() {
             return None;
         }
-        let pins = Arc::new(
-            points
-                .iter()
-                .map(|p| hoyolab_point_to_pin(p, map_id))
-                .collect(),
-        );
         Some(
             self.guide_session()
                 .hoyo_pts
                 .entry(map_id)
-                .or_insert(pins)
+                .or_insert_with(|| Arc::new(points))
                 .clone(),
         )
     }

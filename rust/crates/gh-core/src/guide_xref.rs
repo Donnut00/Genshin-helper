@@ -140,6 +140,23 @@ pub fn find_counterpart(
     })
 }
 
+/// Match against raw points from `target.map_id` without materializing distant pins.
+pub fn find_hoyolab_counterpart(
+    target: &NavPin,
+    points: &[HoyolabPointLite],
+    reg: &CategoryRegistry,
+    opts: MatchOptions,
+) -> Option<Counterpart> {
+    // Leave rounding room at the boundary; the original hypot still decides eligibility.
+    let bound = opts.max_dist.next_up();
+    let nearby: Vec<_> = points
+        .iter()
+        .filter(|p| (target.lng - p.x_pos).abs() <= bound && (target.lat - p.y_pos).abs() <= bound)
+        .map(|p| hoyolab_point_to_pin(p, target.map_id))
+        .collect();
+    find_counterpart(target, &nearby, reg, opts)
+}
+
 pub fn hoyolab_point_to_pin(p: &HoyolabPointLite, map_id: i32) -> NavPin {
     NavPin {
         id: p.id.to_string(),
@@ -578,6 +595,75 @@ mod tests {
     }
 
     #[test]
+    fn guide_xref_hoyolab_prefilter_matches_full_conversion() {
+        let reg = CategoryRegistry::embedded();
+        let mut points = seeded_hoyolab_points(2048);
+        let template = points[0].clone();
+        points.extend(
+            [
+                (3, 12.0, 9.0),
+                (20, 12.0, 9.0),
+                (4, 12.0_f64.next_up(), 9.0),
+                (5, f64::NAN, 1.0),
+                (6, f64::INFINITY, 0.0),
+                (7, f64::MAX, f64::MAX),
+                (8, f64::from_bits(1), -0.0),
+            ]
+            .into_iter()
+            .map(|(id, x_pos, y_pos)| HoyolabPointLite {
+                id,
+                x_pos,
+                y_pos,
+                ..template.clone()
+            }),
+        );
+        for map_id in [2, 34] {
+            let target = NavPin {
+                id: "100000".into(),
+                map_id,
+                category: "Common Chest".into(),
+                label_id: Some(17),
+                ..Default::default()
+            };
+            let full: Vec<_> = points
+                .iter()
+                .map(|p| hoyolab_point_to_pin(p, map_id))
+                .collect();
+            for target in std::iter::once(target)
+                .chain(full.iter().step_by(29).cloned())
+                .chain(full.iter().rev().take(7).cloned())
+            {
+                for max_dist in [0.0, 2.0, 15.0, f64::INFINITY, f64::NAN, -1.0] {
+                    let opts = MatchOptions {
+                        max_dist,
+                        ..MatchOptions::default()
+                    };
+                    let bits = |hit: Counterpart| (hit.id, hit.dist.to_bits(), hit.ambiguous);
+                    assert_eq!(
+                        find_hoyolab_counterpart(&target, &points, reg, opts).map(bits),
+                        find_counterpart(&target, &full, reg, opts).map(bits),
+                        "id={} radius={max_dist}",
+                        target.id,
+                    );
+                }
+            }
+        }
+        // Force an inclusive-radius tie, with the winning ID later in the input.
+        let tied = &points[2048..2050];
+        let target = NavPin {
+            map_id: 2,
+            category: "Common Chest".into(),
+            ..mint("kongying:0", 0.0)
+        };
+        let opts = MatchOptions::default();
+        let full: Vec<_> = tied.iter().map(|p| hoyolab_point_to_pin(p, 2)).collect();
+        let hit = find_hoyolab_counterpart(&target, tied, reg, opts).unwrap();
+        assert_eq!(hit.id, "20");
+        assert!(hit.ambiguous);
+        assert_eq!(Some(hit), find_counterpart(&target, &full, reg, opts));
+    }
+
+    #[test]
     #[ignore = "release benchmark; run with --ignored --nocapture --test-threads=1"]
     fn bench_guide_xref_hoyolab() {
         use std::{hint::black_box, time::Instant};
@@ -600,33 +686,51 @@ mod tests {
             let scan = |pins: &[NavPin]| {
                 find_counterpart(black_box(&target), black_box(pins), registry, opts)
             };
+            let raw =
+                || find_hoyolab_counterpart(black_box(&target), black_box(&points), registry, opts);
             let pins = convert();
             assert_eq!(scan(&pins).unwrap().id, "100000");
+            assert_eq!(scan(&pins), raw());
             for _ in 0..5 {
                 black_box(scan(&convert()));
                 black_box(scan(&pins));
+                black_box(raw());
             }
-            let mut conversion = [0; 31];
-            let mut cold = [0; 31];
-            let mut warm = [0; 31];
+            // Pair old and new on the same inputs, rotating order to reduce timing drift.
+            let mut cases = [
+                ("old convert", [0; 31]),
+                ("old cold", [0; 31]),
+                ("old warm", [0; 31]),
+                ("new raw", [0; 31]),
+            ];
             for i in 0..31 {
-                let start = Instant::now();
-                let new_pins = convert();
-                conversion[i] = start.elapsed().as_nanos();
-                black_box(scan(&new_pins));
-                drop(new_pins);
-
-                let start = Instant::now();
-                let new_pins = convert();
-                black_box(scan(&new_pins));
-                cold[i] = start.elapsed().as_nanos();
-                drop(new_pins);
-
-                let start = Instant::now();
-                black_box(scan(&pins));
-                warm[i] = start.elapsed().as_nanos();
+                for offset in 0..cases.len() {
+                    let case = (i + offset) % cases.len();
+                    let start = Instant::now();
+                    let elapsed = match case {
+                        0 | 1 => {
+                            let new_pins = convert();
+                            let converted = start.elapsed();
+                            black_box(scan(&new_pins));
+                            if case == 0 {
+                                converted
+                            } else {
+                                start.elapsed()
+                            }
+                        }
+                        2 => {
+                            black_box(scan(&pins));
+                            start.elapsed()
+                        }
+                        _ => {
+                            black_box(raw());
+                            start.elapsed()
+                        }
+                    };
+                    cases[case].1[i] = elapsed.as_nanos();
+                }
             }
-            for (label, mut samples) in [("convert", conversion), ("cold", cold), ("warm", warm)] {
+            for (label, mut samples) in cases {
                 samples.sort_unstable();
                 println!(
                     "hoyolab {n:>6} {label:>7}: median={} ns min={} ns",
