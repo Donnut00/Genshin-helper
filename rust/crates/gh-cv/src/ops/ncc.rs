@@ -442,9 +442,50 @@ pub fn match_template_f32(
 
     // Fast spatial branch for small templates / output windows
     if out_cells <= 256 || (out_cells * kh * kw) <= 250_000 {
+        const LANES: usize = 4;
+        let img_rows = if matches!(mode, TemplateMatchMode::CcoeffNormed)
+            && tpl.is_standard_layout()
+            && ow >= LANES
+        {
+            img.as_slice()
+        } else {
+            None
+        };
         let mut out = Array2::<f32>::zeros((oh, ow));
         for oy in 0..oh {
-            for ox in 0..ow {
+            let mut ox = 0;
+            if let Some(img_rows) = img_rows {
+                while ox + LANES <= ow {
+                    // Each lane is a separate output with its original ky/kx reduction order.
+                    let mut sum_i = [0.0f64; LANES];
+                    let mut sum_i2 = [0.0f64; LANES];
+                    let mut dot = [0.0f64; LANES];
+                    for (ky, trow) in t_vec.chunks_exact(kw).enumerate() {
+                        let start = (oy + ky) * iw + ox;
+                        let irow = &img_rows[start..start + kw + LANES - 1];
+                        for (pixels, &tv) in irow.windows(LANES).zip(trow) {
+                            for lane in 0..LANES {
+                                let iv = pixels[lane] as f64 - mean_shift;
+                                sum_i[lane] += iv;
+                                sum_i2[lane] += iv * iv;
+                                dot[lane] += iv * tv;
+                            }
+                        }
+                    }
+                    for lane in 0..LANES {
+                        let var_i = (sum_i2[lane] - (sum_i[lane] * sum_i[lane]) / n_tpl).max(0.0);
+                        let denom = (var_i * t_sq_sum).sqrt();
+                        let val = if denom <= 1e-12 || var_i <= 1e-12 * n_tpl {
+                            0.0
+                        } else {
+                            (dot[lane] / denom).clamp(-1.0, 1.0)
+                        };
+                        out[[oy, ox + lane]] = if val.is_finite() { val as f32 } else { 0.0 };
+                    }
+                    ox += LANES;
+                }
+            }
+            for ox in ox..ow {
                 let mut sum_i = 0.0f64;
                 let mut sum_i2 = 0.0f64;
                 let mut dot = 0.0f64;
@@ -1489,13 +1530,14 @@ mod tests {
             for i in 0..2 {
                 measure(i, 8);
             }
-            let mut samples = [[0; 11]; 2];
-            for s in 0..11 {
+            let mut samples = [[0; 2]; 11];
+            for (s, sample) in samples.iter_mut().enumerate() {
                 for i in [s % 2, 1 - s % 2] {
-                    samples[i][s] = measure(i, 16);
+                    sample[i] = measure(i, 16);
                 }
             }
-            for (name, mut times) in ["reference", "production"].into_iter().zip(samples) {
+            for (i, name) in ["reference", "production"].into_iter().enumerate() {
+                let mut times = samples.map(|sample| sample[i]);
                 times.sort_unstable();
                 println!(
                     "CV2 {roi}x{roi}/{tpl}x{tpl} {name}: median={} min={} p95={} ns/call",
