@@ -19,8 +19,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_MENU, VK_PACKET, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
-    MSLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
     WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
@@ -161,13 +161,82 @@ impl From<&BindingEntry> for BindingSnapshot {
     }
 }
 
+#[derive(Default)]
+struct HookBindings {
+    bindings: Vec<BindingSnapshot>,
+    keyboard_vks: [u64; 4],
+}
+
+impl HookBindings {
+    fn new(bindings: Vec<BindingSnapshot>) -> Self {
+        let mut keyboard_vks = [0; 4];
+        for binding in &bindings {
+            if let Some(vk) = binding.vk
+                && binding.enabled
+                && binding.use_ll_kb
+                && vk < 256
+            {
+                keyboard_vks[vk as usize / 64] |= 1_u64 << (vk % 64);
+            }
+        }
+        Self {
+            bindings,
+            keyboard_vks,
+        }
+    }
+
+    fn has_keyboard_vk(&self, vk: u32) -> bool {
+        if vk < 256 {
+            self.keyboard_vks[vk as usize / 64] & (1_u64 << (vk % 64)) != 0
+        } else {
+            // Win32 VKs fit in the bitmap; never alias an out-of-range value.
+            self.bindings
+                .iter()
+                .any(|b| b.enabled && b.use_ll_kb && b.vk == Some(vk))
+        }
+    }
+}
+
 struct SharedHookState {
-    bindings: RwLock<Vec<BindingSnapshot>>,
+    bindings: RwLock<Arc<HookBindings>>,
     should_suppress: RwLock<Option<ShouldSuppressFn>>,
     callback_tx: Mutex<Option<Sender<HotkeyCallback>>>,
 }
 
 impl SharedHookState {
+    fn binding_snapshot(&self) -> Option<Arc<HookBindings>> {
+        self.bindings.read().ok().map(|g| Arc::clone(&g))
+    }
+
+    fn evaluate_keyboard_hook(
+        &self,
+        suppressed_vks: &mut HashSet<u32>,
+        vk: u32,
+        is_down: bool,
+        is_up: bool,
+        read_modifiers: impl FnOnce() -> (bool, bool, bool),
+        suppress_fn: Option<&ShouldSuppressFn>,
+    ) -> KbDecision {
+        if let Some(decision) = evaluate_kb_transition(suppressed_vks, vk, is_down, is_up) {
+            return decision;
+        }
+        if let Some(snapshot) = self.binding_snapshot()
+            && snapshot.has_keyboard_vk(vk)
+        {
+            return evaluate_kb_trigger(
+                &snapshot.bindings,
+                suppressed_vks,
+                vk,
+                read_modifiers(),
+                suppress_fn,
+            );
+        }
+        KbDecision {
+            action: KbHookAction::PassToNextHook,
+            callbacks: Vec::new(),
+        }
+    }
+
     fn dispatch_callback(&self, cb: HotkeyCallback) {
         if let Ok(guard) = self.callback_tx.lock()
             && let Some(tx) = guard.as_ref()
@@ -237,72 +306,77 @@ pub fn evaluate_kb_event(
     shift_pressed: bool,
     should_suppress_fn: Option<&ShouldSuppressFn>,
 ) -> KbDecision {
-    if vk == u32::from(VK_PACKET.0) || is_modifier_vk(vk) {
-        return KbDecision {
-            action: KbHookAction::PassToNextHook,
-            callbacks: Vec::new(),
-        };
-    }
+    evaluate_kb_transition(suppressed_vks, vk, is_down, is_up).unwrap_or_else(|| {
+        evaluate_kb_trigger(
+            bindings,
+            suppressed_vks,
+            vk,
+            (alt_pressed, ctrl_pressed, shift_pressed),
+            should_suppress_fn,
+        )
+    })
+}
 
-    if is_down {
-        if suppressed_vks.contains(&vk) {
-            return KbDecision {
-                action: KbHookAction::SuppressTrigger,
-                callbacks: Vec::new(),
-            };
+/// Resolve releases, repeats and non-trigger VKs without looking at bindings or modifiers.
+fn evaluate_kb_transition(
+    suppressed_vks: &mut HashSet<u32>,
+    vk: u32,
+    is_down: bool,
+    is_up: bool,
+) -> Option<KbDecision> {
+    let action = if vk == u32::from(VK_PACKET.0) || is_modifier_vk(vk) {
+        KbHookAction::PassToNextHook
+    } else if is_down {
+        if !suppressed_vks.contains(&vk) {
+            return None;
         }
-
-        let mut callbacks = Vec::new();
-        let mut suppress_this = false;
-
-        for b in bindings {
-            if !b.enabled || !b.use_ll_kb || b.vk != Some(vk) {
-                continue;
-            }
-            if b.has_alt != alt_pressed || b.has_ctrl != ctrl_pressed || b.has_shift != shift_pressed
-            {
-                continue;
-            }
-            callbacks.push(Arc::clone(&b.callback));
-            if b.suppress {
-                let allowed = match should_suppress_fn {
-                    Some(f) => {
-                        let name = b.name.clone();
-                        catch_unwind(AssertUnwindSafe(|| f(&name))).unwrap_or(false)
-                    }
-                    None => true,
-                };
-                if allowed {
-                    suppress_this = true;
-                }
-            }
-        }
-
-        if suppress_this {
-            suppressed_vks.insert(vk);
-            return KbDecision {
-                action: KbHookAction::SuppressTrigger,
-                callbacks,
-            };
-        }
-
-        return KbDecision {
-            action: KbHookAction::PassToNextHook,
-            callbacks,
-        };
-    }
-
-    if is_up && suppressed_vks.remove(&vk) {
-        return KbDecision {
-            action: KbHookAction::SuppressTrigger,
-            callbacks: Vec::new(),
-        };
-    }
-
-    KbDecision {
-        action: KbHookAction::PassToNextHook,
+        KbHookAction::SuppressTrigger
+    } else if is_up && suppressed_vks.remove(&vk) {
+        KbHookAction::SuppressTrigger
+    } else {
+        KbHookAction::PassToNextHook
+    };
+    Some(KbDecision {
+        action,
         callbacks: Vec::new(),
+    })
+}
+
+fn evaluate_kb_trigger(
+    bindings: &[BindingSnapshot],
+    suppressed_vks: &mut HashSet<u32>,
+    vk: u32,
+    (alt_pressed, ctrl_pressed, shift_pressed): (bool, bool, bool),
+    should_suppress_fn: Option<&ShouldSuppressFn>,
+) -> KbDecision {
+    let mut callbacks = Vec::new();
+    let mut suppress_this = false;
+
+    for b in bindings {
+        if !b.enabled || !b.use_ll_kb || b.vk != Some(vk) {
+            continue;
+        }
+        if b.has_alt != alt_pressed || b.has_ctrl != ctrl_pressed || b.has_shift != shift_pressed {
+            continue;
+        }
+        callbacks.push(Arc::clone(&b.callback));
+        if b.suppress {
+            let allowed = match should_suppress_fn {
+                Some(f) => catch_unwind(AssertUnwindSafe(|| f(&b.name))).unwrap_or(false),
+                None => true,
+            };
+            if allowed {
+                suppress_this = true;
+            }
+        }
     }
+    let action = if suppress_this {
+        suppressed_vks.insert(vk);
+        KbHookAction::SuppressTrigger
+    } else {
+        KbHookAction::PassToNextHook
+    };
+    KbDecision { action, callbacks }
 }
 
 fn is_vk_down(vk: i32) -> bool {
@@ -314,7 +388,11 @@ thread_local! {
     static HOOK_SUPPRESSED_VKS: std::cell::RefCell<HashSet<u32>> = std::cell::RefCell::new(HashSet::new());
 }
 
-unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
+unsafe extern "system" fn ll_keyboard_proc(
+    n_code: i32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
     let hhook_raw = kb_hhook_slot().load(Ordering::Acquire);
     let hhook = if hhook_raw == 0 {
         None
@@ -329,22 +407,12 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-        let alt_pressed =
-            (kb.flags.0 & LLKHF_ALTDOWN.0 != 0) || is_vk_down(i32::from(VK_MENU.0));
-        let ctrl_pressed = is_vk_down(i32::from(VK_CONTROL.0));
-        let shift_pressed = is_vk_down(i32::from(VK_SHIFT.0));
-
         let state_opt = kb_state_slot()
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(Arc::clone));
 
         if let Some(state) = state_opt {
-            let bindings = state
-                .bindings
-                .read()
-                .map(|g| g.clone())
-                .unwrap_or_default();
             let suppress_fn = state
                 .should_suppress
                 .read()
@@ -352,16 +420,18 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
                 .and_then(|g| g.as_ref().map(Arc::clone));
 
             let decision = HOOK_SUPPRESSED_VKS.with(|cell| {
-                let mut suppressed = cell.borrow_mut();
-                evaluate_kb_event(
-                    &bindings,
-                    &mut suppressed,
+                state.evaluate_keyboard_hook(
+                    &mut cell.borrow_mut(),
                     kb.vkCode,
                     is_down,
                     is_up,
-                    alt_pressed,
-                    ctrl_pressed,
-                    shift_pressed,
+                    || {
+                        let alt =
+                            (kb.flags.0 & LLKHF_ALTDOWN.0 != 0) || is_vk_down(i32::from(VK_MENU.0));
+                        let ctrl = is_vk_down(i32::from(VK_CONTROL.0));
+                        let shift = is_vk_down(i32::from(VK_SHIFT.0));
+                        (alt, ctrl, shift)
+                    },
                     suppress_fn.as_ref(),
                 )
             });
@@ -416,20 +486,17 @@ unsafe extern "system" fn ll_mouse_proc(n_code: i32, w_param: WPARAM, l_param: L
             let ctrl_pressed = is_vk_down(i32::from(VK_CONTROL.0));
             let shift_pressed = is_vk_down(i32::from(VK_SHIFT.0));
 
-            let bindings = state
-                .bindings
-                .read()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            for b in &bindings {
-                if b.enabled
-                    && b.is_mouse
-                    && b.mouse_btn.as_deref() == Some(clicked_btn)
-                    && b.has_alt == alt_pressed
-                    && b.has_ctrl == ctrl_pressed
-                    && b.has_shift == shift_pressed
-                {
-                    state.dispatch_callback(Arc::clone(&b.callback));
+            if let Some(snapshot) = state.binding_snapshot() {
+                for b in &snapshot.bindings {
+                    if b.enabled
+                        && b.is_mouse
+                        && b.mouse_btn.as_deref() == Some(clicked_btn)
+                        && b.has_alt == alt_pressed
+                        && b.has_ctrl == ctrl_pressed
+                        && b.has_shift == shift_pressed
+                    {
+                        state.dispatch_callback(Arc::clone(&b.callback));
+                    }
                 }
             }
         }
@@ -446,10 +513,7 @@ struct HookThreadRuntime {
     join_handle: JoinHandle<()>,
 }
 
-fn start_hook_thread(
-    is_keyboard: bool,
-    shared: Arc<SharedHookState>,
-) -> Option<HookThreadRuntime> {
+fn start_hook_thread(is_keyboard: bool, shared: Arc<SharedHookState>) -> Option<HookThreadRuntime> {
     if is_keyboard {
         if let Ok(mut slot) = kb_state_slot().write() {
             *slot = Some(Arc::clone(&shared));
@@ -528,9 +592,15 @@ fn start_hook_thread(
             // Clear the slot only if it still holds this hook (a newer hook may already own it).
             if is_keyboard {
                 HOOK_SUPPRESSED_VKS.with(|c| c.borrow_mut().clear());
-                let _ = kb_hhook_slot().compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
+                let _ =
+                    kb_hhook_slot().compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
             } else {
-                let _ = mouse_hhook_slot().compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
+                let _ = mouse_hhook_slot().compare_exchange(
+                    raw,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
             }
         })
         .ok()?;
@@ -623,7 +693,7 @@ impl UnifiedHotkeyManager {
     ) -> Self {
         Self {
             shared: Arc::new(SharedHookState {
-                bindings: RwLock::new(Vec::new()),
+                bindings: RwLock::new(Arc::new(HookBindings::default())),
                 should_suppress: RwLock::new(should_suppress),
                 callback_tx: Mutex::new(None),
             }),
@@ -657,9 +727,16 @@ impl UnifiedHotkeyManager {
             .iter()
             .filter_map(|name| inner.bindings.get(name).map(BindingSnapshot::from))
             .collect();
-        if let Ok(mut g) = self.shared.bindings.write() {
-            *g = snaps;
-        }
+        // Publish the bindings and their bitmap together. Build and retire snapshots
+        // outside the write guard so a hook reader sees only a short Arc swap.
+        let snapshot = Arc::new(HookBindings::new(snaps));
+        let previous = self
+            .shared
+            .bindings
+            .write()
+            .ok()
+            .map(|mut g| std::mem::replace(&mut *g, snapshot));
+        drop(previous);
     }
 
     fn ensure_callback_worker_locked(&self, inner: &mut InnerManager) {
@@ -685,9 +762,10 @@ impl UnifiedHotkeyManager {
     fn sync_kb_hook_state_locked(&self, inner: &mut InnerManager) -> Option<HookThreadRuntime> {
         let running = self.is_running.load(Ordering::Acquire);
         let need_kb = running
-            && inner.bindings.values().any(|b| {
-                b.enabled && !b.parsed.is_mouse && b.use_ll_kb && b.vk.is_some()
-            });
+            && inner
+                .bindings
+                .values()
+                .any(|b| b.enabled && !b.parsed.is_mouse && b.use_ll_kb && b.vk.is_some());
         if need_kb && inner.kb_hook.is_none() && self.install_os_hooks {
             self.ensure_callback_worker_locked(inner);
             inner.kb_hook = start_hook_thread(true, Arc::clone(&self.shared));
@@ -1088,11 +1166,7 @@ mod tests {
         modifiers: impl FnOnce() -> (bool, bool, bool),
         gate: Option<&ShouldSuppressFn>,
     ) -> KbDecision {
-        let (alt, ctrl, shift) = modifiers();
-        let bindings = state.bindings.read().map(|g| g.clone()).unwrap_or_default();
-        evaluate_kb_event(
-            &bindings, suppressed, vk, down, !down, alt, ctrl, shift, gate,
-        )
+        state.evaluate_keyboard_hook(suppressed, vk, down, !down, modifiers, gate)
     }
 
     fn old_test_hook(
@@ -1128,7 +1202,7 @@ mod tests {
 
     fn test_state(bindings: Vec<BindingSnapshot>) -> SharedHookState {
         SharedHookState {
-            bindings: RwLock::new(bindings),
+            bindings: RwLock::new(Arc::new(HookBindings::new(bindings))),
             should_suppress: RwLock::new(None),
             callback_tx: Mutex::new(None),
         }
@@ -1202,6 +1276,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn keyboard_hook_samples_modifiers_only_for_fresh_bound_keydowns() {
+        let vk = 0x4b;
+        let state = test_state(vec![test_binding(0, vk, 1)]);
+        let mut held = HashSet::new();
+        let mut reads = 0;
+        for (vk, down) in [
+            (0x4c, true),
+            (vk, false),
+            (u32::from(VK_PACKET.0), true),
+            (vk, true),
+            (vk, true),
+            (vk, false),
+        ] {
+            eval_test_hook(
+                &state,
+                &mut held,
+                vk,
+                down,
+                || {
+                    reads += 1;
+                    (true, false, false)
+                },
+                None,
+            );
+        }
+        assert_eq!(reads, 1);
+        assert!(held.is_empty());
     }
 
     #[test]
@@ -1547,9 +1651,8 @@ mod tests {
 
         // Dispatch the callback on gh-hotkey-dispatch, wait until it is executing, then invoke
         // stop() on another thread so stop() reaches worker.join() before releasing the callback.
-        let snap_cb = mgr.shared.bindings.read().expect("bindings")[0]
-            .callback
-            .clone();
+        let snap_cb =
+            Arc::clone(&mgr.shared.binding_snapshot().expect("bindings").bindings[0].callback);
         mgr.shared.dispatch_callback(snap_cb);
         while !entered.load(Ordering::Acquire) {
             std::thread::yield_now();
@@ -1560,7 +1663,9 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(20));
         proceed.store(true, Ordering::Release);
-        stopper.join().expect("stop() must not deadlock with re-entrant callback");
+        stopper
+            .join()
+            .expect("stop() must not deadlock with re-entrant callback");
         assert!(!mgr.is_kb_hook_active());
     }
 }
