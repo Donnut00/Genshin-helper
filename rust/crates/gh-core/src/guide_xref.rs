@@ -539,6 +539,104 @@ mod tests {
         }
     }
 
+    fn seeded_hoyolab_points(n: usize) -> Vec<HoyolabPointLite> {
+        let mut seed = 0xC0FFEE_u64;
+        let mut coord = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            f64::from((seed >> 32) as u32 % 16_000) - 8_000.0
+        };
+        let names: Vec<_> = (0..298)
+            .map(|i| format!("Synthetic category {i}"))
+            .collect();
+        (0..n as i64)
+            .map(|i| {
+                let (x_pos, y_pos) = match i {
+                    0 => (1.0, 0.0),
+                    1 => (2.0, 0.0),
+                    // Include local decoys so the scan exercises category resolution.
+                    _ if i % 1000 == 0 => (3.0, (i % 7) as f64),
+                    _ => (coord(), coord()),
+                };
+                let (label_id, label_name) = if i < 2 {
+                    (17, "Common Chest".to_owned())
+                } else {
+                    let category = i % 298;
+                    (100_000 + category, names[category as usize].clone())
+                };
+                HoyolabPointLite {
+                    id: 100_000 + i,
+                    label_id,
+                    x_pos,
+                    y_pos,
+                    group_id: None,
+                    floor_id: (i % 10 == 9).then_some(4),
+                    label_name,
+                    is_puzzle_chest: false,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "release benchmark; run with --ignored --nocapture --test-threads=1"]
+    fn bench_guide_xref_hoyolab() {
+        use std::{hint::black_box, time::Instant};
+
+        let registry = CategoryRegistry::embedded();
+        let target = NavPin {
+            map_id: 2,
+            category: "Common Chest".into(),
+            ..mint("kongying:0", 0.0)
+        };
+        let opts = MatchOptions::default();
+        for n in [6_000, 20_000, 50_000, 100_000] {
+            let points = seeded_hoyolab_points(n);
+            let convert = || {
+                black_box(&points)
+                    .iter()
+                    .map(|p| hoyolab_point_to_pin(p, target.map_id))
+                    .collect::<Vec<_>>()
+            };
+            let scan = |pins: &[NavPin]| {
+                find_counterpart(black_box(&target), black_box(pins), registry, opts)
+            };
+            let pins = convert();
+            assert_eq!(scan(&pins).unwrap().id, "100000");
+            for _ in 0..5 {
+                black_box(scan(&convert()));
+                black_box(scan(&pins));
+            }
+            let mut conversion = [0; 31];
+            let mut cold = [0; 31];
+            let mut warm = [0; 31];
+            for i in 0..31 {
+                let start = Instant::now();
+                let new_pins = convert();
+                conversion[i] = start.elapsed().as_nanos();
+                black_box(scan(&new_pins));
+                drop(new_pins);
+
+                let start = Instant::now();
+                let new_pins = convert();
+                black_box(scan(&new_pins));
+                cold[i] = start.elapsed().as_nanos();
+                drop(new_pins);
+
+                let start = Instant::now();
+                black_box(scan(&pins));
+                warm[i] = start.elapsed().as_nanos();
+            }
+            for (label, mut samples) in [("convert", conversion), ("cold", cold), ("warm", warm)] {
+                samples.sort_unstable();
+                println!(
+                    "hoyolab {n:>6} {label:>7}: median={} ns min={} ns",
+                    samples[samples.len() / 2],
+                    samples[0],
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore = "synthetic timing guard; run with --profile cv-bench"]
     fn guide_xref_timing_budget() {

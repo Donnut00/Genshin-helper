@@ -527,6 +527,88 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
+    #[ignore = "release benchmark; run with --ignored --nocapture --test-threads=1"]
+    fn bench_guide_candidates_payload() {
+        use std::hint::black_box;
+
+        let root = std::env::temp_dir().join(format!("gh_guide_bench_{}", std::process::id()));
+        let state = make_test_state_with_guide_fetcher(
+            &root,
+            PinGuideFetcher::with_config(PinGuideConfig::default()),
+        );
+        let target = NavPin {
+            id: "100".into(),
+            map_id: 2,
+            lat: 100.0,
+            lng: 200.0,
+            category: "Mint".into(),
+            ..Default::default()
+        };
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(vec![target.clone()], true, None);
+            nav.compute_guidance(100.0, 200.5, None, 2, None, false, "TRACKING", "");
+        }
+        let pins: Vec<_> = (0..12)
+            .map(|i| {
+                json!({
+                    "id": format!("kongying:{i}"), "map_id": 2, "lat": 100.0, "lng": 201.0 + f64::from(i),
+                    "category": "Mint", "description": "<p>Guide text with a little markup</p>",
+                    "image_url": "https://example.invalid/guide.png"
+                })
+            })
+            .collect();
+        let body = serde_json::to_vec(&json!({
+            "provider_id":"kongying", "target_id":"100", "map_id":2, "pins":pins
+        }))
+        .unwrap();
+        let registry = CategoryRegistry::embedded();
+        let store = || {
+            let payload = serde_json::from_slice(black_box(&body)).unwrap();
+            state.store_guide_candidates(&payload)
+        };
+        let lookup = || {
+            let pins = state
+                .guide_session()
+                .candidates(&target, GuideSource::Kongying)
+                .unwrap();
+            find_counterpart(&target, &pins, registry, MatchOptions::default())
+        };
+        assert_eq!(store()["stored"], 12);
+        assert_eq!(lookup().unwrap().id, "kongying:0");
+        for _ in 0..32 {
+            black_box(store());
+            black_box(lookup());
+        }
+        let cases: [(&str, &dyn Fn()); 2] = [
+            ("parse/store", &|| drop(black_box(store()))),
+            ("cached lookup", &|| drop(black_box(lookup()))),
+        ];
+        for (label, op) in cases {
+            let mut samples = [0; 31];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..128 {
+                    op();
+                }
+                *sample = start.elapsed().as_nanos() / 128;
+            }
+            samples.sort_unstable();
+            println!(
+                "guide_candidates 12 {label}: median={} ns min={} ns",
+                samples[samples.len() / 2],
+                samples[0],
+            );
+        }
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn guide_source_worker_uses_disk_points_and_reuses_the_matched_guide() {
         let root = std::env::temp_dir().join(format!("gh_guide_worker_{}", std::process::id()));
         let requests = Arc::new(AtomicUsize::new(0));
