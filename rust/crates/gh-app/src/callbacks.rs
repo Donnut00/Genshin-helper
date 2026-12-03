@@ -659,7 +659,7 @@ impl ServerCallbacks for AppServerCallbacks {
 
         match action {
             NavAction::Guide => {
-                let opened = self.state.nav_hud.toggle_guide();
+                let opened = self.state.toggle_guide();
                 let (cur, sum) = {
                     let mut nav = self
                         .state
@@ -2284,7 +2284,7 @@ mod tests {
                 "tab_id": "as_tab", "provider_id": "appsample", "tab_visible": true,
                 "tab_focused": true, "user_initiated": true, "map_id": 2,
                 "pins": [
-                    {"id": "appsample:107156", "name": "Common Chest", "lat": 100.0, "lng": 200.3,
+                    {"id": "appsample:107156", "name": "Common Chest", "category": "Common Chest", "lat": 100.0, "lng": 200.3,
                      "map_id": 2, "image_url": "", "description": "",
                      "type_code": "o17", "community_guide": true},
                     {"id": "appsample:55", "name": "Plant", "lat": 100.0, "lng": 260.0,
@@ -2329,7 +2329,7 @@ mod tests {
                 "tab_id": "as_tab", "provider_id": "appsample", "tab_visible": true,
                 "tab_focused": true, "user_initiated": false, "map_id": 2,
                 "pins": [
-                    {"id": "appsample:107156", "name": "Common Chest", "lat": 100.0, "lng": 200.3,
+                    {"id": "appsample:107156", "name": "Common Chest", "category": "Common Chest", "lat": 100.0, "lng": 200.3,
                      "map_id": 2, "image_url": "", "description": "",
                      "type_code": "o17", "community_guide": true}
                 ]
@@ -2343,6 +2343,48 @@ mod tests {
         state.handle_nav_guide_next_hotkey();
         wait_until("wrap to first", Box::new(|| target_pin(&state).image_url == SHOT1));
         assert_eq!(json_urls.lock().unwrap().len(), 1);
+
+        let (code, stored) = post(
+            "/guide_candidates",
+            json!({
+                "provider_id":"kongying", "target_id":"appsample:107156", "map_id":2,
+                "pins":[{"id":"kongying:1", "lat":100.0, "lng":200.3,
+                         "category":"Common Chest", "description":"Foreign hint"}]
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(stored["stored"], 1);
+        state.handle_nav_guide_source_hotkey();
+        wait_until(
+            "Kongying guide",
+            Box::new(|| {
+                state
+                    .nav_hud
+                    .flash_text()
+                    .is_some_and(|text| text.starts_with("Guide source: Kongying"))
+            }),
+        );
+        // Toggle out of normal/zoomed mode through the extension/LAN callback.
+        for _ in 0..2 {
+            if cb.on_nav_command(&json!({"action":"guide"})).unwrap()["guide_open"] == false {
+                break;
+            }
+        }
+        assert!(!state.nav_hud.is_guide_open());
+        state.handle_nav_guide_next_hotkey();
+        wait_until(
+            "native second suggestion after callback close",
+            Box::new(|| target_pin(&state).image_url == SHOT2),
+        );
+        state.handle_nav_guide_source_hotkey();
+        assert_eq!(
+            state.nav_hud.flash_text(),
+            Some(t(
+                "hud.flash.guide_source_pending",
+                &[("source", "Kongying")]
+            ))
+        );
 
         state.server.set_callbacks(None);
         state.server.stop().await;

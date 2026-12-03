@@ -492,6 +492,14 @@ impl AppConfig {
             }
         }
         cfg.hotkey_profile_version = CURRENT_HOTKEY_PROFILE_VERSION;
+        let explicit_guide_source = map
+            .get("hotkey_nav_guide_source")
+            .and_then(Value::as_str)
+            .is_some_and(|raw| !normalize_hotkey(raw).is_empty());
+        if !explicit_guide_source && cfg.hotkey_in_use(DEFAULT_HOTKEY_NAV_GUIDE_SOURCE) {
+            // Never take a key the user already bound; leave the new action unbound.
+            cfg.hotkey_nav_guide_source.clear();
+        }
 
         cfg.hotkey_suppress_conflicts = parse_bool_or(
             map.get("hotkey_suppress_conflicts"),
@@ -555,6 +563,28 @@ impl AppConfig {
         cfg
     }
 
+    /// True when another action is already bound to `key` (used for new-action defaults).
+    fn hotkey_in_use(&self, key: &str) -> bool {
+        [
+            &self.hotkey_sync,
+            &self.hotkey_debug,
+            &self.hotkey_switch,
+            &self.hotkey_nav_mark,
+            &self.hotkey_nav_undo,
+            &self.hotkey_nav_guide,
+            &self.hotkey_nav_guide_next,
+            &self.hotkey_nav_next,
+            &self.hotkey_nav_prev,
+            &self.hotkey_nav_reset,
+            &self.hotkey_nav_layout,
+            &self.hotkey_nav_toggle,
+            &self.hotkey_nav_unlock,
+            &self.hotkey_radar_toggle,
+        ]
+        .into_iter()
+        .any(|bound| normalize_hotkey(bound) == key)
+    }
+
     /// Normalizes, clamps, and validates fields identically to `src/config.py`.
     pub fn normalize(&mut self) {
         let primary = normalize_hotkey(&self.hotkey);
@@ -576,10 +606,16 @@ impl AppConfig {
         self.hotkey_nav_guide = non_empty_or(&self.hotkey_nav_guide, DEFAULT_HOTKEY_NAV_GUIDE);
         self.hotkey_nav_guide_next =
             non_empty_or(&self.hotkey_nav_guide_next, DEFAULT_HOTKEY_NAV_GUIDE_NEXT);
-        self.hotkey_nav_guide_source = non_empty_or(
-            &self.hotkey_nav_guide_source,
-            DEFAULT_HOTKEY_NAV_GUIDE_SOURCE,
-        );
+        self.hotkey_nav_guide_source = if self.hotkey_nav_guide_source.is_empty()
+            && self.hotkey_in_use(DEFAULT_HOTKEY_NAV_GUIDE_SOURCE)
+        {
+            String::new()
+        } else {
+            non_empty_or(
+                &self.hotkey_nav_guide_source,
+                DEFAULT_HOTKEY_NAV_GUIDE_SOURCE,
+            )
+        };
         self.hotkey_nav_next = non_empty_or(&self.hotkey_nav_next, DEFAULT_HOTKEY_NAV_NEXT);
         self.hotkey_nav_prev = non_empty_or(&self.hotkey_nav_prev, DEFAULT_HOTKEY_NAV_PREV);
         self.hotkey_nav_reset = non_empty_or(&self.hotkey_nav_reset, DEFAULT_HOTKEY_NAV_RESET);
@@ -1126,6 +1162,27 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn guide_review_legacy_profile_keeps_alt_k_without_a_duplicate() {
+        let cfg =
+            AppConfig::from_json_str(r#"{"hotkey_nav_mark":" ALT+K ","hotkey_profile_version":2}"#)
+                .unwrap();
+        assert_eq!(normalize_hotkey(&cfg.hotkey_nav_mark), "alt+k");
+        assert!(cfg.hotkey_nav_guide_source.is_empty());
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            AppConfig::from_json_str(&saved)
+                .unwrap()
+                .hotkey_nav_guide_source
+                .is_empty()
+        );
+        let explicit = AppConfig::from_json_str(
+            r#"{"hotkey_nav_mark":"alt+k","hotkey_profile_version":2,"hotkey_nav_guide_source":"alt+i"}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit.hotkey_nav_guide_source, "alt+i");
     }
 
     #[test]

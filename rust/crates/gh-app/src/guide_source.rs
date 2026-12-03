@@ -21,7 +21,8 @@ use crate::state::AppState;
 
 const CANDIDATE_TTL: Duration = Duration::from_secs(120);
 const NEGATIVE_TTL: Duration = Duration::from_secs(60);
-const CANDIDATE_WAIT: Duration = Duration::from_millis(1500);
+// Longer than the extension's throttled re-push (up to 1.5 s); the wait is on a worker thread.
+const CANDIDATE_WAIT: Duration = Duration::from_secs(3);
 
 struct Candidates {
     target_id: String,
@@ -39,6 +40,8 @@ pub struct GuideSourceState {
     candidates: HashMap<GuideSource, Candidates>,
     hoyo_pts: HashMap<i32, Arc<Vec<HoyolabPointLite>>>,
     generation: u64,
+    // Running lookup workers: (target, source) -> generation of the newest press.
+    in_flight: HashMap<(String, GuideSource), u64>,
 }
 
 impl GuideSourceState {
@@ -49,6 +52,30 @@ impl GuideSourceState {
         self.foreign = Default::default();
         self.candidates
             .retain(|_, entry| keep_candidates_for == Some(entry.target_id.as_str()));
+    }
+
+    /// Returns true when the caller must spawn a worker; otherwise the running worker
+    /// for the same (target, source) adopts this press's generation.
+    fn begin_lookup(&mut self, lookup: &Lookup) -> bool {
+        self.in_flight
+            .insert((lookup.target.id.clone(), lookup.source), lookup.generation)
+            .is_none()
+    }
+
+    /// Returns true when the worker is done; false when a newer press arrived meanwhile
+    /// and `lookup` now carries its generation, so the lookup must run again.
+    fn finish_lookup(&mut self, lookup: &mut Lookup) -> bool {
+        let key = (lookup.target.id.clone(), lookup.source);
+        match self.in_flight.get(&key) {
+            Some(&newest) if newest != lookup.generation => {
+                lookup.generation = newest;
+                false
+            }
+            _ => {
+                self.in_flight.remove(&key);
+                true
+            }
+        }
     }
 
     fn availability(&self, native: GuideSource, now: Instant) -> AvailMap {
@@ -92,7 +119,10 @@ impl Lookup {
 
 enum Found {
     Guide(PinGuide),
+    /// Definitive miss: negative-cached.
     Missing,
+    /// Candidates never arrived in time: not cached, so the next press asks again.
+    TimedOut,
     Offline,
 }
 
@@ -115,6 +145,15 @@ impl AppState {
                 .candidates
                 .retain(|_, entry| Some(entry.target_id.as_str()) == target);
         }
+    }
+
+    /// Single close point for the guide card: any close also ends the guide-source session.
+    pub(crate) fn toggle_guide(&self) -> bool {
+        let opened = self.nav_hud.toggle_guide();
+        if !opened {
+            self.clear_guide_source();
+        }
+        opened
     }
 
     pub(crate) fn clear_guide_source(&self) {
@@ -282,14 +321,13 @@ impl AppState {
                 );
                 let request =
                     source != GuideSource::HoyoLab && session.candidates(&target, source).is_none();
-                Some((
-                    Lookup {
-                        target,
-                        source,
-                        generation: session.generation,
-                    },
-                    request,
-                ))
+                let lookup = Lookup {
+                    target,
+                    source,
+                    generation: session.generation,
+                };
+                let spawn = session.begin_lookup(&lookup);
+                Some((lookup, request, spawn))
             }
             FlashIntent::NoneAvailable { tried } | FlashIntent::NoGuide { source: tried } => {
                 self.flash_missing_guide(tried);
@@ -298,15 +336,23 @@ impl AppState {
         };
         drop(session);
         drop(nav);
-        if let Some((lookup, request)) = lookup {
+        if let Some((lookup, request, spawn)) = lookup {
             if request {
                 self.broadcast_active_target();
             }
+            if !spawn {
+                return;
+            }
             let weak = Arc::downgrade(self);
             std::thread::spawn(move || {
-                if let Some(state) = weak.upgrade() {
+                let Some(state) = weak.upgrade() else { return };
+                let mut lookup = lookup;
+                loop {
                     let result = state.lookup_guide(&lookup);
-                    state.resolve_guide(lookup, result);
+                    if state.guide_session().finish_lookup(&mut lookup) {
+                        state.resolve_guide(lookup, result);
+                        return;
+                    }
                 }
             });
         }
@@ -387,7 +433,7 @@ impl AppState {
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Found::Missing;
+                    return Found::TimedOut;
                 }
                 std::thread::sleep(remaining.min(Duration::from_millis(25)));
             };
@@ -510,6 +556,7 @@ impl AppState {
                 session.misses[lookup.source as usize] = Some(Instant::now());
                 self.flash_missing_guide(lookup.source);
             }
+            Found::TimedOut => self.flash_missing_guide(lookup.source),
             Found::Offline => self.nav_flash(
                 "hud.flash.guide_source_offline",
                 HudPalette::Warning,
@@ -607,6 +654,118 @@ mod tests {
         state.audio.close();
         state.capturer.close();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn session_with_pending_lookup(state: &Arc<AppState>, source: GuideSource) -> Lookup {
+        let target = NavPin {
+            id: "kongying:9".into(),
+            category: "Cache test chest".into(),
+            map_id: 2,
+            lat: 100.0,
+            lng: 200.0,
+            ..Default::default()
+        };
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(vec![target.clone()], true, None);
+            nav.compute_guidance(100.0, 200.5, None, 2, None, false, "TRACKING", "");
+        }
+        state.nav_hud.set_guide_open(true, None);
+        let mut session = state.guide_session();
+        session.generation = 5;
+        session.cycle = Some((
+            target.id.clone(),
+            CycleState {
+                native: GuideSource::Kongying,
+                current: source,
+            },
+        ));
+        Lookup {
+            target,
+            source,
+            generation: 5,
+        }
+    }
+
+    fn close_test_state(state: &Arc<AppState>, root: &std::path::Path) {
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn guide_review_candidate_timeout_is_not_negative_cached_but_a_real_miss_is() {
+        let root = std::env::temp_dir().join(format!("gh_guide_timeout_{}", std::process::id()));
+        let state = make_test_state_with_guide_fetcher(
+            &root,
+            PinGuideFetcher::new_offline(Arc::new(|| "en".to_owned())),
+        );
+        let lookup = session_with_pending_lookup(&state, GuideSource::AppSample);
+        state.resolve_guide(lookup.clone(), Found::TimedOut);
+        assert!(state.guide_session().misses[GuideSource::AppSample as usize].is_none());
+        // The press falls back to the native guide, so a later press asks again.
+        let lookup = session_with_pending_lookup(&state, GuideSource::AppSample);
+        state.resolve_guide(lookup, Found::Missing);
+        assert!(state.guide_session().misses[GuideSource::AppSample as usize].is_some());
+        close_test_state(&state, &root);
+    }
+
+    #[test]
+    fn guide_review_real_miss_expires_after_sixty_seconds() {
+        let mut session = GuideSourceState::default();
+        let missed_at = Instant::now();
+        session.misses[GuideSource::AppSample as usize] = Some(missed_at);
+        let at = |secs| {
+            session.availability(GuideSource::Kongying, missed_at + Duration::from_secs(secs))
+        };
+        assert_eq!(at(59)[GuideSource::AppSample as usize], Avail::No);
+        assert_eq!(at(60)[GuideSource::AppSample as usize], Avail::Unknown);
+    }
+
+    #[test]
+    fn guide_review_stale_generation_result_is_dropped() {
+        let root = std::env::temp_dir().join(format!("gh_guide_stale_{}", std::process::id()));
+        let state = make_test_state_with_guide_fetcher(
+            &root,
+            PinGuideFetcher::new_offline(Arc::new(|| "en".to_owned())),
+        );
+        let lookup = session_with_pending_lookup(&state, GuideSource::AppSample);
+        state.guide_session().generation += 1; // The user moved on after the worker started.
+        state.resolve_guide(lookup, Found::Missing);
+        assert!(state.guide_session().misses[GuideSource::AppSample as usize].is_none());
+        close_test_state(&state, &root);
+    }
+
+    #[test]
+    fn guide_review_same_lookup_is_not_spawned_twice_and_adopts_the_newest_press() {
+        let mut session = GuideSourceState::default();
+        let key = ("kongying:9".to_owned(), GuideSource::AppSample);
+        let mut lookup = Lookup {
+            target: NavPin {
+                id: key.0.clone(),
+                ..Default::default()
+            },
+            source: key.1,
+            generation: 1,
+        };
+        assert!(session.begin_lookup(&lookup));
+        let mut newer = lookup.clone();
+        newer.generation = 2;
+        assert!(
+            !session.begin_lookup(&newer),
+            "a worker already runs for this key"
+        );
+        // The running worker re-checks before resolving and picks up the newest press.
+        assert!(!session.finish_lookup(&mut lookup));
+        assert_eq!(lookup.generation, 2);
+        assert!(session.finish_lookup(&mut lookup));
+        assert!(
+            session.begin_lookup(&newer),
+            "finished lookups can run again"
+        );
     }
 
     #[test]

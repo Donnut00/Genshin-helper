@@ -442,7 +442,16 @@ async function main() {
       const defaultKey = display.textContent;
       const viewport = document.querySelector('.tab-viewport');
       const root = document.body.getBoundingClientRect();
-      const layoutOk = root.width === 520 && root.height === 580 && viewport.scrollHeight <= viewport.clientHeight;
+      const page = document.documentElement;
+      const panel = document.getElementById('tab-panel-settings');
+      const scrolling = [panel, ...panel.querySelectorAll('*')].filter((el) =>
+        !el.matches('.sr-only') && el.scrollHeight > el.clientHeight + 1 && getComputedStyle(el).overflowY !== 'visible')
+        .map((el) => el.id || el.className);
+      // The popup must stay 520x580 with no page-level scroll and no clipped hotkeys sheet.
+      const layoutOk = root.width === 520 && root.height === 580 &&
+        page.scrollWidth <= page.clientWidth && page.scrollHeight <= page.clientHeight &&
+        viewport.scrollHeight <= viewport.clientHeight && !panel.hidden &&
+        panel.scrollWidth <= panel.clientWidth && scrolling.length === 0;
       const save = document.getElementById('btn-save-hotkeys');
       box.click();
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', code: 'KeyJ', altKey: true, bubbles: true }));
@@ -450,6 +459,9 @@ async function main() {
       await new Promise((resolve) => setTimeout(resolve, 50));
       const saved = window.__popupRequests.find((req) => req.path === '/set_hotkeys');
       return { title, defaultKey, layoutOk, viewport: [viewport.scrollHeight, viewport.clientHeight],
+        scrolling,
+        page: [page.scrollWidth, page.scrollHeight, page.clientWidth, page.clientHeight],
+        panel: [panel.scrollWidth, panel.scrollHeight, panel.clientWidth, panel.clientHeight],
         savedKey: saved?.body.hotkey_nav_guide_source, display: display.textContent,
         buttonIconIntact: Boolean(save.querySelector('svg + .btn-label, .pill-disc + .btn-label')) };
     })()`);

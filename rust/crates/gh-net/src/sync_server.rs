@@ -3130,7 +3130,7 @@ async fn handle_guide_candidates(State(inner): State<Arc<SyncInner>>, body: Byte
         .expect("callbacks lock poisoned")
         .clone();
     let Some(callback) = callback else {
-        return ignored("target_mismatch");
+        return ignored("unavailable");
     };
     match tokio::task::spawn_blocking(move || callback.on_guide_candidates(&Value::Object(req)))
         .await
@@ -4723,6 +4723,17 @@ mod tests {
                 assert_eq!(response.status(), 200);
             }
         }
+        // No callbacks registered: a valid request must not claim a target mismatch.
+        let no_callbacks: Value = cli
+            .post(&candidates_url)
+            .json(&json!({"provider_id": "kongying", "pins": []}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(no_callbacks["ignored"], "unavailable");
         for count in 0..=24 {
             let response = cli
                 .post(&candidates_url)

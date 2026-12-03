@@ -1621,6 +1621,7 @@ impl AppState {
         let (target_opt, is_locked, snap_dist_m, floor_mismatch) = {
             let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
             let tgt = nav.current_target().cloned();
+            // Side effect: drops the guide-source session when the target changed.
             self.sync_guide_source_target(tgt.as_ref().map(|pin| pin.id.as_str()));
             let locked_id = nav.locked_target_pin().map(|p| p.id.as_str());
             let is_locked = tgt
@@ -2498,10 +2499,7 @@ impl AppState {
         if !self.engine_active.load(Ordering::Acquire) {
             return;
         }
-        let opened = self.nav_hud.toggle_guide();
-        if !opened {
-            self.clear_guide_source();
-        }
+        let opened = self.toggle_guide();
         if opened {
             let cur = self
                 .nav_controller
@@ -2537,15 +2535,8 @@ impl AppState {
         }
         self.sync_guide_source_target(Some(&pin.id));
         let native_selected = self.native_guide_selected(&pin.id);
-        let is_appsample = gh_core::guide_xref::GuideSource::of_pin_id(&pin.id)
-            == Some(gh_core::guide_xref::GuideSource::AppSample);
-        if !native_selected || !is_appsample || !self.guide_fetcher.has_community_source(&pin.id) {
-            let key = if native_selected && is_appsample {
-                "hud.flash.guide_no_suggestions"
-            } else {
-                "hud.flash.guide_single"
-            };
-            self.nav_flash(key, HudPalette::Info, 2.2, &[]);
+        if !native_selected {
+            self.nav_flash("hud.flash.guide_single", HudPalette::Info, 2.2, &[]);
             return;
         }
         let state_weak = Arc::downgrade(self);
@@ -4581,6 +4572,41 @@ mod tests {
         "moves focus between the real game and browser windows; the focus change is the feedback \
          (toast only when no browser is found), and running it would move the tester's windows",
     )];
+
+    #[test]
+    fn guide_review_alt_n_on_native_hoyolab_uses_legacy_flash() {
+        let root =
+            std::env::temp_dir().join(format!("gh_guide_legacy_alt_n_{}", std::process::id()));
+        let fetcher = PinGuideFetcher::new_offline(Arc::new(|| "en".to_owned()));
+        let state = make_test_state_with_guide_fetcher(&root, fetcher);
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(
+                vec![NavPin {
+                    id: "101".into(),
+                    map_id: 2,
+                    lat: 100.0,
+                    lng: 200.0,
+                    ..Default::default()
+                }],
+                true,
+                None,
+            );
+            nav.compute_guidance(100.0, 200.5, None, 2, None, false, "TRACKING", "");
+        }
+        dispatch_hotkey_action(&state, "nav_guide_next");
+        assert!(state.nav_hud.is_guide_open());
+        assert_eq!(
+            state.nav_hud.flash_text(),
+            Some(t("hud.flash.guide_no_suggestions", &[]))
+        );
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn guide_source_dispatch_flashes_when_no_target() {
