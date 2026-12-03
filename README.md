@@ -56,6 +56,12 @@
 
 ---
 
+## What's new in 5.8.8
+
+- New optional setting `"open_maps_on_start": true` in `%APPDATA%\GenshinHelper\config.json`: when Genshin Helper starts, the browser extension opens the HoYoLAB, AppSample and Kongying maps in background tabs.
+- Only maps that are not already open are opened, and only once per app start.
+- Off by default.
+
 ## What's new in 5.8.7
 
 - **Alt+K switches the guide source.** While you follow a pin, Alt+K flips the Alt+H guide description between the interactive maps: HoYoLAB, AppSample and Kongying.
