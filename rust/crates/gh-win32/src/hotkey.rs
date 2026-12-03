@@ -999,6 +999,287 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    // Original evaluator, kept unchanged apart from its name and visibility.
+    #[allow(clippy::too_many_arguments)]
+    fn old_evaluate_kb_event(
+        bindings: &[BindingSnapshot],
+        suppressed_vks: &mut HashSet<u32>,
+        vk: u32,
+        is_down: bool,
+        is_up: bool,
+        alt_pressed: bool,
+        ctrl_pressed: bool,
+        shift_pressed: bool,
+        should_suppress_fn: Option<&ShouldSuppressFn>,
+    ) -> KbDecision {
+        if vk == u32::from(VK_PACKET.0) || is_modifier_vk(vk) {
+            return KbDecision {
+                action: KbHookAction::PassToNextHook,
+                callbacks: Vec::new(),
+            };
+        }
+
+        if is_down {
+            if suppressed_vks.contains(&vk) {
+                return KbDecision {
+                    action: KbHookAction::SuppressTrigger,
+                    callbacks: Vec::new(),
+                };
+            }
+
+            let mut callbacks = Vec::new();
+            let mut suppress_this = false;
+
+            for b in bindings {
+                if !b.enabled || !b.use_ll_kb || b.vk != Some(vk) {
+                    continue;
+                }
+                if b.has_alt != alt_pressed
+                    || b.has_ctrl != ctrl_pressed
+                    || b.has_shift != shift_pressed
+                {
+                    continue;
+                }
+                callbacks.push(Arc::clone(&b.callback));
+                if b.suppress {
+                    let allowed = match should_suppress_fn {
+                        Some(f) => {
+                            let name = b.name.clone();
+                            catch_unwind(AssertUnwindSafe(|| f(&name))).unwrap_or(false)
+                        }
+                        None => true,
+                    };
+                    if allowed {
+                        suppress_this = true;
+                    }
+                }
+            }
+            if suppress_this {
+                suppressed_vks.insert(vk);
+                return KbDecision {
+                    action: KbHookAction::SuppressTrigger,
+                    callbacks,
+                };
+            }
+            return KbDecision {
+                action: KbHookAction::PassToNextHook,
+                callbacks,
+            };
+        }
+
+        if is_up && suppressed_vks.remove(&vk) {
+            return KbDecision {
+                action: KbHookAction::SuppressTrigger,
+                callbacks: Vec::new(),
+            };
+        }
+
+        KbDecision {
+            action: KbHookAction::PassToNextHook,
+            callbacks: Vec::new(),
+        }
+    }
+
+    fn eval_test_hook(
+        state: &SharedHookState,
+        suppressed: &mut HashSet<u32>,
+        vk: u32,
+        down: bool,
+        modifiers: impl FnOnce() -> (bool, bool, bool),
+        gate: Option<&ShouldSuppressFn>,
+    ) -> KbDecision {
+        let (alt, ctrl, shift) = modifiers();
+        let bindings = state.bindings.read().map(|g| g.clone()).unwrap_or_default();
+        evaluate_kb_event(
+            &bindings, suppressed, vk, down, !down, alt, ctrl, shift, gate,
+        )
+    }
+
+    fn old_test_hook(
+        bindings: &RwLock<Vec<BindingSnapshot>>,
+        suppressed: &mut HashSet<u32>,
+        vk: u32,
+        down: bool,
+        modifiers: impl FnOnce() -> (bool, bool, bool),
+        gate: Option<&ShouldSuppressFn>,
+    ) -> KbDecision {
+        let (alt, ctrl, shift) = modifiers();
+        let bindings = bindings.read().map(|g| g.clone()).unwrap_or_default();
+        old_evaluate_kb_event(
+            &bindings, suppressed, vk, down, !down, alt, ctrl, shift, gate,
+        )
+    }
+
+    fn test_binding(id: usize, vk: u32, mods: u32) -> BindingSnapshot {
+        BindingSnapshot {
+            name: format!("action_{id}"),
+            callback: Arc::new(|| {}),
+            is_mouse: false,
+            mouse_btn: None,
+            has_alt: mods & 1 != 0,
+            has_ctrl: mods & 2 != 0,
+            has_shift: mods & 4 != 0,
+            vk: Some(vk),
+            use_ll_kb: true,
+            suppress: true,
+            enabled: true,
+        }
+    }
+
+    fn test_state(bindings: Vec<BindingSnapshot>) -> SharedHookState {
+        SharedHookState {
+            bindings: RwLock::new(bindings),
+            should_suppress: RwLock::new(None),
+            callback_tx: Mutex::new(None),
+        }
+    }
+
+    fn xorshift(seed: &mut u32) -> u32 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 17;
+        *seed ^= *seed << 5;
+        *seed
+    }
+
+    #[test]
+    fn keyboard_hook_matches_original_for_every_vk_and_modifier_state() {
+        let gate_on: ShouldSuppressFn = Arc::new(|name| name != "action_0");
+        let gate_off: ShouldSuppressFn = Arc::new(|_| false);
+        let mut seed = 0x5733_9d6f;
+        let mut bindings = vec![
+            test_binding(0, 0x4b, 1),
+            test_binding(1, 0x4b, 1),
+            test_binding(2, 0xff, 7),
+            test_binding(3, 0, 0),
+            test_binding(4, u32::from(VK_PACKET.0), 0),
+            test_binding(5, u32::from(VK_SHIFT.0), 0),
+        ];
+        for id in 6..54 {
+            let bits = xorshift(&mut seed);
+            let mut binding = test_binding(id, bits & 255, (bits >> 8) & 7);
+            binding.enabled = bits & (1 << 11) != 0;
+            binding.use_ll_kb = bits & (1 << 12) != 0;
+            binding.suppress = bits & (1 << 13) != 0;
+            bindings.push(binding);
+        }
+        let state = test_state(bindings.clone());
+        let old_bindings = RwLock::new(bindings);
+        for vk in 0..=255 {
+            for down in [false, true] {
+                for mods in 0..8 {
+                    for held in [false, true] {
+                        for gate in [None, Some(&gate_on), Some(&gate_off)] {
+                            let modifiers = || (mods & 1 != 0, mods & 2 != 0, mods & 4 != 0);
+                            let mut old_set = HashSet::from([256]);
+                            if held {
+                                old_set.insert(vk);
+                            }
+                            let mut new_set = old_set.clone();
+                            let old = old_test_hook(
+                                &old_bindings,
+                                &mut old_set,
+                                vk,
+                                down,
+                                modifiers,
+                                gate,
+                            );
+                            let new =
+                                eval_test_hook(&state, &mut new_set, vk, down, modifiers, gate);
+                            assert_eq!(
+                                new.action, old.action,
+                                "vk={vk} down={down} mods={mods} held={held}"
+                            );
+                            assert_eq!(new_set, old_set);
+                            assert_eq!(new.callbacks.len(), old.callbacks.len());
+                            assert!(
+                                new.callbacks
+                                    .iter()
+                                    .zip(&old.callbacks)
+                                    .all(|(a, b)| Arc::ptr_eq(a, b))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_hw1() {
+        use std::{hint::black_box, time::Instant};
+
+        const N: usize = 1_000_000;
+        let mut bindings: Vec<_> = (0..20)
+            .map(|i| test_binding(i, 0x41 + (i % 16) as u32, (i / 16) as u32))
+            .collect();
+        for binding in &mut bindings[16..] {
+            binding.is_mouse = true;
+            binding.mouse_btn = Some("middle".to_owned());
+            binding.use_ll_kb = false;
+            binding.vk = None;
+        }
+        let state = test_state(bindings.clone());
+        let old_bindings = RwLock::new(bindings);
+        let mut seed = 0x8123_d4bc;
+        let events: Vec<_> = (0..N / 2)
+            .flat_map(|i| {
+                let bits = xorshift(&mut seed);
+                // Paired down/up events; every twentieth pair has a bound VK.
+                let vk = if i % 20 == 0 { 0x41 } else { 0x51 } + (bits & 15);
+                let mods = if bits & 16 == 0 {
+                    (false, false, false)
+                } else {
+                    (true, false, false)
+                };
+                [(vk, true, mods), (vk, false, mods)]
+            })
+            .collect();
+        let gate: ShouldSuppressFn = Arc::new(|name| name != "action_0");
+        let run = |old: bool, events: &[(u32, bool, _)]| {
+            let mut suppressed = HashSet::new();
+            let start = Instant::now();
+            for &(vk, down, mods) in black_box(events) {
+                // Substitute deterministic modifier samples for the Win32 calls.
+                let modifiers = || black_box(mods);
+                let decision = if old {
+                    old_test_hook(
+                        &old_bindings,
+                        &mut suppressed,
+                        vk,
+                        down,
+                        modifiers,
+                        Some(&gate),
+                    )
+                } else {
+                    eval_test_hook(&state, &mut suppressed, vk, down, modifiers, Some(&gate))
+                };
+                black_box(decision);
+            }
+            start.elapsed().as_secs_f64() * 1e9 / events.len() as f64
+        };
+        run(true, &events[..20_000]);
+        run(false, &events[..20_000]);
+        let mut old_samples = Vec::new();
+        let mut current_samples = Vec::new();
+        for i in 0..5 {
+            if i % 2 == 0 {
+                old_samples.push(run(true, &events));
+                current_samples.push(run(false, &events));
+            } else {
+                current_samples.push(run(false, &events));
+                old_samples.push(run(true, &events));
+            }
+        }
+        for (label, samples) in [("old", &mut old_samples), ("current", &mut current_samples)] {
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "HW1 {label}: median {:.2}, min {:.2} ns/event; samples {samples:.2?}",
+                samples[2], samples[0]
+            );
+        }
+    }
+
     #[test]
     fn parse_hotkey_and_display_name_parity() {
         let p = parse_hotkey("Shift+Alt+K");
