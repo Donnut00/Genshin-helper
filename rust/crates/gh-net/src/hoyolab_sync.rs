@@ -1476,6 +1476,59 @@ mod tests {
         (addr, tx)
     }
 
+    // Test-only stand-in until migration hydration is implemented.
+    fn hydrate_english_dataset(
+        _: &HoyolabSyncClient,
+        _: &Path,
+        _: &HoyolabSyncConfig,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dataset_migration_hydrates_staging_from_mock_hoyolab() {
+        let (addr, shutdown) = spawn_mock_hoyolab(MockState {
+            map2_version: "v2_alpha".to_owned(),
+            map7_version: "v7_alpha".to_owned(),
+            include_map40: false,
+            corrupt_tile: false,
+            info_calls: Arc::new(AtomicUsize::new(0)),
+            last_rpc_header: Arc::new(std::sync::Mutex::new(None)),
+            rgba_mask_png: encode_rgba_png(32, 16, |_, _| 200),
+            luma_mask_png: encode_luma_png(32, 16, |_, _| 100),
+            tile_webp: encode_luma_webp(256, 256, 80),
+        })
+        .await;
+        let stage = StageGuard(make_temp_dir("lang_migration"));
+        let cfg = HoyolabSyncConfig {
+            base_api: format!("http://{addr}/api"),
+            tile_base: format!("http://{addr}/tiles"),
+            default_map_ids: vec![2, 7],
+            probe_id_range: [1, 10],
+            ..HoyolabSyncConfig::default()
+        };
+        hydrate_english_dataset(&HoyolabSyncClient::new(), stage.path(), &cfg).unwrap();
+        let _ = shutdown.send(());
+        assert!(verify_data_dir(stage.path(), &REQUIRED_ASSETS, false, "mock").ready);
+        assert!(read_manifest(stage.path()).is_none(), "core writes the manifest last");
+    }
+
+    #[test]
+    #[ignore = "network: downloads the full HoYoLAB map dataset into a temp dir"]
+    fn dataset_migration_live_hoyolab_hydration() {
+        if std::env::var_os("GH_LIVE_HOYOLAB").is_none() {
+            return;
+        }
+        let stage = StageGuard(make_temp_dir("live_lang_migration"));
+        hydrate_english_dataset(
+            &HoyolabSyncClient::new(),
+            stage.path(),
+            &HoyolabSyncConfig::default(),
+        )
+        .unwrap();
+        assert!(verify_data_dir(stage.path(), &REQUIRED_ASSETS, false, "live").ready);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn full_sync_and_ensure_data_ready_end_to_end() {
         let state = MockState {

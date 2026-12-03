@@ -617,6 +617,299 @@ mod tests {
         archive.write_file_atomic(path).expect("write npz");
     }
 
+    // Test-only stand-in until the background hook is implemented.
+    fn stage_english_dataset(
+        _: &Path,
+        _: bool,
+        _: impl Fn() -> SystemTime,
+        _: impl FnOnce(&Path) -> CoreResult<()>,
+    ) {
+    }
+
+    const COOLDOWN: &str = ".lang_migration_cooldown.json";
+
+    fn write_dataset(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("multimap_v4.json"),
+            r#"{"maps":{"2":{"waypoints":[{"id":1}],"point_groups":[{"id":1,"floors":[{"id":1,"overlay":{"url":"mask"}}]}]},"7":{}}}"#,
+        )
+        .unwrap();
+        write_sample_npz(&dir.join("terrain_n2_v4.npz"), "map_2_gray", vec![1]);
+        write_sample_npz(&dir.join("cave_masks_v4.npz"), "2_1_1", vec![1]);
+    }
+
+    fn dataset_manifest(dir: &Path, english: bool) {
+        let manifest = build_manifest(dir, &REQUIRED_ASSETS, &OPTIONAL_ASSETS, "test").unwrap();
+        let mut json = serde_json::to_value(manifest).unwrap();
+        if english {
+            json["lang"] = "en-us".into();
+        } else {
+            json.as_object_mut().unwrap().remove("lang");
+        }
+        atomic_io::write_json_atomic(&dir.join(MANIFEST_FILENAME), &json).unwrap();
+    }
+
+    fn dataset_snapshot(dir: &Path) -> BTreeMap<PathBuf, String> {
+        fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(root, &path, out);
+                } else {
+                    out.insert(
+                        path.strip_prefix(root).unwrap().to_owned(),
+                        compute_md5(&path).unwrap(),
+                    );
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        visit(dir, dir, &mut out);
+        out
+    }
+
+    fn start_with_cache(data: &Path) -> CoreResult<PathBuf> {
+        ensure_data_ready(
+            &EnsureDataOptions {
+                cache_dir: Some(data),
+                fallback_bundle_dir: Some(&data.with_file_name("empty_bundle")),
+                auto_sync: false,
+                ..EnsureDataOptions::with_defaults(&HoyolabSyncConfig::default())
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn dataset_migration_offline_or_disabled_returns_live_without_attempting() {
+        let base = StageDirGuard(make_temp_dir("offline"));
+        let live = base.path().join("data");
+        write_dataset(&live);
+        dataset_manifest(&live, false);
+        let before = dataset_snapshot(&live);
+        assert_eq!(start_with_cache(&live).unwrap(), live);
+        stage_english_dataset(&live, false, SystemTime::now, |_| panic!("disabled sync"));
+        assert_eq!(dataset_snapshot(&live), before);
+        assert!(!base.path().join(COOLDOWN).exists());
+        assert!(!base.path().join("data.pending").exists());
+    }
+
+    #[test]
+    fn dataset_migration_failure_cleans_stage_and_waits_six_hours() {
+        let base = StageDirGuard(make_temp_dir("cooldown"));
+        let live = base.path().join("data");
+        write_dataset(&live);
+        dataset_manifest(&live, false);
+        let calls = AtomicUsize::new(0);
+        let attempt = |secs| {
+            stage_english_dataset(
+                &live,
+                true,
+                || UNIX_EPOCH + std::time::Duration::from_secs(secs),
+                |stage| {
+                    assert_eq!(stage, base.path().join("data.pending.tmp"));
+                    write_dataset(stage);
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Err(CoreError::Sync("injected network failure".into()))
+                },
+            );
+        };
+        attempt(100);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(!base.path().join("data.pending").exists());
+        assert!(!base.path().join("data.pending.tmp").exists());
+        let marker: Value =
+            serde_json::from_slice(&std::fs::read(base.path().join(COOLDOWN)).unwrap()).unwrap();
+        assert_eq!(marker["failed_at"], 100);
+        assert!(marker["error"].as_str().unwrap().contains("injected network failure"));
+        attempt(100 + 6 * 3600 - 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        attempt(100 + 6 * 3600);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    macro_rules! dataset_cases {
+        ($case:ident; $($test:ident => $input:literal),+ $(,)?) => {$ (
+            #[test]
+            fn $test() { $case($input); }
+        )+};
+    }
+
+    dataset_cases!(reject_dataset_loss;
+        dataset_migration_rejects_lost_map => "map",
+        dataset_migration_rejects_lost_waypoints => "waypoints",
+        dataset_migration_rejects_lost_point_groups => "point_groups",
+        dataset_migration_rejects_lost_overlay => "overlay",
+        dataset_migration_rejects_lost_mask => "mask",
+    );
+
+    fn reject_dataset_loss(loss: &str) {
+        {
+            let base = StageDirGuard(make_temp_dir(loss));
+            let live = base.path().join("data");
+            write_dataset(&live);
+            dataset_manifest(&live, false);
+            let before = dataset_snapshot(&live);
+            stage_english_dataset(&live, true, SystemTime::now, |stage| {
+                assert!(!stage.join(MANIFEST_FILENAME).exists());
+                write_dataset(stage);
+                let mm = stage.join("multimap_v4.json");
+                let mut db: Value = serde_json::from_slice(&std::fs::read(&mm)?)?;
+                match loss {
+                    "map" => {
+                        db["maps"].as_object_mut().unwrap().remove("7");
+                    }
+                    "waypoints" | "point_groups" => db["maps"]["2"][loss] = serde_json::json!([]),
+                    "overlay" => {
+                        db["maps"]["2"]["point_groups"][0]["floors"][0]["overlay"] = Value::Null;
+                    }
+                    "mask" => write_sample_npz(&stage.join("cave_masks_v4.npz"), "7_1_1", vec![1]),
+                    _ => unreachable!(),
+                }
+                atomic_io::write_json_atomic(&mm, &db)
+            });
+            assert!(base.path().join(COOLDOWN).exists(), "{loss}");
+            assert!(!base.path().join("data.pending").exists(), "{loss}");
+            assert!(!base.path().join("data.pending.tmp").exists(), "{loss}");
+            assert_eq!(dataset_snapshot(&live), before, "{loss}");
+        }
+    }
+
+    #[test]
+    fn dataset_migration_stages_once_then_swaps_at_startup() {
+        let base = StageDirGuard(make_temp_dir("success"));
+        let live = base.path().join("data");
+        let pending = base.path().join("data.pending");
+        write_dataset(&live);
+        dataset_manifest(&live, false);
+        write_sample_npz(&live.join(OPTIONAL_ASSETS[0]), "anchors", vec![1]);
+        let before = dataset_snapshot(&live);
+        stage_english_dataset(&live, true, SystemTime::now, |stage| {
+            write_dataset(stage);
+            Ok(())
+        });
+        assert_eq!(dataset_snapshot(&live), before);
+        assert!(verify_data_dir(&pending, &REQUIRED_ASSETS, true, "test").ready);
+        assert!(pending.join(OPTIONAL_ASSETS[0]).is_file());
+        assert!(!base.path().join("data.pending.tmp").exists());
+        let staged = dataset_snapshot(&pending);
+        let forbid = |_: &Path| panic!("must not redownload pending or fresh data");
+        stage_english_dataset(&live, true, SystemTime::now, forbid);
+        assert_eq!(start_with_cache(&live).unwrap(), live);
+        assert_eq!(dataset_snapshot(&live), staged);
+        let manifest = std::fs::read_to_string(live.join(MANIFEST_FILENAME)).unwrap();
+        assert!(manifest.contains("en-us"));
+        assert!(!pending.exists());
+        assert!(!base.path().join("data.old").exists());
+        stage_english_dataset(&live, true, SystemTime::now, forbid);
+        assert!(!base.path().join(COOLDOWN).exists());
+    }
+
+    #[test]
+    fn dataset_migration_startup_swaps_verified_pending() {
+        let base = StageDirGuard(make_temp_dir("swap"));
+        let live = base.path().join("data");
+        let pending = base.path().join("data.pending");
+        write_dataset(&live);
+        dataset_manifest(&live, false);
+        write_dataset(&pending);
+        dataset_manifest(&pending, true);
+        let expected = dataset_snapshot(&pending);
+        assert_eq!(start_with_cache(&live).unwrap(), live);
+        assert_eq!(dataset_snapshot(&live), expected);
+        assert!(!pending.exists());
+        assert!(!base.path().join("data.old").exists());
+    }
+
+    dataset_cases!(discard_bad_pending;
+        dataset_migration_startup_discards_non_english_pending => "stale lang",
+        dataset_migration_startup_discards_corrupt_pending => "bad md5",
+        dataset_migration_startup_discards_pending_missing_md5 => "missing md5",
+    );
+
+    fn discard_bad_pending(fault: &str) {
+        {
+            let base = StageDirGuard(make_temp_dir("bad_pending"));
+            let live = base.path().join("data");
+            let pending = base.path().join("data.pending");
+            write_dataset(&live);
+            dataset_manifest(&live, false);
+            write_dataset(&pending);
+            dataset_manifest(&pending, fault != "stale lang");
+            if fault == "bad md5" {
+                std::fs::write(pending.join("multimap_v4.json"), r#"{"maps":{}}"#).unwrap();
+            } else if fault == "missing md5" {
+                let path = pending.join(MANIFEST_FILENAME);
+                let mut json: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                json["files"].as_object_mut().unwrap().remove("multimap_v4.json");
+                atomic_io::write_json_atomic(&path, &json).unwrap();
+            }
+            let before = dataset_snapshot(&live);
+            assert_eq!(start_with_cache(&live).unwrap(), live);
+            assert!(!pending.exists(), "{fault}");
+            assert_eq!(dataset_snapshot(&live), before);
+        }
+    }
+
+    dataset_cases!(recover_dataset;
+        dataset_migration_startup_restores_missing_live_cache => "missing",
+        dataset_migration_startup_restores_invalid_live_cache => "invalid",
+        dataset_migration_startup_keeps_valid_live_and_removes_old => "valid",
+    );
+
+    fn recover_dataset(live_state: &str) {
+        {
+            let base = StageDirGuard(make_temp_dir("recover"));
+            let live = base.path().join("data");
+            let old = base.path().join("data.old");
+            write_dataset(&old);
+            dataset_manifest(&old, false);
+            if live_state != "missing" {
+                std::fs::create_dir(&live).unwrap();
+            }
+            let before = if live_state == "valid" {
+                write_dataset(&live);
+                dataset_manifest(&live, true);
+                dataset_snapshot(&live)
+            } else {
+                dataset_snapshot(&old)
+            };
+            assert_eq!(start_with_cache(&live).unwrap(), live);
+            assert_eq!(dataset_snapshot(&live), before, "{live_state}");
+            assert!(!old.exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dataset_migration_startup_rolls_back_when_pending_rename_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = StageDirGuard(make_temp_dir("locked_pending"));
+        let live = base.path().join("data");
+        let pending = base.path().join("data.pending");
+        write_dataset(&live);
+        dataset_manifest(&live, false);
+        write_dataset(&pending);
+        dataset_manifest(&pending, true);
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE.
+        let held = File::options()
+            .read(true)
+            .share_mode(3)
+            .open(pending.join("multimap_v4.json"))
+            .unwrap();
+        assert!(std::fs::rename(&pending, base.path().join("probe")).is_err());
+        let before = dataset_snapshot(&live);
+        assert_eq!(start_with_cache(&live).unwrap(), live);
+        assert_eq!(dataset_snapshot(&live), before);
+        assert!(!base.path().join("data.old").exists());
+        drop(held);
+        assert_eq!(start_with_cache(&live).unwrap(), live);
+        assert!(!pending.exists());
+        assert_eq!(dataset_snapshot(&live), before);
+    }
+
     #[test]
     fn validate_asset_file_checks_json_and_npz() {
         let base = make_temp_dir("validate");
@@ -782,6 +1075,7 @@ mod tests {
 
         let manifest = read_manifest(&cache_dir).expect("manifest");
         assert_eq!(manifest.files.len(), 4);
+        assert_eq!(serde_json::to_value(&manifest).unwrap()["lang"], "en-us");
         assert!(manifest.files.contains_key("ui_anchors_v4.npz"));
 
         // Cache hit on second call does NOT re-invoke runner
