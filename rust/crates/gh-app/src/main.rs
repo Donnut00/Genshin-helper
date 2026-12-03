@@ -948,6 +948,16 @@ async fn main() {
                             }
                         }
                         st_map_up.handle_map_data_update_outcome(&outcome, false);
+                        gh_core::assets::stage_english_dataset(
+                            &paths_up.data_dir,
+                            !matches!(outcome, StartupUpdateOutcome::Disabled),
+                            std::time::SystemTime::now,
+                            |stage| {
+                                gh_net::hoyolab_sync::hydrate_english_dataset(
+                                    &runner, stage, &sync_up,
+                                )
+                            },
+                        );
                     }
                     Err(e) => {
                         tracing::debug!("[Startup] HoYoLAB version check skipped: {e}");

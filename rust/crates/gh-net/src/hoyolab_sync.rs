@@ -744,6 +744,16 @@ impl DatasetSyncRunner for HoyolabSyncClient {
     }
 }
 
+/// Hydrate the English dataset into a private staging directory. The caller verifies
+/// completeness against the live cache and writes the manifest before publishing it.
+pub fn hydrate_english_dataset(
+    runner: &HoyolabSyncClient,
+    staging_dir: &Path,
+    sync_cfg: &HoyolabSyncConfig,
+) -> CoreResult<()> {
+    runner.hydrate_into(staging_dir, sync_cfg)
+}
+
 pub fn load_legacy_floor_shorts(legacy_path: &Path) -> BTreeMap<(i32, i32), String> {
     let mut shorts = BTreeMap::new();
     if !legacy_path.is_file() {
@@ -1476,15 +1486,6 @@ mod tests {
         (addr, tx)
     }
 
-    // Test-only stand-in until migration hydration is implemented.
-    fn hydrate_english_dataset(
-        _: &HoyolabSyncClient,
-        _: &Path,
-        _: &HoyolabSyncConfig,
-    ) -> CoreResult<()> {
-        Ok(())
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dataset_migration_hydrates_staging_from_mock_hoyolab() {
         let (addr, shutdown) = spawn_mock_hoyolab(MockState {
@@ -1510,7 +1511,10 @@ mod tests {
         hydrate_english_dataset(&HoyolabSyncClient::new(), stage.path(), &cfg).unwrap();
         let _ = shutdown.send(());
         assert!(verify_data_dir(stage.path(), &REQUIRED_ASSETS, false, "mock").ready);
-        assert!(read_manifest(stage.path()).is_none(), "core writes the manifest last");
+        assert!(
+            read_manifest(stage.path()).is_none(),
+            "core writes the manifest last"
+        );
     }
 
     #[test]

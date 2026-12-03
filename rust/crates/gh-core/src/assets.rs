@@ -3,6 +3,8 @@
 
 use crate::atomic_io;
 use crate::config::HoyolabSyncConfig;
+use crate::multimap::load_multimap_db;
+use crate::npz::NpzArchive;
 use crate::paths::{self, AppPaths};
 use crate::traits::DatasetSyncRunner;
 use crate::{CoreError, CoreResult};
@@ -13,8 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
 pub const REQUIRED_ASSETS: [&str; 3] = [
@@ -26,6 +29,10 @@ pub const OPTIONAL_ASSETS: [&str; 1] = ["ui_anchors_v4.npz"];
 pub const MANIFEST_FILENAME: &str = "manifest.json";
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+const DATASET_LANG: &str = "en-us";
+const COOLDOWN: &str = ".lang_migration_cooldown.json";
+const COOLDOWN_SECS: u64 = 6 * 60 * 60;
+static MIGRATION: Mutex<()> = Mutex::new(());
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +76,8 @@ pub struct AssetManifest {
     pub schema_version: u32,
     pub generated_at: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
     pub files: BTreeMap<String, ManifestEntry>,
 }
 
@@ -256,6 +265,7 @@ pub fn build_manifest(
         schema_version: MANIFEST_SCHEMA_VERSION,
         generated_at: utc_now_iso8601(),
         source: source.to_owned(),
+        lang: Some(DATASET_LANG.to_owned()),
         files,
     })
 }
@@ -451,6 +461,217 @@ impl Drop for StageDirGuard {
     }
 }
 
+fn rename_dataset(from: &Path, to: &Path) -> CoreResult<()> {
+    atomic_io::replace_with_retry(
+        from,
+        to,
+        atomic_io::DEFAULT_REPLACE_RETRIES,
+        Duration::from_millis(100),
+    )
+}
+
+fn english_dataset_ready(dir: &Path) -> bool {
+    // Unlike the generic cache verifier, require a manifest MD5 for every required file.
+    read_manifest(dir).is_some_and(|manifest| {
+        manifest.lang.as_deref() == Some(DATASET_LANG)
+            && REQUIRED_ASSETS.iter().all(|name| {
+                manifest
+                    .files
+                    .get(*name)
+                    .is_some_and(|entry| !entry.md5.trim().is_empty())
+            })
+    }) && verify_data_dir(dir, &REQUIRED_ASSETS, true, "migration").ready
+}
+
+fn verify_no_dataset_loss(live: &Path, candidate: &Path) -> CoreResult<()> {
+    fn masked_maps(dir: &Path) -> CoreResult<BTreeSet<i32>> {
+        let masks = NpzArchive::read_file(&dir.join("cave_masks_v4.npz"))?;
+        // The sync runner names cave masks <map_id>_<group_id>_<floor_id>.
+        Ok(masks
+            .keys()
+            .filter_map(|key| key.split_once('_')?.0.parse().ok())
+            .collect())
+    }
+
+    let live_db = load_multimap_db(&live.join("multimap_v4.json"))?;
+    let candidate_db = load_multimap_db(&candidate.join("multimap_v4.json"))?;
+    if candidate_db.maps.is_empty() {
+        return Err(CoreError::InvalidData("migration has no maps".into()));
+    }
+    let live_masks = masked_maps(live)?;
+    let candidate_masks = masked_maps(candidate)?;
+    for (&id, map) in &live_db.maps {
+        let Some(next) = candidate_db.map(id) else {
+            return Err(CoreError::InvalidData(format!("migration lost map {id}")));
+        };
+        let lost = if !map.waypoints.is_empty() && next.waypoints.is_empty() {
+            "waypoints"
+        } else if !map.point_groups.is_empty() && next.point_groups.is_empty() {
+            "point groups"
+        } else if !live_db.floor_overlays_for_map(id).is_empty()
+            && candidate_db.floor_overlays_for_map(id).is_empty()
+        {
+            "floor overlays"
+        } else if live_masks.contains(&id) && !candidate_masks.contains(&id) {
+            "cave masks"
+        } else {
+            continue;
+        };
+        return Err(CoreError::InvalidData(format!(
+            "migration lost {lost} for map {id}"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+struct MigrationFailure {
+    failed_at: u64,
+    error: String,
+}
+
+/// Download a replacement beside the live cache. Only call from a background worker;
+/// `enabled` requires an actual successful startup version check and sync not disabled.
+pub fn stage_english_dataset(
+    live: &Path,
+    enabled: bool,
+    now: impl Fn() -> SystemTime,
+    hydrate: impl FnOnce(&Path) -> CoreResult<()>,
+) {
+    if !enabled {
+        return;
+    }
+    let _guard = MIGRATION.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = live.with_added_extension("pending");
+    if read_manifest(live).is_some_and(|m| m.lang.as_deref() == Some(DATASET_LANG))
+        || !verify_data_dir(live, &REQUIRED_ASSETS, true, "cache").ready
+        || english_dataset_ready(&pending)
+    {
+        return;
+    }
+    let unix_now = || {
+        now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    };
+    let marker = live.with_file_name(COOLDOWN);
+    if std::fs::read(&marker)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<MigrationFailure>(&bytes).ok())
+        .is_some_and(|failure| unix_now().saturating_sub(failure.failed_at) < COOLDOWN_SECS)
+    {
+        return;
+    }
+
+    let stage = StageDirGuard(live.with_added_extension("pending.tmp"));
+    let result: CoreResult<()> = (|| {
+        remove_path(stage.path())?;
+        std::fs::create_dir(stage.path())?;
+        for name in OPTIONAL_ASSETS {
+            let src = live.join(name);
+            if validate_asset_file(&src) {
+                std::fs::copy(src, stage.path().join(name))?;
+            }
+        }
+        hydrate(stage.path())?;
+        verify_no_dataset_loss(live, stage.path())?;
+        let manifest = build_manifest(
+            stage.path(),
+            &REQUIRED_ASSETS,
+            &OPTIONAL_ASSETS,
+            "sync_hoyolab_data",
+        )?;
+        write_manifest(stage.path(), &manifest)?;
+        if !english_dataset_ready(stage.path()) {
+            return Err(CoreError::InvalidData(
+                "staged English dataset failed verification".into(),
+            ));
+        }
+        remove_path(&pending)?;
+        rename_dataset(stage.path(), &pending)
+    })();
+    drop(stage);
+    if let Err(error) = result {
+        eprintln!("English dataset download failed; retaining the live cache: {error}");
+        let failure = MigrationFailure {
+            failed_at: unix_now(),
+            error: error.to_string(),
+        };
+        if let Err(error) = atomic_io::write_json_atomic(&marker, &failure) {
+            eprintln!("Could not save dataset migration cooldown: {error}");
+        }
+    } else {
+        let _ = remove_path(&marker);
+    }
+}
+
+fn discard_pending_dataset(pending: &Path) {
+    // If a Windows handle prevents deleting the whole tree, invalidate its manifest first
+    // so the abandoned candidate is never retried as a verified pending dataset.
+    let _ = remove_path(&pending.join(MANIFEST_FILENAME));
+    if let Err(error) = remove_path(pending) {
+        eprintln!("Could not remove rejected pending dataset: {error}");
+    }
+}
+
+fn apply_pending_dataset(live: &Path, required: &[&str]) {
+    let old = live.with_added_extension("old");
+    let pending = live.with_added_extension("pending");
+    let ready = |dir| verify_data_dir(dir, required, true, "cache").ready;
+    let restore_old = || -> CoreResult<()> {
+        remove_path(live)?;
+        rename_dataset(&old, live)
+    };
+    if old.exists() {
+        if ready(live) {
+            let _ = remove_path(&old);
+        } else if ready(&old)
+            && let Err(error) = restore_old()
+        {
+            eprintln!("Could not recover previous dataset: {error}");
+            return;
+        }
+    }
+    if !pending.exists() {
+        return;
+    }
+    if !english_dataset_ready(&pending) {
+        eprintln!("Discarding unverified pending dataset");
+        discard_pending_dataset(&pending);
+        return;
+    }
+
+    let mut saved_live = false;
+    let swap: CoreResult<()> = (|| {
+        remove_path(&old)?;
+        if live.exists() {
+            rename_dataset(live, &old)?;
+            saved_live = true;
+        }
+        rename_dataset(&pending, live)?;
+        if !english_dataset_ready(live) {
+            remove_path(live)?;
+            return Err(CoreError::InvalidData(
+                "swapped dataset failed verification".into(),
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(error) = swap {
+        eprintln!("Pending dataset swap failed: {error}");
+        if saved_live
+            && ready(&old)
+            && let Err(error) = restore_old()
+        {
+            eprintln!("Could not restore previous dataset after swap failure: {error}");
+        }
+        discard_pending_dataset(&pending);
+    } else {
+        let _ = remove_path(&old);
+    }
+}
+
 pub fn ensure_data_ready(
     opts: &EnsureDataOptions<'_>,
     sync_runner: Option<&dyn DatasetSyncRunner>,
@@ -460,6 +681,7 @@ pub fn ensure_data_ready(
         .map(PathBuf::from)
         .unwrap_or_else(get_user_data_cache_dir);
 
+    apply_pending_dataset(&target_cache, opts.required_assets);
     let cache_status = verify_data_dir(&target_cache, opts.required_assets, true, "cache");
     if cache_status.ready {
         return Ok(target_cache);
@@ -593,7 +815,7 @@ fn utc_now_iso8601() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::npz::{NpyArray, NpzArchive};
+    use crate::npz::NpyArray;
     use std::io::Write;
     use std::sync::atomic::AtomicUsize;
 
@@ -616,17 +838,6 @@ mod tests {
         archive.insert(key, NpyArray::from_i32(vec![len], vals).expect("arr"));
         archive.write_file_atomic(path).expect("write npz");
     }
-
-    // Test-only stand-in until the background hook is implemented.
-    fn stage_english_dataset(
-        _: &Path,
-        _: bool,
-        _: impl Fn() -> SystemTime,
-        _: impl FnOnce(&Path) -> CoreResult<()>,
-    ) {
-    }
-
-    const COOLDOWN: &str = ".lang_migration_cooldown.json";
 
     fn write_dataset(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
@@ -722,7 +933,8 @@ mod tests {
         let marker: Value =
             serde_json::from_slice(&std::fs::read(base.path().join(COOLDOWN)).unwrap()).unwrap();
         assert_eq!(marker["failed_at"], 100);
-        assert!(marker["error"].as_str().unwrap().contains("injected network failure"));
+        let error = marker["error"].as_str().unwrap();
+        assert!(error.contains("injected network failure"));
         attempt(100 + 6 * 3600 - 1);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         attempt(100 + 6 * 3600);
@@ -745,35 +957,33 @@ mod tests {
     );
 
     fn reject_dataset_loss(loss: &str) {
-        {
-            let base = StageDirGuard(make_temp_dir(loss));
-            let live = base.path().join("data");
-            write_dataset(&live);
-            dataset_manifest(&live, false);
-            let before = dataset_snapshot(&live);
-            stage_english_dataset(&live, true, SystemTime::now, |stage| {
-                assert!(!stage.join(MANIFEST_FILENAME).exists());
-                write_dataset(stage);
-                let mm = stage.join("multimap_v4.json");
-                let mut db: Value = serde_json::from_slice(&std::fs::read(&mm)?)?;
-                match loss {
-                    "map" => {
-                        db["maps"].as_object_mut().unwrap().remove("7");
-                    }
-                    "waypoints" | "point_groups" => db["maps"]["2"][loss] = serde_json::json!([]),
-                    "overlay" => {
-                        db["maps"]["2"]["point_groups"][0]["floors"][0]["overlay"] = Value::Null;
-                    }
-                    "mask" => write_sample_npz(&stage.join("cave_masks_v4.npz"), "7_1_1", vec![1]),
-                    _ => unreachable!(),
+        let base = StageDirGuard(make_temp_dir(loss));
+        let live = base.path().join("data");
+        write_dataset(&live);
+        dataset_manifest(&live, false);
+        let before = dataset_snapshot(&live);
+        stage_english_dataset(&live, true, SystemTime::now, |stage| {
+            assert!(!stage.join(MANIFEST_FILENAME).exists());
+            write_dataset(stage);
+            let mm = stage.join("multimap_v4.json");
+            let mut db: Value = serde_json::from_slice(&std::fs::read(&mm)?)?;
+            match loss {
+                "map" => {
+                    db["maps"].as_object_mut().unwrap().remove("7");
                 }
-                atomic_io::write_json_atomic(&mm, &db)
-            });
-            assert!(base.path().join(COOLDOWN).exists(), "{loss}");
-            assert!(!base.path().join("data.pending").exists(), "{loss}");
-            assert!(!base.path().join("data.pending.tmp").exists(), "{loss}");
-            assert_eq!(dataset_snapshot(&live), before, "{loss}");
-        }
+                "waypoints" | "point_groups" => db["maps"]["2"][loss] = serde_json::json!([]),
+                "overlay" => {
+                    db["maps"]["2"]["point_groups"][0]["floors"][0]["overlay"] = Value::Null;
+                }
+                "mask" => write_sample_npz(&stage.join("cave_masks_v4.npz"), "7_1_1", vec![1]),
+                _ => unreachable!(),
+            }
+            atomic_io::write_json_atomic(&mm, &db)
+        });
+        assert!(base.path().join(COOLDOWN).exists(), "{loss}");
+        assert!(!base.path().join("data.pending").exists(), "{loss}");
+        assert!(!base.path().join("data.pending.tmp").exists(), "{loss}");
+        assert_eq!(dataset_snapshot(&live), before, "{loss}");
     }
 
     #[test]
@@ -829,27 +1039,24 @@ mod tests {
     );
 
     fn discard_bad_pending(fault: &str) {
-        {
-            let base = StageDirGuard(make_temp_dir("bad_pending"));
-            let live = base.path().join("data");
-            let pending = base.path().join("data.pending");
-            write_dataset(&live);
-            dataset_manifest(&live, false);
-            write_dataset(&pending);
-            dataset_manifest(&pending, fault != "stale lang");
-            if fault == "bad md5" {
-                std::fs::write(pending.join("multimap_v4.json"), r#"{"maps":{}}"#).unwrap();
-            } else if fault == "missing md5" {
-                let path = pending.join(MANIFEST_FILENAME);
-                let mut json: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                json["files"].as_object_mut().unwrap().remove("multimap_v4.json");
-                atomic_io::write_json_atomic(&path, &json).unwrap();
-            }
-            let before = dataset_snapshot(&live);
-            assert_eq!(start_with_cache(&live).unwrap(), live);
-            assert!(!pending.exists(), "{fault}");
-            assert_eq!(dataset_snapshot(&live), before);
+        let base = StageDirGuard(make_temp_dir("bad_pending"));
+        let live = base.path().join("data");
+        let pending = base.path().join("data.pending");
+        write_dataset(&live);
+        dataset_manifest(&live, false);
+        write_dataset(&pending);
+        dataset_manifest(&pending, fault != "stale lang");
+        if fault == "bad md5" {
+            std::fs::write(pending.join("multimap_v4.json"), r#"{"maps":{}}"#).unwrap();
+        } else if fault == "missing md5" {
+            let mut manifest = read_manifest(&pending).unwrap();
+            manifest.files.remove("multimap_v4.json");
+            write_manifest(&pending, &manifest).unwrap();
         }
+        let before = dataset_snapshot(&live);
+        assert_eq!(start_with_cache(&live).unwrap(), live);
+        assert!(!pending.exists(), "{fault}");
+        assert_eq!(dataset_snapshot(&live), before);
     }
 
     dataset_cases!(recover_dataset;
@@ -859,26 +1066,24 @@ mod tests {
     );
 
     fn recover_dataset(live_state: &str) {
-        {
-            let base = StageDirGuard(make_temp_dir("recover"));
-            let live = base.path().join("data");
-            let old = base.path().join("data.old");
-            write_dataset(&old);
-            dataset_manifest(&old, false);
-            if live_state != "missing" {
-                std::fs::create_dir(&live).unwrap();
-            }
-            let before = if live_state == "valid" {
-                write_dataset(&live);
-                dataset_manifest(&live, true);
-                dataset_snapshot(&live)
-            } else {
-                dataset_snapshot(&old)
-            };
-            assert_eq!(start_with_cache(&live).unwrap(), live);
-            assert_eq!(dataset_snapshot(&live), before, "{live_state}");
-            assert!(!old.exists());
+        let base = StageDirGuard(make_temp_dir("recover"));
+        let live = base.path().join("data");
+        let old = base.path().join("data.old");
+        write_dataset(&old);
+        dataset_manifest(&old, false);
+        if live_state != "missing" {
+            std::fs::create_dir(&live).unwrap();
         }
+        let before = if live_state == "valid" {
+            write_dataset(&live);
+            dataset_manifest(&live, true);
+            dataset_snapshot(&live)
+        } else {
+            dataset_snapshot(&old)
+        };
+        assert_eq!(start_with_cache(&live).unwrap(), live);
+        assert_eq!(dataset_snapshot(&live), before, "{live_state}");
+        assert!(!old.exists());
     }
 
     #[cfg(windows)]
