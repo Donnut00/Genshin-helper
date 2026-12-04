@@ -4,6 +4,7 @@ use crate::community_guide::{
     CommunitySource, GuideSuggestion, build_suggestions, looks_like_screenshot, text_for_hud_lang,
 };
 use crate::hd_assets::run_blocking_http;
+use gh_core::guide_xref::GuideSource;
 use gh_core::{CoreError, CoreResult, atomic_io};
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
 use serde_json::Value;
@@ -46,6 +47,16 @@ pub struct PinGuide {
     /// `(index, total)`, 1-based, when this guide is one of several community suggestions
     /// the player can step through (`next_community_suggestion`).
     pub suggestion: Option<(usize, usize)>,
+}
+
+fn inline_guide_text(pin_id: &str, description: &str, lang: &str) -> String {
+    let description = clean_guide_text(description);
+    if pin_id.starts_with(GuideSource::Kongying.prefix()) {
+        // The UI is English-only, but Kongying pin content follows the provider's language.
+        description
+    } else {
+        text_for_hud_lang(&description, lang)
+    }
 }
 
 /// Strips HoYoLAB rich-text markup down to plain multi-line text.
@@ -179,6 +190,7 @@ const ALLOWED_PROVIDER_IMAGE_DOMAINS: &[&str] = &[
     "mihoyo.com",
     "assets.yuanshen.site",
     "tiles.yuanshen.site",
+    "oss.yuanshen.site",
     "game-cdn.appsample.com",
     "media.mapgenie.io",
     "assets.gamedot.org",
@@ -596,8 +608,7 @@ impl PinGuideFetcher {
             return;
         }
         let lang_tag = self.active_lang_tag(lang).to_owned();
-        // Same text rule as HoYoLAB guides: no CJK-only text in the HUD (Kongying).
-        let clean_desc = text_for_hud_lang(&clean_guide_text(description), &lang_tag);
+        let clean_desc = inline_guide_text(&pid, description, &lang_tag);
         let safe_img = if is_allowed_provider_image_url(image_url) {
             image_url.trim().to_owned()
         } else {
@@ -660,7 +671,7 @@ impl PinGuideFetcher {
             return false;
         }
         let lang_tag = self.active_lang_tag(lang).to_owned();
-        let clean_desc = text_for_hud_lang(&clean_guide_text(description), &lang_tag);
+        let clean_desc = inline_guide_text(&pid, description, &lang_tag);
         let cache_key = (lang_tag.clone(), pid.clone());
 
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -863,7 +874,7 @@ impl PinGuideFetcher {
         image_url: &str,
     ) -> PinGuide {
         let lang = self.active_lang_tag(None);
-        let description = text_for_hud_lang(&clean_guide_text(description), lang);
+        let description = inline_guide_text(pin_id, description, lang);
         if is_allowed_provider_image_url(image_url) {
             if let Some(mut cached) = self.get_cached(pin_id, None)
                 && cached.image_url == image_url
@@ -3315,6 +3326,7 @@ mod tests {
                 "mihoyo.com",
                 "assets.yuanshen.site",
                 "tiles.yuanshen.site",
+                "oss.yuanshen.site",
                 "game-cdn.appsample.com",
                 "media.mapgenie.io",
                 "assets.gamedot.org",
@@ -3367,6 +3379,35 @@ mod tests {
                 "must reject untrusted/SSRF URL: {url:?}"
             );
         }
+    }
+
+    #[test]
+    fn kongying_image_only_guide_loads_from_oss() {
+        // Marker 1288 in tests/fixtures/providers/kongying_state.json, without its text.
+        let pin_id = "kongying:1288";
+        let url = concat!(
+            "https://oss.yuanshen.site/kyjg/2024-12-14/",
+            "d5352ac95226005d9c5ef2c3d56aa669c244ef214a9e16fafa8471c35f951ed3.png"
+        );
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_bytes: Some(Arc::new(move |requested| {
+                assert_eq!(requested, url);
+                Ok(png_bytes(32, 32))
+            })),
+            ..Default::default()
+        });
+
+        let guide = fetcher.load_inline_override(pin_id, "", url);
+        assert!(guide.ok);
+        assert!(guide.description.is_empty());
+        assert_eq!(guide.image_url, url);
+        assert!(guide.image_bytes.is_some());
+
+        let native = wait_guide(|cb| fetcher.request_inline_guide(pin_id, "", url, cb, None));
+        assert!(native.ok);
+        assert!(native.description.is_empty());
+        assert_eq!(native.image_bytes, guide.image_bytes);
+        fetcher.stop();
     }
 
     fn png_bytes(w: u32, h: u32) -> Vec<u8> {
@@ -3489,17 +3530,58 @@ mod tests {
         assert_eq!(fetcher.next_community_suggestion(pid, |_| {}, None), NextSuggestion::Single);
     }
 
+    const KONGYING_DESCRIPTION: &str =
+        "在此处击败【丘丘人】解锁【精致的宝箱】\n内有【原石×2、风之印×3】、【冒险阅历+30】";
+
     #[test]
-    fn inline_provider_text_follows_hoyolab_language_rule() {
+    fn kongying_chinese_only_guide_is_cached_in_english_ui() {
         let fetcher = PinGuideFetcher::new_offline(Arc::new(|| "en".to_owned()));
-        fetcher.register_inline_guide("kongying:1", "宝箱在箱子后面", "", None);
-        assert!(
-            fetcher.get_cached("kongying:1", None).is_none(),
-            "CJK-only text kept out of the HUD"
-        );
-        fetcher.register_inline_guide("kongying:2", "Chest behind the wooden crate", "", None);
+        let pin_id = "kongying:1288";
+        fetcher.register_inline_guide(pin_id, KONGYING_DESCRIPTION, "", None);
+        let guide = fetcher.get_cached(pin_id, None).expect("text-only guide");
+        assert!(guide.ok);
+        assert_eq!(guide.description, KONGYING_DESCRIPTION);
+        assert!(guide.image_url.is_empty());
+    }
+
+    #[test]
+    fn kongying_chinese_only_override_keeps_provider_text() {
+        let fetcher = PinGuideFetcher::new_offline(Arc::new(|| "en".to_owned()));
+        let guide = fetcher.load_inline_override("kongying:1288", KONGYING_DESCRIPTION, "");
+        assert!(guide.ok);
+        assert_eq!(guide.description, KONGYING_DESCRIPTION);
+        assert!(guide.image_url.is_empty());
+    }
+
+    #[test]
+    fn kongying_inline_image_job_keeps_provider_text() {
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            lang_getter: Arc::new(|| "en".to_owned()),
+            fetch_bytes: Some(Arc::new(|_| Ok(png_bytes(32, 32)))),
+            ..Default::default()
+        });
+        let guide = wait_guide(|cb| {
+            fetcher.request_inline_guide(
+                "kongying:1288",
+                KONGYING_DESCRIPTION,
+                "https://oss.yuanshen.site/kyjg/guide.png",
+                cb,
+                None,
+            )
+        });
+        assert!(guide.image_bytes.is_some());
+        assert_eq!(guide.description, KONGYING_DESCRIPTION);
+        fetcher.stop();
+    }
+
+    #[test]
+    fn appsample_inline_text_follows_hoyolab_language_rule() {
+        let fetcher = PinGuideFetcher::new_offline(Arc::new(|| "en".to_owned()));
+        fetcher.register_inline_guide("appsample:1", "宝箱在箱子后面", "", None);
+        assert!(fetcher.get_cached("appsample:1", None).is_none());
+        fetcher.register_inline_guide("appsample:2", "Chest behind the wooden crate", "", None);
         assert_eq!(
-            fetcher.get_cached("kongying:2", None).unwrap().description,
+            fetcher.get_cached("appsample:2", None).unwrap().description,
             "Chest behind the wooden crate"
         );
 
