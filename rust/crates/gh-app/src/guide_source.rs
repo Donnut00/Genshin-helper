@@ -208,6 +208,10 @@ impl AppState {
             return;
         }
 
+        let (official_text, official_image) = session
+            .native_preview
+            .clone()
+            .unwrap_or_else(|| (target.description.clone(), target.image_url.clone()));
         let generation = session.generation;
         let on_done = || {
             let weak = Arc::downgrade(self);
@@ -221,7 +225,13 @@ impl AppState {
             session.comment_feedback = true;
             let queued = if step == Step::Prev {
                 self.guide_fetcher
-                    .prev_community_suggestion(&target.id, on_done(), None)
+                    .prev_community_suggestion(
+                        &target.id,
+                        &official_text,
+                        &official_image,
+                        on_done(),
+                        None,
+                    )
             } else {
                 self.guide_fetcher
                     .next_community_suggestion(&target.id, on_done(), None)
@@ -240,14 +250,10 @@ impl AppState {
             }
         }
 
-        let (official_text, official_image) = session.native_preview.as_ref().map_or(
-            (target.description.as_str(), target.image_url.as_str()),
-            |(text, image)| (text.as_str(), image.as_str()),
-        );
         if self.guide_fetcher.request_community_guide(
             &target.id,
-            official_text,
-            official_image,
+            &official_text,
+            &official_image,
             on_done(),
             None,
         ) {

@@ -846,20 +846,29 @@ impl PinGuideFetcher {
     where
         F: FnOnce(PinGuide) + Send + 'static,
     {
-        self.step_community_suggestion(pin_id, on_done, lang, Step::Next)
+        self.step_community_suggestion(pin_id, on_done, lang, Step::Next, "", "")
     }
 
     /// Moves a pin's guide to its previous community suggestion (wrapping to the last).
     pub fn prev_community_suggestion<F>(
         &self,
         pin_id: &str,
+        official_text: &str,
+        official_image: &str,
         on_done: F,
         lang: Option<&str>,
     ) -> NextSuggestion
     where
         F: FnOnce(PinGuide) + Send + 'static,
     {
-        self.step_community_suggestion(pin_id, on_done, lang, Step::Prev)
+        self.step_community_suggestion(
+            pin_id,
+            on_done,
+            lang,
+            Step::Prev,
+            official_text,
+            official_image,
+        )
     }
 
     fn step_community_suggestion<F>(
@@ -868,6 +877,8 @@ impl PinGuideFetcher {
         on_done: F,
         lang: Option<&str>,
         step: Step,
+        official_text: &str,
+        official_image: &str,
     ) -> NextSuggestion
     where
         F: FnOnce(PinGuide) + Send + 'static,
@@ -905,8 +916,12 @@ impl PinGuideFetcher {
         }
         let job = GuideJobKind::Community {
             source,
-            official_text: String::new(),
-            official_image: String::new(),
+            official_text: official_text.to_owned(),
+            official_image: if is_allowed_provider_image_url(official_image) {
+                official_image.trim().to_owned()
+            } else {
+                String::new()
+            },
             step,
             epoch: st.community_epoch,
         };
@@ -3988,7 +4003,7 @@ mod tests {
         let fetcher = community_fetcher(Arc::clone(&json_calls));
         let pid = "appsample:900";
         assert_eq!(
-            fetcher.prev_community_suggestion(pid, |_| {}, None),
+            fetcher.prev_community_suggestion(pid, "", "", |_| {}, None),
             NextSuggestion::Unavailable
         );
         fetcher.register_community_source(pid, CommunitySource::appsample("o17", "900").unwrap());
@@ -3996,7 +4011,7 @@ mod tests {
         assert_eq!(first.suggestion, Some((1, 5)));
         let prev = || {
             wait_guide(|cb| {
-                fetcher.prev_community_suggestion(pid, cb, None) == NextSuggestion::Queued
+                fetcher.prev_community_suggestion(pid, "", "", cb, None) == NextSuggestion::Queued
             })
         };
         let next = || {
@@ -4029,11 +4044,32 @@ mod tests {
         fetcher.register_community_source(pid, CommunitySource::appsample("o17", "900").unwrap());
         // No thread loaded yet: Prev must still queue and start from the last card.
         let last = wait_guide(|cb| {
-            fetcher.prev_community_suggestion(pid, cb, None) == NextSuggestion::Queued
+            fetcher.prev_community_suggestion(pid, "", "", cb, None) == NextSuggestion::Queued
         });
         assert_eq!(last.suggestion, Some((5, 5)));
         assert_eq!(last.description, "next to the stairs");
         assert_eq!(json_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cold_prev_on_empty_thread_keeps_official_fallback() {
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            lang_getter: Arc::new(|| "en".to_owned()),
+            fetch_json: Some(Arc::new(|_| Ok(json!({"data": {"comments": []}})))),
+            fetch_bytes: Some(Arc::new(|_| Ok(png_bytes(1280, 720)))),
+            ..Default::default()
+        });
+        let pid = "appsample:7";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o3", "7").unwrap());
+        let official_image = "https://game-cdn.appsample.com/gim/images/123.jpg";
+        let guide = wait_guide(|cb| {
+            fetcher.prev_community_suggestion(pid, "Official text", official_image, cb, None)
+                == NextSuggestion::Queued
+        });
+        assert_eq!(guide.suggestion, None);
+        assert_eq!(guide.description, "Official text");
+        assert_eq!(guide.image_url, official_image);
+        assert!(guide.image_bytes.is_some());
     }
 
     #[test]
@@ -4055,7 +4091,7 @@ mod tests {
         assert_eq!(first.description, "A");
         let prev = || {
             wait_guide(|cb| {
-                fetcher.prev_community_suggestion(pid, cb, None) == NextSuggestion::Queued
+                fetcher.prev_community_suggestion(pid, "", "", cb, None) == NextSuggestion::Queued
             })
         };
         let last = prev();
