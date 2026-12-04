@@ -213,6 +213,7 @@ document.addEventListener('DOMContentLoaded', () => {
     nav_undo: ['alt+t', 'Alt + T'],
     nav_guide: ['alt+h', 'Alt + H'],
     nav_guide_next: ['alt+n', 'Alt + N'],
+    nav_guide_prev: ['alt+shift+n', 'Alt + Shift + N'],
     nav_guide_source: ['alt+k', 'Alt + K'],
     nav_next: ['alt+e', 'Alt + E'],
     nav_layout: ['alt+f7', 'Alt + F7'],

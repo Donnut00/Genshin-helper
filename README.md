@@ -61,6 +61,7 @@
 - Alt+N now goes through every AppSample comment on a pin, one at a time, sorted by votes (up to 100, text-only comments included). The HUD shows which one you are on, like "Comment 3/12", and after the last comment it starts again from the first.
 - On the Steam Controller you can bind it to a double tap on a back button, e.g. `steam_controller.l5_double_tap = "nav_guide_next"`. A double-tap binding delays the single tap on that button by `double_tap_ms`.
 - If a comment's picture fails to load, its text is still shown.
+- Alt+Shift+N steps back to the previous comment (wrapping to the last). It only moves through AppSample comments: while a HoYoLAB or Kongying source is showing it just flashes, like Alt+N. Alt+Shift is also the Windows input-language switch on some keyboard setups; rebind it in the extension if that bothers you. If Alt+Shift+N was already bound to something else it stays unbound. On the Steam Controller, bind `nav_guide_prev` to any button gesture.
 
 ## What's new in 5.8.9
 
