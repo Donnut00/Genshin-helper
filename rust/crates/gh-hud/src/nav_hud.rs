@@ -3605,15 +3605,16 @@ impl NavHudRenderer {
                     )
                 };
             }
-            // Several community suggestions: say which one this is and how to see the next.
-            // It goes first because the footer is cut to one line.
+            // Put the comment position first because the footer is cut to one line.
             if guide_override.is_none()
                 && let Some((index, total)) = opts.guide_suggestion
-                && total > 1
-                && !opts.guide_next_hotkey_label.is_empty()
             {
                 let hint = t_lang(
-                    "hud.guide.suggestion_hint",
+                    if total > 1 && !opts.guide_next_hotkey_label.is_empty() {
+                        "hud.guide.comment_hint"
+                    } else {
+                        "hud.guide.comment_position"
+                    },
                     Some(&eff_lang),
                     &[
                         ("index", &index.to_string()),
@@ -7343,15 +7344,23 @@ mod tests {
     }
 
     #[test]
-    fn guide_footer_shows_the_suggestion_position_and_next_hotkey() {
+    fn guide_footer_shows_comment_position_and_next_hotkey_when_available() {
         {
             let lang = "en";
             let s = gh_core::i18n::t_lang(
-                "hud.guide.suggestion_hint",
+                "hud.guide.comment_hint",
                 Some(lang),
                 &[("index", "2"), ("total", "5"), ("hotkey", "Alt+N")],
             );
-            assert!(s.contains("2/5") && s.contains("Alt+N") && !s.contains('{'), "{lang}: {s}");
+            assert_eq!(s, "Comment 2/5 • Alt+N for another");
+            assert_eq!(
+                gh_core::i18n::t_lang(
+                    "hud.guide.comment_position",
+                    Some(lang),
+                    &[("index", "1"), ("total", "1")]
+                ),
+                "Comment 1/1"
+            );
         }
 
         let pin = NavPin {
@@ -7396,7 +7405,7 @@ mod tests {
         let single = render_with(Some((1, 1)));
         let second = render_with(Some((2, 5)));
         let third = render_with(Some((3, 5)));
-        assert_eq!(plain, single, "a single guide needs no position hint");
+        assert_ne!(plain, single, "a single comment still shows its position");
         assert_ne!(plain, second, "several suggestions show the position hint");
         assert_ne!(second, third, "the hint follows the shown suggestion");
     }

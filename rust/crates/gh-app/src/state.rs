@@ -39,9 +39,7 @@ use gh_hud::radar_map::{
 use gh_hud::toast::{HudToastOverlay, ToastKind};
 use gh_net::hd_assets::{HoyolabHdTileProvider, UndergroundOverlayProvider};
 use gh_net::lan_companion::LanCompanionServer;
-use gh_net::pin_guide::{
-    HoYoLABLabelCatalog, NextSuggestion, PinGuide, PinGuideFetcher, PinIconCache,
-};
+use gh_net::pin_guide::{HoYoLABLabelCatalog, PinGuide, PinGuideFetcher, PinIconCache};
 use gh_net::sync_server::{HOTKEY_ACTIONS, SyncServer};
 use gh_win32::audio::AudioFeedback;
 use gh_win32::capture::WindowFinder;
@@ -1515,12 +1513,26 @@ impl AppState {
     }
 
     pub fn ensure_guide(self: &Arc<Self>, pin: Option<&NavPin>) {
-        self.sync_guide_source_target(pin.map(|pin| pin.id.as_str()));
+        {
+            let mut nav = self
+                .nav_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if nav.current_target_peek().map(|pin| pin.id.as_str())
+                == pin.map(|pin| pin.id.as_str())
+            {
+                self.sync_guide_source_target(&mut nav, pin.map(|pin| pin.id.as_str()));
+            }
+        }
         let Some(pin) = pin else {
             self.nav_hud.set_guide_status("");
             self.nav_hud.set_guide_suggestion(None);
             return;
         };
+        if self.guide_fetcher.has_community_source(&pin.id) && !self.guide_fetcher.is_offline() {
+            self.show_native_comments(pin, false);
+            return;
+        }
         if let Some(cached) = self.guide_fetcher.get_cached(&pin.id, None) {
             self.apply_guide(&cached);
             return;
@@ -1532,19 +1544,6 @@ impl AppState {
             move |guide| {
                 if let Some(st) = state_weak.upgrade() {
                     st.apply_guide(&guide);
-                }
-            },
-            None,
-        ) || self.guide_fetcher.request_community_guide(
-            &pin.id,
-            &pin.description,
-            &pin.image_url,
-            {
-                let state_weak = Arc::downgrade(self);
-                move |guide| {
-                    if let Some(st) = state_weak.upgrade() {
-                        st.apply_guide(&guide);
-                    }
                 }
             },
             None,
@@ -1622,7 +1621,7 @@ impl AppState {
             let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
             let tgt = nav.current_target().cloned();
             // Side effect: drops the guide-source session when the target changed.
-            self.sync_guide_source_target(tgt.as_ref().map(|pin| pin.id.as_str()));
+            self.sync_guide_source_target(&mut nav, tgt.as_ref().map(|pin| pin.id.as_str()));
             let locked_id = nav.locked_target_pin().map(|p| p.id.as_str());
             let is_locked = tgt
                 .as_ref()
@@ -2514,8 +2513,7 @@ impl AppState {
         }
     }
 
-    /// Shows the target pin's next community guide suggestion (AppSample screenshots, by votes),
-    /// so the player can skip memes and unrelated photos. Opens the guide card if it is closed.
+    /// Opens the guide and advances the current native AppSample comment ring.
     pub fn handle_nav_guide_next_hotkey(self: &Arc<Self>) {
         if !self.engine_active.load(Ordering::Acquire) {
             return;
@@ -2530,49 +2528,7 @@ impl AppState {
             self.nav_flash("hud.flash.no_target", HudPalette::Warning, 2.6, &[]);
             return;
         };
-        if !self.nav_hud.is_guide_open() {
-            self.nav_hud.set_guide_open(true, None);
-        }
-        self.sync_guide_source_target(Some(&pin.id));
-        let native_selected = self.native_guide_selected(&pin.id);
-        if !native_selected {
-            self.nav_flash("hud.flash.guide_single", HudPalette::Info, 2.2, &[]);
-            return;
-        }
-        let state_weak = Arc::downgrade(self);
-        let result = self.guide_fetcher.next_community_suggestion(
-            &pin.id,
-            move |guide| {
-                if let Some(st) = state_weak.upgrade() {
-                    st.apply_guide(&guide);
-                    if let Some((i, n)) = guide.suggestion {
-                        st.nav_flash(
-                            "hud.flash.guide_next",
-                            HudPalette::Info,
-                            1.6,
-                            &[("index", &i.to_string()), ("total", &n.to_string())],
-                        );
-                    }
-                }
-            },
-            None,
-        );
-        match result {
-            NextSuggestion::Queued => {
-                self.nav_flash("hud.flash.guide_next_loading", HudPalette::Info, 1.6, &[]);
-            }
-            NextSuggestion::Single => {
-                self.nav_flash("hud.flash.guide_single", HudPalette::Info, 2.0, &[]);
-            }
-            NextSuggestion::Unavailable => {
-                if self.guide_fetcher.has_community_source(&pin.id) {
-                    // The list is not loaded yet: load the first suggestion.
-                    self.ensure_guide(Some(&pin));
-                } else {
-                    self.nav_flash("hud.flash.guide_no_suggestions", HudPalette::Info, 2.2, &[]);
-                }
-            }
-        }
+        self.show_native_comments(&pin, true);
     }
 
     pub fn handle_nav_next_hotkey(&self) {

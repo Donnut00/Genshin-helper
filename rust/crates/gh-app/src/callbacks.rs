@@ -2183,16 +2183,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
-    /// End-to-end over the real sync server: an AppSample pin whose popup shows community
-    /// comments gets the summary and the top-voted screenshot as its guide, a non-screenshot is
-    /// skipped, and the "next guide suggestion" hotkey swaps the target's image and text.
+    /// Real sync callbacks, real cursor and HUD requests; only provider I/O is scripted.
     #[tokio::test]
-    async fn appsample_community_guide_steps_with_next_suggestion_hotkey() {
+    async fn appsample_comments_follow_native_target_and_source_sessions() {
         use gh_net::pin_guide::{PinGuideConfig, PinGuideFetcher};
         use std::sync::Mutex as StdMutex;
         use std::time::{Duration, Instant};
 
-        const SHOT1: &str = "https://game-cdn.appsample.com/gim/comments/o17/107156/one.jpg";
         const SHOT2: &str = "https://game-cdn.appsample.com/gim/comments/o17/107156/two.jpg";
         let seq_id = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_root = std::env::temp_dir().join(format!(
@@ -2211,28 +2208,59 @@ mod tests {
         };
         let (landscape, portrait) = (png(640, 360), png(360, 640));
         let json_urls: Arc<StdMutex<Vec<String>>> = Arc::default();
+        let delayed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = StdMutex::new(release_rx);
         let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
             lang_getter: Arc::new(|| "en".to_owned()),
             fetch_json: Some({
                 let urls = Arc::clone(&json_urls);
                 Arc::new(move |url: &str| {
                     urls.lock().unwrap().push(url.to_owned());
+                    if url.contains("point_id=4321") {
+                        return Ok(
+                            json!({"retcode":0, "data":{"info":{"content":"HoYoLAB hint"}}}),
+                        );
+                    }
+                    if url.contains("docId=33&") {
+                        return Ok(
+                            json!({"data": {"comments": [{"content":"One comment", "lang":"en"}]}}),
+                        );
+                    }
+                    if url.contains("docId=55&") {
+                        return Ok(json!({"data": {"summary": {"content": "By the rock"}}}));
+                    }
                     Ok(json!({"data": {
                         "summary": {"content": "Between the boxes below the ledge."},
                         "comments": [
                             {"content": "selfie time", "lang": "en", "vote": 99,
                              "image": "/gim/comments/o17/107156/selfie.jpg"},
-                            {"content": "between the boxes", "lang": "en", "vote": 50,
-                             "image": "/gim/comments/o17/107156/one.jpg"},
+                            {"content": "between the boxes", "lang": "en", "vote": 50},
                             {"content": "under the snow", "lang": "en", "vote": 20,
                              "image": "/gim/comments/o17/107156/two.jpg"}
                         ]
                     }}))
                 })
             }),
-            fetch_bytes: Some(Arc::new(move |url: &str| {
-                Ok(if url.ends_with("/selfie.jpg") { portrait.clone() } else { landscape.clone() })
-            })),
+            fetch_bytes: Some({
+                let delayed = Arc::clone(&delayed);
+                Arc::new(move |url: &str| {
+                    if url.ends_with("/two.jpg") && delayed.load(Ordering::Acquire) {
+                        entered_tx.send(()).unwrap();
+                        release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10))
+                            .unwrap();
+                    }
+                    Ok(if url.ends_with("/selfie.jpg") {
+                        portrait.clone()
+                    } else {
+                        landscape.clone()
+                    })
+                })
+            }),
             ..Default::default()
         });
 
@@ -2272,60 +2300,61 @@ mod tests {
                      "type_code": "o17", "community_guide": true},
                     {"id": "appsample:55", "name": "Plant", "lat": 100.0, "lng": 260.0,
                      "map_id": 2, "image_url": "", "description": "",
-                     "type_code": "o90", "community_guide": false}
+                     "type_code": "o90", "community_guide": true}
                 ]
             }),
         )
         .await;
         assert_eq!(code, 200);
         assert!(state.guide_fetcher.has_community_source("appsample:107156"));
-        assert!(!state.guide_fetcher.has_community_source("appsample:55"), "level-0 pins have no thread");
-
-        // The tracking loop's per-tick step picks the pin and loads its guide.
-        let g = state.nav_controller.lock().unwrap().compute_guidance(
+        let guidance = state.nav_controller.lock().unwrap().compute_guidance(
             100.0, 200.5, Some(0.0), 2, None, false, "TRACKING", "",
         );
-        assert_eq!(g.target.as_ref().map(|t| t.id.as_str()), Some("appsample:107156"));
-        state.ensure_guide(g.target.as_ref());
-        wait_until("first suggestion", Box::new(|| target_pin(&state).image_url == SHOT1));
-        let pin = target_pin(&state);
         assert_eq!(
-            pin.description,
-            "Between the boxes below the ledge.\n\u{201C}between the boxes\u{201D}"
+            guidance.target.as_ref().map(|t| t.id.as_str()),
+            Some("appsample:107156")
         );
-        assert_eq!(state.guide_fetcher.community_position(&pin.id, None), Some((1, 2)));
-        assert_eq!(json_urls.lock().unwrap().len(), 1);
-        assert!(json_urls.lock().unwrap()[0].contains("collection=o17&docId=107156"));
-
-        // Next suggestion hotkey: opens the guide card and swaps image and text.
+        let wait_card = |body: &str, flash: &str| {
+            wait_until(
+                flash,
+                Box::new(|| {
+                    target_pin(&state).description == body
+                        && state.nav_hud.flash_text().as_deref() == Some(flash)
+                }),
+            );
+        };
         assert!(!state.nav_hud.is_guide_open());
         state.handle_nav_guide_next_hotkey();
         assert!(state.nav_hud.is_guide_open());
-        wait_until("second suggestion", Box::new(|| target_pin(&state).image_url == SHOT2));
-        assert!(target_pin(&state).description.ends_with("\u{201C}under the snow\u{201D}"));
-        assert_eq!(state.guide_fetcher.community_position("appsample:107156", None), Some((2, 2)));
+        wait_card("selfie time", "Comment 1/3");
+        assert!(target_pin(&state).image_url.is_empty());
+        state.handle_nav_guide_next_hotkey();
+        wait_card("between the boxes", "Comment 2/3");
+        state.handle_nav_guide_next_hotkey();
+        wait_card("under the snow", "Comment 3/3");
+        assert_eq!(target_pin(&state).image_url, SHOT2);
 
-        // A /nearby_pins refresh keeps the suggestion the player picked.
         let (code, _) = post(
             "/nearby_pins",
             json!({
                 "tab_id": "as_tab", "provider_id": "appsample", "tab_visible": true,
                 "tab_focused": true, "user_initiated": false, "map_id": 2,
                 "pins": [
-                    {"id": "appsample:107156", "name": "Common Chest", "category": "Common Chest", "lat": 100.0, "lng": 200.3,
-                     "map_id": 2, "image_url": "", "description": "",
-                     "type_code": "o17", "community_guide": true}
+                    {"id":"appsample:107156", "lat":100.0, "lng":200.3, "map_id":2,
+                     "category":"Common Chest", "type_code":"o17", "community_guide":true},
+                    {"id":"appsample:55", "lat":100.0, "lng":260.0, "map_id":2,
+                     "type_code":"o90", "community_guide":true}
                 ]
             }),
         )
         .await;
         assert_eq!(code, 200);
         assert_eq!(target_pin(&state).image_url, SHOT2);
-
-        // Past the last suggestion it wraps to the first; the thread is fetched only once.
         state.handle_nav_guide_next_hotkey();
-        wait_until("wrap to first", Box::new(|| target_pin(&state).image_url == SHOT1));
-        assert_eq!(json_urls.lock().unwrap().len(), 1);
+        wait_card("selfie time", "Comment 1/3");
+        assert!(target_pin(&state).image_url.is_empty());
+        state.handle_nav_guide_next_hotkey();
+        wait_card("between the boxes", "Comment 2/3");
 
         let (code, stored) = post(
             "/guide_candidates",
@@ -2338,9 +2367,12 @@ mod tests {
         .await;
         assert_eq!(code, 200);
         assert_eq!(stored["stored"], 1);
+        delayed.store(true, Ordering::Release);
+        state.handle_nav_guide_next_hotkey();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         state.handle_nav_guide_source_hotkey();
         wait_until(
-            "Kongying guide",
+            "foreign guide",
             Box::new(|| {
                 state
                     .nav_hud
@@ -2348,26 +2380,84 @@ mod tests {
                     .is_some_and(|text| text.starts_with("Guide source: Kongying"))
             }),
         );
-        // Toggle out of normal/zoomed mode through the extension/LAN callback.
-        for _ in 0..2 {
-            if cb.on_nav_command(&json!({"action":"guide"})).unwrap()["guide_open"] == false {
-                break;
-            }
-        }
-        assert!(!state.nav_hud.is_guide_open());
         state.handle_nav_guide_next_hotkey();
+        let foreign_flash = state.nav_hud.flash_text();
+        assert_eq!(foreign_flash, Some(t("hud.flash.guide_single", &[])));
+        release_tx.send(()).unwrap();
+
+        // Fence the native worker with another provider fixture: this callback runs only
+        // after the delayed callback has had its opportunity to paint the HUD.
+        let (fence_tx, fence_rx) = std::sync::mpsc::channel();
+        assert!(state.guide_fetcher.request_community_guide(
+            "appsample:55",
+            "",
+            "",
+            move |guide| {
+                fence_tx.send(guide).unwrap();
+            },
+            None
+        ));
+        let fallback = fence_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(fallback.description, "By the rock");
+        assert_eq!(fallback.suggestion, None);
+        assert_ne!(target_pin(&state).description, "under the snow");
+        assert_eq!(state.nav_hud.flash_text(), foreign_flash);
+
+        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_pts_map2_v1.json"),
+            r#"{"data":{"label_list":[{"id":99999,"name":"Common Chest"}],"point_list":[{"id":4321,"label_id":99999,"x_pos":200.3,"y_pos":100.0}]}}"#,
+        ).unwrap();
+        state.handle_nav_guide_source_hotkey();
         wait_until(
-            "native second suggestion after callback close",
-            Box::new(|| target_pin(&state).image_url == SHOT2),
+            "HoYoLAB guide",
+            Box::new(|| {
+                state
+                    .nav_hud
+                    .flash_text()
+                    .is_some_and(|text| text.starts_with("Guide source: HoYoLAB"))
+            }),
         );
         state.handle_nav_guide_source_hotkey();
+        wait_until(
+            "native first comment after source switch",
+            Box::new(|| target_pin(&state).description == "selfie time"),
+        );
+        state.handle_nav_guide_next_hotkey();
+        wait_card("between the boxes", "Comment 2/3");
+        state.handle_nav_next_hotkey();
+        state.handle_nav_guide_next_hotkey();
         assert_eq!(
             state.nav_hud.flash_text(),
-            Some(t(
-                "hud.flash.guide_source_pending",
-                &[("source", "Kongying")]
-            ))
+            Some(t("hud.flash.guide_no_comments", &[]))
         );
+        state.handle_nav_prev_hotkey();
+        state.handle_nav_guide_next_hotkey();
+        wait_card("selfie time", "Comment 1/3");
+        assert_eq!(
+            json_urls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|url| url.contains("docId=107156&"))
+                .count(),
+            1
+        );
+
+        let locked = cb
+            .on_nav_command(&json!({"action":"lock_target", "pin":{
+                "id":"appsample:33", "lat":100.0, "lng":200.4, "map_id":2,
+                "type_code":"o17", "community_guide":true
+            }}))
+            .unwrap();
+        assert_eq!(locked["ok"], true);
+        state.handle_nav_guide_next_hotkey();
+        wait_until(
+            "single comment",
+            Box::new(|| state.nav_hud.flash_text().as_deref() == Some("Comment 1/1")),
+        );
+        state.handle_nav_guide_next_hotkey();
+        assert_eq!(state.nav_hud.flash_text().as_deref(), Some("Comment 1/1"));
 
         state.server.set_callbacks(None);
         state.server.stop().await;
