@@ -3532,6 +3532,101 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn bench_comment_cycling_of_100() {
+        use std::{hint::black_box, time::Instant};
+
+        const COMMENTS: usize = 100;
+        const STEPS_PER_SAMPLE: usize = 10_000;
+        let len = black_box(COMMENTS);
+        let reset = black_box(false);
+        let mut cursor_samples = Vec::with_capacity(101);
+        for _ in 0..101 {
+            let mut cursor = Some(0);
+            let start = Instant::now();
+            for _ in 0..STEPS_PER_SAMPLE {
+                cursor = step_comment(black_box(cursor), len, reset);
+            }
+            black_box(cursor);
+            cursor_samples.push(start.elapsed().as_nanos());
+            assert_eq!(cursor, Some(0));
+        }
+        cursor_samples.sort_unstable();
+        let cursor_median =
+            cursor_samples[cursor_samples.len() / 2] as f64 / STEPS_PER_SAMPLE as f64;
+        println!("100-comment cursor median: {cursor_median:.2} ns/step");
+
+        let image = png_bytes(1280, 720);
+        let memory_image = image.clone();
+        let comments: Vec<_> = (0..COMMENTS)
+            .map(|i| {
+                json!({"content": format!("Readable comment {i}"), "lang": "en", "vote": i,
+                       "image": "/gim/comments/o17/900/guide.png"})
+            })
+            .collect();
+        let page = json!({"data": {"comments": comments}});
+        let json_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&json_calls);
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            lang_getter: Arc::new(|| "en".to_owned()),
+            fetch_json: Some(Arc::new(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(page.clone())
+            })),
+            fetch_bytes: Some(Arc::new(move |_| Ok(memory_image.clone()))),
+            ..Default::default()
+        });
+        let pid = "appsample:900";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o17", "900").unwrap());
+        let check_card = |card: PinGuide, index: usize| {
+            assert!(card.ok);
+            assert_eq!(card.suggestion, Some((index + 1, COMMENTS)));
+            assert_eq!(
+                card.description,
+                format!("Readable comment {}", COMMENTS - 1 - index)
+            );
+            assert!(card.image_url.ends_with("/gim/comments/o17/900/guide.png"));
+            assert_eq!(card.image_bytes.as_deref(), Some(image.as_slice()));
+        };
+        check_card(
+            wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None)),
+            0,
+        );
+
+        // Queue to card-ready callback, including worker wakeup, cache updates, and
+        // image handling but excluding network, UI rendering, and receiver wakeup.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut warm_samples = Vec::with_capacity(1001);
+        for step in 1..=COMMENTS + 1001 {
+            let tx = tx.clone();
+            let start = Instant::now();
+            assert_eq!(
+                fetcher.next_community_suggestion(
+                    pid,
+                    move |card| {
+                        let elapsed = start.elapsed().as_nanos();
+                        tx.send((elapsed, card)).unwrap();
+                    },
+                    None,
+                ),
+                NextSuggestion::Queued
+            );
+            let (elapsed, card) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            check_card(card, step % COMMENTS);
+            if step > COMMENTS {
+                warm_samples.push(elapsed);
+            }
+        }
+        fetcher.stop();
+        assert_eq!(json_calls.load(Ordering::SeqCst), 1);
+        warm_samples.sort_unstable();
+        println!(
+            "100-comment warm Alt+N median (memory-backed images): {} ns",
+            warm_samples[warm_samples.len() / 2]
+        );
+    }
+
+    #[test]
     fn community_guide_keeps_text_when_screenshot_is_rejected() {
         let fetcher = community_fetcher(Arc::new(AtomicUsize::new(0)));
         let pid = "appsample:900";
