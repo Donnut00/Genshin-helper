@@ -4756,8 +4756,8 @@ mod tests {
         assert_eq!(st_json["hotkey_nav_guide_source"], "alt+k");
         assert_eq!(st_json["display_name_nav_guide_source"], "Alt + K");
         assert_eq!(st_json["hotkey_nav_guide_next"], "alt+n");
-        assert_eq!(st_json["version"], "5.8.8");
-        assert_eq!(st_json["script_version"], "v5.8.8");
+        assert_eq!(st_json["version"], "5.8.9");
+        assert_eq!(st_json["script_version"], "v5.8.9");
         assert_eq!(st_json["radar_enabled"], false);
         assert_eq!(st_json["hotkey_radar_toggle"], "alt+`");
         assert_eq!(st_json["hotkey_nav_unlock"], "alt+f6");

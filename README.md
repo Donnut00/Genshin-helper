@@ -56,6 +56,12 @@
 
 ---
 
+## What's new in 5.8.9
+
+- Alt+K (or double-tap R5) now finds guides on other maps instead of saying "No guide on ... for this pin" every time. AppSample guides are found even when the map hides the pin with a filter or the guide is only in the community comments.
+- If a map tab takes too long to answer, you can still switch to HoYoLAB.
+- Kongying chests are matched by their reward. Guides with just a picture or with Chinese text are shown as they are.
+
 ## What's new in 5.8.8
 
 - New optional setting `"open_maps_on_start": true` in `%APPDATA%\GenshinHelper\config.json`: when Genshin Helper starts, the browser extension opens the HoYoLAB, AppSample and Kongying maps in background tabs.
