@@ -840,7 +840,14 @@ impl PinGuideFetcher {
         };
         match thread.page.comments.len() {
             0 => return NextSuggestion::Unavailable,
-            1 if thread.index.is_some() => return NextSuggestion::Single,
+            1 if thread.index.is_some()
+                && (thread.page.comments[0].image_url.is_empty()
+                    || st.cache.iter().any(|(k, guide)| {
+                        k == &key && guide.image_url == thread.page.comments[0].image_url
+                    })) =>
+            {
+                return NextSuggestion::Single;
+            }
             _ => {}
         }
         if st.stopped {
@@ -1327,35 +1334,46 @@ fn fetch_community_inner(
             .index
             .or_else(|| step_comment(None, comments.len(), true))
     };
-    while let Some(i) = index {
+    thread.index = None;
+    // Visit each card at most once: unavailable image-only cards stay in the ring.
+    for _ in 0..comments.len() {
+        let Some(i) = index else { break };
         let comment = &mut comments[i];
         let bytes = if comment.image_url.is_empty() {
             None
         } else {
-            download_provider_image(inner, &comment.image_url)
-                .ok()
-                .filter(|bytes| looks_like_screenshot(bytes))
+            match download_provider_image(inner, &comment.image_url) {
+                Ok(bytes) if looks_like_screenshot(&bytes) => Some(bytes),
+                Ok(_) => {
+                    comment.image_url.clear();
+                    None
+                }
+                Err(_) => None,
+            }
         };
         if bytes.is_some() || !comment.text.is_empty() {
-            if bytes.is_none() {
-                comment.image_url.clear();
-            }
             guide.description = comment.text.clone();
-            guide.image_url = comment.image_url.clone();
+            if bytes.is_some() {
+                guide.image_url = comment.image_url.clone();
+            }
             guide.image_bytes = bytes;
             guide.suggestion = Some((i + 1, comments.len()));
+            thread.index = Some(i);
             break;
         }
-        // Removing the failed image-only card shifts its successor into this slot.
-        comments.remove(i);
-        index = if i < comments.len() {
-            Some(i)
+        index = if comment.image_url.is_empty() {
+            // Removing a rejected image-only card shifts its successor into this slot.
+            comments.remove(i);
+            if i < comments.len() {
+                Some(i)
+            } else {
+                step_comment(None, comments.len(), true)
+            }
         } else {
-            step_comment(None, comments.len(), true)
+            step_comment(Some(i), comments.len(), false)
         };
     }
-    thread.index = index;
-    if index.is_none()
+    if thread.index.is_none()
         && let Some(fallback) = &thread.page.fallback
     {
         guide.description = fallback.text.clone();
@@ -3694,7 +3712,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_image_only_comment_is_removed_before_counting_the_next_card() {
+    fn rejected_image_only_comment_is_removed_before_counting_the_next_card() {
         let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
             fetch_json: Some(Arc::new(|_| {
                 Ok(json!({"data": {"comments": [
@@ -3702,7 +3720,7 @@ mod tests {
                     {"content": "By the door", "lang": "en"}
                 ]}}))
             })),
-            fetch_bytes: Some(Arc::new(|_| Err("unavailable".to_owned()))),
+            fetch_bytes: Some(Arc::new(|_| Ok(png_bytes(32, 32)))),
             ..Default::default()
         });
         let pid = "appsample:5";
@@ -3711,6 +3729,73 @@ mod tests {
         assert_eq!(guide.description, "By the door");
         assert_eq!(guide.suggestion, Some((1, 1)));
         assert_eq!(fetcher.next_community_suggestion(pid, |_| {}, None), NextSuggestion::Single);
+    }
+
+    #[test]
+    fn transient_image_only_comment_is_retried_on_the_next_cycle() {
+        let calls = AtomicUsize::new(0);
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(|_| {
+                Ok(json!({"data": {"comments": [
+                    {"image": "/gim/comments/o3/5/image.jpg"},
+                    {"content": "By the door", "lang": "en"}
+                ]}}))
+            })),
+            fetch_bytes: Some(Arc::new(move |_| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err("unavailable".to_owned())
+                } else {
+                    Ok(png_bytes(640, 360))
+                }
+            })),
+            ..Default::default()
+        });
+        let pid = "appsample:5";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
+        let guide = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert_eq!(guide.description, "By the door");
+        assert_eq!(guide.suggestion, Some((2, 2)));
+        let guide = wait_guide(|cb| {
+            fetcher.next_community_suggestion(pid, cb, None) == NextSuggestion::Queued
+        });
+        assert_eq!(guide.suggestion, Some((1, 2)));
+        assert!(guide.image_bytes.is_some());
+    }
+
+    #[test]
+    fn transient_image_failure_shows_text_and_retries_the_single_comment() {
+        let calls = AtomicUsize::new(0);
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(|_| {
+                Ok(json!({"data": {"comments": [
+                    {"content": "By the door", "lang": "en", "image": "/gim/comments/o3/5/image.jpg"}
+                ]}}))
+            })),
+            fetch_bytes: Some(Arc::new(move |_| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err("unavailable".to_owned())
+                } else {
+                    Ok(png_bytes(640, 360))
+                }
+            })),
+            ..Default::default()
+        });
+        let pid = "appsample:5";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
+        let guide = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert_eq!(guide.description, "By the door");
+        assert!(guide.image_url.is_empty());
+        assert!(guide.image_bytes.is_none());
+        let guide = wait_guide(|cb| {
+            fetcher.next_community_suggestion(pid, cb, None) == NextSuggestion::Queued
+        });
+        assert_eq!(guide.suggestion, Some((1, 1)));
+        assert_eq!(guide.description, "By the door");
+        assert!(guide.image_bytes.is_some());
+        assert_eq!(
+            fetcher.next_community_suggestion(pid, |_| {}, None),
+            NextSuggestion::Single
+        );
     }
 
     #[test]

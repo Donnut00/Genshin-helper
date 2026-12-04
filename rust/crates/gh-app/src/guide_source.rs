@@ -235,10 +235,14 @@ impl AppState {
             }
         }
 
+        let (official_text, official_image) = session.native_preview.as_ref().map_or(
+            (target.description.as_str(), target.image_url.as_str()),
+            |(text, image)| (text.as_str(), image.as_str()),
+        );
         if self.guide_fetcher.request_community_guide(
             &target.id,
-            &target.description,
-            &target.image_url,
+            official_text,
+            official_image,
             on_done(),
             None,
         ) {
@@ -1075,6 +1079,192 @@ mod tests {
         };
         assert_eq!(at(59)[GuideSource::AppSample as usize], Avail::No);
         assert_eq!(at(60)[GuideSource::AppSample as usize], Avail::Unknown);
+    }
+
+    #[tokio::test]
+    async fn delayed_comment_cannot_change_card_or_flash_after_a_b_a_target_switch() {
+        use std::sync::{Mutex, atomic::AtomicBool, mpsc::channel};
+
+        let root = std::env::temp_dir().join(format!("gh_comment_aba_{}", std::process::id()));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(640, 360)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let bytes = png.into_inner();
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let release_rx = Mutex::new(release_rx);
+        let delay_restart = Arc::new(AtomicBool::new(false));
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(|_| {
+                Ok(json!({"data": {"comments": [
+                    {"content": "First", "lang": "en", "image": "/gim/comments/o3/1/first.jpg"},
+                    {"content": "Second", "lang": "en", "image": "/gim/comments/o3/1/second.jpg"}
+                ]}}))
+            })),
+            fetch_bytes: Some({
+                let delay_restart = Arc::clone(&delay_restart);
+                Arc::new(move |url| {
+                    if url.ends_with("/second.jpg") || delay_restart.load(Ordering::Acquire) {
+                        entered_tx.send(url.to_owned()).unwrap();
+                        release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    }
+                    Ok(bytes.clone())
+                })
+            }),
+            ..Default::default()
+        });
+        let state = make_test_state_with_guide_fetcher(&root, fetcher);
+        let a = NavPin {
+            id: "appsample:1".into(),
+            description: "Official hint".into(),
+            map_id: 2,
+            lat: 100.0,
+            lng: 200.0,
+            ..Default::default()
+        };
+        let b = NavPin {
+            id: "appsample:2".into(),
+            lng: 260.0,
+            ..a.clone()
+        };
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(vec![a.clone(), b.clone()], true, None);
+            nav.compute_guidance(100.0, 200.5, None, 2, None, false, "TRACKING", "");
+        }
+        state
+            .guide_fetcher
+            .register_community_source(&a.id, CommunitySource::appsample("o3", "1").unwrap());
+        let wait_first = || async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state.nav_hud.flash_text().as_deref() != Some("Comment 1/2") {
+                assert!(Instant::now() < deadline, "first comment was not shown");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        assert_eq!(state.build_active_target_payload()["id"], a.id);
+        state.handle_nav_guide_next_hotkey();
+        wait_first().await;
+        state.handle_nav_guide_next_hotkey();
+        let entered = || entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(entered().ends_with("/second.jpg"));
+        state.handle_nav_next_hotkey();
+        assert_eq!(state.build_active_target_payload()["id"], b.id);
+        state.handle_nav_prev_hotkey();
+        assert_eq!(state.build_active_target_payload()["id"], a.id);
+        delay_restart.store(true, Ordering::Release);
+        state.handle_nav_guide_next_hotkey();
+        let snapshot = || {
+            let target = state.build_active_target_payload();
+            (
+                target["description"].clone(),
+                target["image_url"].clone(),
+                state.nav_hud.flash_text(),
+            )
+        };
+        let before = snapshot();
+        assert_eq!(before.0, a.description);
+        release_tx.send(()).unwrap();
+        // The worker has delivered the old A callback but cannot yet deliver the new one.
+        assert!(entered().ends_with("/first.jpg"));
+        let after = snapshot();
+        release_tx.send(()).unwrap();
+        assert_eq!(after, before);
+        wait_first().await;
+        close_test_state(&state, &root);
+    }
+
+    #[test]
+    fn native_comment_refetch_uses_provider_description_after_thread_eviction() {
+        use gh_net::pin_guide::MAX_CACHE;
+        use std::sync::mpsc::channel;
+
+        let root = std::env::temp_dir().join(format!("gh_comment_eviction_{}", std::process::id()));
+        let fetches = AtomicUsize::new(0);
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(move |url| {
+                if url.contains("docId=1&") && fetches.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Ok(
+                        json!({"data": {"comments": [{"content": "A comment", "lang": "en"}]}}),
+                    );
+                }
+                Ok(json!({"data": {"comments": []}}))
+            })),
+            ..Default::default()
+        });
+        let state = make_test_state_with_guide_fetcher(&root, fetcher);
+        let target = NavPin {
+            id: "appsample:1".into(),
+            description: "Official hint".into(),
+            map_id: 2,
+            lat: 100.0,
+            lng: 200.0,
+            ..Default::default()
+        };
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(vec![target.clone()], true, None);
+            nav.compute_guidance(100.0, 200.5, None, 2, None, false, "TRACKING", "");
+        }
+        state
+            .guide_fetcher
+            .register_community_source(&target.id, CommunitySource::appsample("o3", "1").unwrap());
+        state.show_native_comments(&target, false);
+        let current = || {
+            state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .get_pin(&target.id)
+                .unwrap()
+                .clone()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while current().description != "A comment" {
+            assert!(Instant::now() < deadline, "first comment was not shown");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for doc in 2..=MAX_CACHE + 2 {
+            let id = format!("appsample:{doc}");
+            state.guide_fetcher.register_community_source(
+                &id,
+                CommunitySource::appsample("o3", &doc.to_string()).unwrap(),
+            );
+            let (tx, rx) = channel();
+            assert!(state.guide_fetcher.request_community_guide(
+                &id,
+                "",
+                "",
+                move |guide| tx.send(guide).unwrap(),
+                None,
+            ));
+            assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().ok);
+        }
+        assert!(
+            state
+                .guide_fetcher
+                .community_position(&target.id, None)
+                .is_none()
+        );
+        let preview = current();
+        assert_eq!(preview.description, "A comment");
+        state.show_native_comments(&preview, false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let fallback = loop {
+            if let Some(guide) = state.guide_fetcher.get_cached(&target.id, None) {
+                break guide;
+            }
+            assert!(Instant::now() < deadline, "refetched guide was not cached");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(fallback.suggestion, None);
+        assert_eq!(fallback.description, target.description);
+        close_test_state(&state, &root);
     }
 
     #[test]

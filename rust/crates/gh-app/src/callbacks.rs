@@ -2308,7 +2308,14 @@ mod tests {
         assert_eq!(code, 200);
         assert!(state.guide_fetcher.has_community_source("appsample:107156"));
         let guidance = state.nav_controller.lock().unwrap().compute_guidance(
-            100.0, 200.5, Some(0.0), 2, None, false, "TRACKING", "",
+            100.0,
+            200.5,
+            Some(0.0),
+            2,
+            None,
+            false,
+            "TRACKING",
+            "",
         );
         assert_eq!(
             guidance.target.as_ref().map(|t| t.id.as_str()),
