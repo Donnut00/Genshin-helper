@@ -15,7 +15,7 @@ use gh_core::nav_controller::{NavPin, NavigationController, normalize_raw_nav_pi
 use gh_hud::nav_hud::{GuideOverride, HudPalette, guide_source_name};
 use gh_net::community_guide::CommunitySource;
 use gh_net::cross_map_service::{load_cached_hoyolab_points, refresh_hoyolab_points};
-use gh_net::pin_guide::{NextSuggestion, PinGuide, PinGuideFetcher};
+use gh_net::pin_guide::{NextSuggestion, PinGuide, PinGuideFetcher, Step};
 use serde_json::{Value, json};
 
 use crate::state::AppState;
@@ -173,7 +173,8 @@ impl AppState {
         self.nav_hud.set_guide_override(None);
     }
 
-    pub(crate) fn show_native_comments(self: &Arc<Self>, target: &NavPin, advance: bool) {
+    pub(crate) fn show_native_comments(self: &Arc<Self>, target: &NavPin, step: Step) {
+        let advance = step != Step::Reload;
         let mut nav = self
             .nav_controller
             .lock()
@@ -218,10 +219,14 @@ impl AppState {
         };
         if advance {
             session.comment_feedback = true;
-            match self
-                .guide_fetcher
-                .next_community_suggestion(&target.id, on_done(), None)
-            {
+            let queued = if step == Step::Prev {
+                self.guide_fetcher
+                    .prev_community_suggestion(&target.id, on_done(), None)
+            } else {
+                self.guide_fetcher
+                    .next_community_suggestion(&target.id, on_done(), None)
+            };
+            match queued {
                 NextSuggestion::Queued => {
                     self.nav_flash("hud.flash.guide_next_loading", HudPalette::Info, 1.6, &[]);
                     return;
@@ -520,7 +525,7 @@ impl AppState {
             .flatten();
         drop(nav);
         if let Some(target) = native_target {
-            self.show_native_comments(&target, false);
+            self.show_native_comments(&target, Step::Reload);
         }
         if let Some((lookup, request, spawn)) = lookup {
             if request {
@@ -807,6 +812,7 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::state::{dispatch_hotkey_action, make_test_state_with_guide_fetcher};
+    use gh_core::i18n::t;
     use gh_net::pin_guide::PinGuideConfig;
     use std::sync::atomic::AtomicUsize;
 
@@ -1069,6 +1075,133 @@ mod tests {
         close_test_state(&state, &root);
     }
 
+    fn prev_test_state(
+        name: &str,
+        comments: &[&str],
+    ) -> (Arc<AppState>, std::path::PathBuf, NavPin) {
+        let root = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
+        let comments: Vec<Value> = comments
+            .iter()
+            .map(|text| json!({"content": text, "lang": "en"}))
+            .collect();
+        let state = make_test_state_with_guide_fetcher(
+            &root,
+            PinGuideFetcher::with_config(PinGuideConfig {
+                fetch_json: Some(Arc::new(move |_| {
+                    Ok(json!({"data": {"comments": comments.clone()}}))
+                })),
+                ..Default::default()
+            }),
+        );
+        let target = NavPin {
+            id: "appsample:1".into(),
+            description: "Official hint".into(),
+            map_id: 2,
+            lat: 100.0,
+            lng: 200.0,
+            ..Default::default()
+        };
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(vec![target.clone()], true, None);
+            nav.compute_guidance(100.0, 200.5, None, 2, None, false, "TRACKING", "");
+        }
+        state
+            .guide_fetcher
+            .register_community_source(&target.id, CommunitySource::appsample("o3", "1").unwrap());
+        (state, root, target)
+    }
+
+    fn wait_flash(state: &Arc<AppState>, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.nav_hud.flash_text().as_deref() != Some(expected) {
+            assert!(
+                Instant::now() < deadline,
+                "expected flash {expected:?}, got {:?}",
+                state.nav_hud.flash_text()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn prev_comment_hotkey_steps_back_after_next_and_wraps() {
+        let (state, root, _) = prev_test_state("gh_comment_prev", &["one", "two", "three"]);
+        dispatch_hotkey_action(&state, "nav_guide_next");
+        wait_flash(&state, "Comment 1/3");
+        dispatch_hotkey_action(&state, "nav_guide_prev");
+        wait_flash(&state, "Comment 3/3");
+        dispatch_hotkey_action(&state, "nav_guide_prev");
+        wait_flash(&state, "Comment 2/3");
+        dispatch_hotkey_action(&state, "nav_guide_next");
+        wait_flash(&state, "Comment 3/3");
+        assert!(state.nav_hud.is_guide_open());
+        close_test_state(&state, &root);
+    }
+
+    #[test]
+    fn prev_comment_hotkey_is_a_noop_while_engine_inactive() {
+        let (state, root, _) = prev_test_state("gh_comment_prev_inactive", &["one", "two"]);
+        state.engine_active.store(false, Ordering::Release);
+        dispatch_hotkey_action(&state, "nav_guide_prev");
+        assert!(!state.nav_hud.is_guide_open());
+        assert_eq!(state.nav_hud.flash_text(), None);
+        close_test_state(&state, &root);
+    }
+
+    #[test]
+    fn prev_comment_hotkey_flashes_like_next_on_a_source_override() {
+        let (state, root, target) = prev_test_state("gh_comment_prev_override", &["one", "two"]);
+        {
+            let mut session = state.guide_session();
+            session.target_id = Some(target.id.clone());
+            session.cycle = Some((
+                target.id.clone(),
+                CycleState {
+                    native: GuideSource::AppSample,
+                    current: GuideSource::HoyoLab,
+                },
+            ));
+        }
+        dispatch_hotkey_action(&state, "nav_guide_prev");
+        assert_eq!(
+            state.nav_hud.flash_text(),
+            Some(t("hud.flash.guide_single", &[]))
+        );
+        close_test_state(&state, &root);
+    }
+
+    #[test]
+    fn prev_comment_hotkey_without_community_source_flashes_no_suggestions() {
+        let root =
+            std::env::temp_dir().join(format!("gh_comment_prev_none_{}", std::process::id()));
+        let state = make_test_state_with_guide_fetcher(
+            &root,
+            PinGuideFetcher::new_offline(Arc::new(|| "en".to_owned())),
+        );
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(
+                vec![NavPin {
+                    id: "101".into(),
+                    map_id: 2,
+                    lat: 100.0,
+                    lng: 200.0,
+                    ..Default::default()
+                }],
+                true,
+                None,
+            );
+            nav.compute_guidance(100.0, 200.5, None, 2, None, false, "TRACKING", "");
+        }
+        dispatch_hotkey_action(&state, "nav_guide_prev");
+        assert_eq!(
+            state.nav_hud.flash_text(),
+            Some(t("hud.flash.guide_no_suggestions", &[]))
+        );
+        close_test_state(&state, &root);
+    }
+
     #[test]
     fn guide_review_real_miss_expires_after_sixty_seconds() {
         let mut session = GuideSourceState::default();
@@ -1214,7 +1347,7 @@ mod tests {
         state
             .guide_fetcher
             .register_community_source(&target.id, CommunitySource::appsample("o3", "1").unwrap());
-        state.show_native_comments(&target, false);
+        state.show_native_comments(&target, Step::Reload);
         let current = || {
             state
                 .nav_controller
@@ -1253,7 +1386,7 @@ mod tests {
         );
         let preview = current();
         assert_eq!(preview.description, "A comment");
-        state.show_native_comments(&preview, false);
+        state.show_native_comments(&preview, Step::Reload);
         let deadline = Instant::now() + Duration::from_secs(5);
         let fallback = loop {
             if let Some(guide) = state.guide_fetcher.get_cached(&target.id, None) {

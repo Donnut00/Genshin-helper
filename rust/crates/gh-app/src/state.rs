@@ -39,7 +39,7 @@ use gh_hud::radar_map::{
 use gh_hud::toast::{HudToastOverlay, ToastKind};
 use gh_net::hd_assets::{HoyolabHdTileProvider, UndergroundOverlayProvider};
 use gh_net::lan_companion::LanCompanionServer;
-use gh_net::pin_guide::{HoYoLABLabelCatalog, PinGuide, PinGuideFetcher, PinIconCache};
+use gh_net::pin_guide::{HoYoLABLabelCatalog, PinGuide, PinGuideFetcher, PinIconCache, Step};
 use gh_net::sync_server::{HOTKEY_ACTIONS, SyncServer};
 use gh_win32::audio::AudioFeedback;
 use gh_win32::capture::WindowFinder;
@@ -132,6 +132,7 @@ pub fn dispatch_hotkey_action(state: &Arc<AppState>, action: &str) {
         "nav_undo" => state.handle_nav_undo_hotkey(),
         "nav_guide" => state.handle_nav_guide_hotkey(),
         "nav_guide_next" => state.handle_nav_guide_next_hotkey(),
+        "nav_guide_prev" => state.handle_nav_guide_prev_hotkey(),
         "nav_guide_source" => state.handle_nav_guide_source_hotkey(),
         "nav_next" => state.handle_nav_next_hotkey(),
         "nav_prev" => state.handle_nav_prev_hotkey(),
@@ -256,6 +257,7 @@ pub fn get_hotkey_field(cfg: &AppConfig, action: &str) -> String {
         "nav_undo" => cfg.hotkey_nav_undo.clone(),
         "nav_guide" => cfg.hotkey_nav_guide.clone(),
         "nav_guide_next" => cfg.hotkey_nav_guide_next.clone(),
+        "nav_guide_prev" => cfg.hotkey_nav_guide_prev.clone(),
         "nav_guide_source" => cfg.hotkey_nav_guide_source.clone(),
         "nav_next" => cfg.hotkey_nav_next.clone(),
         "nav_prev" => cfg.hotkey_nav_prev.clone(),
@@ -284,6 +286,7 @@ pub fn set_hotkey_field(cfg: &mut AppConfig, action: &str, new_hk: &str) -> bool
         "nav_undo" => cfg.hotkey_nav_undo = norm,
         "nav_guide" => cfg.hotkey_nav_guide = norm,
         "nav_guide_next" => cfg.hotkey_nav_guide_next = norm,
+        "nav_guide_prev" => cfg.hotkey_nav_guide_prev = norm,
         "nav_guide_source" => cfg.hotkey_nav_guide_source = norm,
         "nav_next" => cfg.hotkey_nav_next = norm,
         "nav_prev" => cfg.hotkey_nav_prev = norm,
@@ -1530,7 +1533,7 @@ impl AppState {
             return;
         };
         if self.guide_fetcher.has_community_source(&pin.id) && !self.guide_fetcher.is_offline() {
-            self.show_native_comments(pin, false);
+            self.show_native_comments(pin, Step::Reload);
             return;
         }
         if let Some(cached) = self.guide_fetcher.get_cached(&pin.id, None) {
@@ -1720,6 +1723,7 @@ impl AppState {
             "nav_undo",
             "nav_guide",
             "nav_guide_next",
+            "nav_guide_prev",
             "nav_guide_source",
             "nav_next",
             "nav_prev",
@@ -2528,7 +2532,25 @@ impl AppState {
             self.nav_flash("hud.flash.no_target", HudPalette::Warning, 2.6, &[]);
             return;
         };
-        self.show_native_comments(&pin, true);
+        self.show_native_comments(&pin, Step::Next);
+    }
+
+    /// Opens the guide and steps the current native AppSample comment ring backwards.
+    pub fn handle_nav_guide_prev_hotkey(self: &Arc<Self>) {
+        if !self.engine_active.load(Ordering::Acquire) {
+            return;
+        }
+        let cur = self
+            .nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_target()
+            .cloned();
+        let Some(pin) = cur else {
+            self.nav_flash("hud.flash.no_target", HudPalette::Warning, 2.6, &[]);
+            return;
+        };
+        self.show_native_comments(&pin, Step::Prev);
     }
 
     pub fn handle_nav_next_hotkey(&self) {

@@ -116,6 +116,8 @@ pub struct StatusResponse {
     pub display_name_nav_guide: String,
     pub hotkey_nav_guide_next: String,
     pub display_name_nav_guide_next: String,
+    pub hotkey_nav_guide_prev: String,
+    pub display_name_nav_guide_prev: String,
     pub hotkey_nav_guide_source: String,
     pub display_name_nav_guide_source: String,
     pub hotkey_nav_next: String,
@@ -205,6 +207,8 @@ impl StatusResponse {
             display_name_nav_guide: format_hotkey_display_name(&cfg.hotkey_nav_guide),
             hotkey_nav_guide_next: cfg.hotkey_nav_guide_next.clone(),
             display_name_nav_guide_next: format_hotkey_display_name(&cfg.hotkey_nav_guide_next),
+            hotkey_nav_guide_prev: cfg.hotkey_nav_guide_prev.clone(),
+            display_name_nav_guide_prev: format_hotkey_display_name(&cfg.hotkey_nav_guide_prev),
             hotkey_nav_guide_source: cfg.hotkey_nav_guide_source.clone(),
             display_name_nav_guide_source: format_hotkey_display_name(&cfg.hotkey_nav_guide_source),
             hotkey_nav_next: cfg.hotkey_nav_next.clone(),
@@ -403,7 +407,7 @@ mod tests {
         let status = StatusResponse::default();
         let val = serde_json::to_value(&status).expect("serialize StatusResponse");
         let obj = val.as_object().expect("json object");
-        assert_eq!(obj.len(), 64);
+        assert_eq!(obj.len(), 66);
         assert_eq!(obj["open_maps_on_start"], false);
         assert!(obj["app_session_id"].as_u64().unwrap() > 0);
         assert_eq!(
@@ -414,6 +418,8 @@ mod tests {
         assert_eq!(obj["display_name_nav_guide_source"], "Alt + K");
         assert_eq!(obj["hotkey_nav_guide_next"], "alt+n");
         assert_eq!(obj["display_name_nav_guide_next"], "Alt + N");
+        assert_eq!(obj["hotkey_nav_guide_prev"], "alt+shift+n");
+        assert_eq!(obj["display_name_nav_guide_prev"], "Alt + Shift + N");
         assert_eq!(obj["radar_enabled"], false);
         assert_eq!(obj["hotkey_radar_toggle"], "alt+`");
         assert_eq!(obj["hotkey_nav_unlock"], "alt+f6");

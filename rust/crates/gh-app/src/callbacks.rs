@@ -210,6 +210,15 @@ impl ServerCallbacks for AppServerCallbacks {
                 "display_name_nav_reset".into(),
                 Value::String(self.state.hotkey_mgr.get_display_name("nav_reset")),
             );
+            // Inserted here: the `json!` literal above is at the macro recursion limit.
+            m.insert(
+                "hotkey_nav_guide_prev".into(),
+                Value::String(cfg.hotkey_nav_guide_prev.clone()),
+            );
+            m.insert(
+                "display_name_nav_guide_prev".into(),
+                Value::String(self.state.hotkey_mgr.get_display_name("nav_guide_prev")),
+            );
             m.insert("app_update_mode".into(), Value::String(cfg.app_update_mode.clone()));
             m.insert(
                 "auto_check_app_updates".into(),

@@ -63,7 +63,7 @@ pub const TAB_VISIBLE_TTL_SECS: f64 = 20.0;
 /// Upper bound on tracked tab ids (oldest entries are pruned first).
 pub const TAB_VISIBILITY_MAXLEN: usize = 16;
 
-pub const HOTKEY_ACTIONS: [&str; 15] = [
+pub const HOTKEY_ACTIONS: [&str; 16] = [
     "sync",
     "debug",
     "switch",
@@ -71,6 +71,7 @@ pub const HOTKEY_ACTIONS: [&str; 15] = [
     "nav_undo",
     "nav_guide",
     "nav_guide_next",
+    "nav_guide_prev",
     "nav_guide_source",
     "nav_next",
     "nav_prev",
@@ -1924,6 +1925,7 @@ fn apply_standalone_hotkey(cfg: &mut AppConfig, action: &str, new_key: &str) -> 
         "nav_undo" => cfg.hotkey_nav_undo = norm.clone(),
         "nav_guide" => cfg.hotkey_nav_guide = norm.clone(),
         "nav_guide_next" => cfg.hotkey_nav_guide_next = norm.clone(),
+        "nav_guide_prev" => cfg.hotkey_nav_guide_prev = norm.clone(),
         "nav_guide_source" => cfg.hotkey_nav_guide_source = norm.clone(),
         "nav_next" => cfg.hotkey_nav_next = norm.clone(),
         "nav_prev" => cfg.hotkey_nav_prev = norm.clone(),
@@ -4747,15 +4749,16 @@ mod tests {
             );
         }
 
-        // 4. /status returns all 64 keys (Radar, nav_unlock, nav_guide_next, nav_prev/nav_reset)
+        // 4. /status returns all 66 keys (Radar, nav_unlock, nav_guide_next/prev, nav_prev/nav_reset)
         let r_st = cli.get(format!("{base}/status")).send().await.expect("status");
         assert_eq!(r_st.status(), 200);
         assert_cors_pna(r_st.headers());
         let st_json: Value = r_st.json().await.expect("status json");
-        assert_eq!(st_json.as_object().expect("obj").len(), 64);
+        assert_eq!(st_json.as_object().expect("obj").len(), 66);
         assert_eq!(st_json["hotkey_nav_guide_source"], "alt+k");
         assert_eq!(st_json["display_name_nav_guide_source"], "Alt + K");
         assert_eq!(st_json["hotkey_nav_guide_next"], "alt+n");
+        assert_eq!(st_json["hotkey_nav_guide_prev"], "alt+shift+n");
         assert_eq!(st_json["version"], "5.8.10");
         assert_eq!(st_json["script_version"], "v5.8.10");
         assert_eq!(st_json["radar_enabled"], false);

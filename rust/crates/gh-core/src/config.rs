@@ -20,6 +20,8 @@ pub const DEFAULT_HOTKEY_NAV_GUIDE: &str = "alt+h";
 /// Next community guide suggestion (N = next). `alt+g` is out: Genshin opens Tutorials on G even with Alt held.
 pub const DEFAULT_HOTKEY_NAV_GUIDE_NEXT: &str = "alt+n";
 pub const DEFAULT_HOTKEY_NAV_GUIDE_SOURCE: &str = "alt+k";
+/// Previous community guide suggestion (pairs with `alt+n` like `alt+shift+k` pairs with `alt+k`).
+pub const DEFAULT_HOTKEY_NAV_GUIDE_PREV: &str = "alt+shift+n";
 pub const DEFAULT_HOTKEY_NAV_NEXT: &str = "alt+e";
 pub const DEFAULT_HOTKEY_NAV_PREV: &str = "alt+r";
 pub const DEFAULT_HOTKEY_NAV_RESET: &str = "alt+f8";
@@ -321,6 +323,7 @@ pub struct AppConfig {
     pub hotkey_nav_undo: String,
     pub hotkey_nav_guide: String,
     pub hotkey_nav_guide_next: String,
+    pub hotkey_nav_guide_prev: String,
     pub hotkey_nav_guide_source: String,
     pub hotkey_nav_next: String,
     /// Previous target (counterpart of `hotkey_nav_next`).
@@ -383,6 +386,7 @@ impl Default for AppConfig {
             hotkey_nav_undo: DEFAULT_HOTKEY_NAV_UNDO.to_owned(),
             hotkey_nav_guide: DEFAULT_HOTKEY_NAV_GUIDE.to_owned(),
             hotkey_nav_guide_next: DEFAULT_HOTKEY_NAV_GUIDE_NEXT.to_owned(),
+            hotkey_nav_guide_prev: DEFAULT_HOTKEY_NAV_GUIDE_PREV.to_owned(),
             hotkey_nav_guide_source: DEFAULT_HOTKEY_NAV_GUIDE_SOURCE.to_owned(),
             hotkey_nav_next: DEFAULT_HOTKEY_NAV_NEXT.to_owned(),
             hotkey_nav_prev: DEFAULT_HOTKEY_NAV_PREV.to_owned(),
@@ -454,6 +458,8 @@ impl AppConfig {
         cfg.hotkey_nav_guide = parse_string_or(map.get("hotkey_nav_guide"), &cfg.hotkey_nav_guide);
         cfg.hotkey_nav_guide_next =
             parse_string_or(map.get("hotkey_nav_guide_next"), &cfg.hotkey_nav_guide_next);
+        cfg.hotkey_nav_guide_prev =
+            parse_string_or(map.get("hotkey_nav_guide_prev"), &cfg.hotkey_nav_guide_prev);
         cfg.hotkey_nav_guide_source = parse_string_or(
             map.get("hotkey_nav_guide_source"),
             &cfg.hotkey_nav_guide_source,
@@ -502,6 +508,13 @@ impl AppConfig {
         if !explicit_guide_source && cfg.hotkey_in_use(DEFAULT_HOTKEY_NAV_GUIDE_SOURCE) {
             // Never take a key the user already bound; leave the new action unbound.
             cfg.hotkey_nav_guide_source.clear();
+        }
+        let explicit_guide_prev = map
+            .get("hotkey_nav_guide_prev")
+            .and_then(Value::as_str)
+            .is_some_and(|raw| !normalize_hotkey(raw).is_empty());
+        if !explicit_guide_prev && cfg.guide_prev_default_taken() {
+            cfg.hotkey_nav_guide_prev.clear();
         }
 
         cfg.hotkey_suppress_conflicts = parse_bool_or(
@@ -568,6 +581,12 @@ impl AppConfig {
         cfg
     }
 
+    /// True when another action already holds the previous-comment default.
+    fn guide_prev_default_taken(&self) -> bool {
+        self.hotkey_in_use(DEFAULT_HOTKEY_NAV_GUIDE_PREV)
+            || normalize_hotkey(&self.hotkey_nav_guide_source) == DEFAULT_HOTKEY_NAV_GUIDE_PREV
+    }
+
     /// True when another action is already bound to `key` (used for new-action defaults).
     fn hotkey_in_use(&self, key: &str) -> bool {
         [
@@ -611,6 +630,12 @@ impl AppConfig {
         self.hotkey_nav_guide = non_empty_or(&self.hotkey_nav_guide, DEFAULT_HOTKEY_NAV_GUIDE);
         self.hotkey_nav_guide_next =
             non_empty_or(&self.hotkey_nav_guide_next, DEFAULT_HOTKEY_NAV_GUIDE_NEXT);
+        self.hotkey_nav_guide_prev =
+            if self.hotkey_nav_guide_prev.is_empty() && self.guide_prev_default_taken() {
+                String::new()
+            } else {
+                non_empty_or(&self.hotkey_nav_guide_prev, DEFAULT_HOTKEY_NAV_GUIDE_PREV)
+            };
         self.hotkey_nav_guide_source = if self.hotkey_nav_guide_source.is_empty()
             && self.hotkey_in_use(DEFAULT_HOTKEY_NAV_GUIDE_SOURCE)
         {
@@ -1189,6 +1214,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(explicit.hotkey_nav_guide_source, "alt+i");
+    }
+
+    #[test]
+    fn guide_prev_hotkey_default_conflict_and_explicit() {
+        assert_eq!(DEFAULT_HOTKEY_NAV_GUIDE_PREV, "alt+shift+n");
+        assert_eq!(AppConfig::default().hotkey_nav_guide_prev, "alt+shift+n");
+        // Missing key keeps the default; empty value falls back to it too.
+        for json in [r#"{}"#, r#"{"hotkey_nav_guide_prev":""}"#] {
+            let cfg = AppConfig::from_json_str(json).unwrap();
+            assert_eq!(cfg.hotkey_nav_guide_prev, "alt+shift+n", "{json}");
+        }
+        // A user's existing Alt+Shift+N binding is never stolen: the new action stays unbound.
+        for json in [
+            r#"{"hotkey_nav_mark":" ALT+SHIFT+N ","hotkey_profile_version":2}"#,
+            r#"{"hotkey_nav_guide_source":"alt+shift+n","hotkey_profile_version":2}"#,
+        ] {
+            let cfg = AppConfig::from_json_str(json).unwrap();
+            assert!(cfg.hotkey_nav_guide_prev.is_empty(), "{json}");
+            let saved = serde_json::to_string(&cfg).unwrap();
+            assert!(
+                AppConfig::from_json_str(&saved)
+                    .unwrap()
+                    .hotkey_nav_guide_prev
+                    .is_empty()
+            );
+        }
+        // An explicit binding survives and is normalized.
+        let cfg = AppConfig::from_json_str(
+            r#"{"hotkey_nav_mark":"alt+shift+n","hotkey_profile_version":2,"hotkey_nav_guide_prev":" ALT+I "}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.hotkey_nav_guide_prev, "alt+i");
     }
 
     #[test]
