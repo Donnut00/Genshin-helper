@@ -5130,12 +5130,18 @@ impl NavMiniHud {
 
     /// Text of the flash line currently set (expired or not), so tests can see it.
     pub fn flash_text(&self) -> Option<String> {
+        self.flash_request().map(|(text, _)| text)
+    }
+
+    /// Snapshot of the flash request for tests. Without starting the HUD window,
+    /// no render tick clears an expired request, so this is independent of timing.
+    pub fn flash_request(&self) -> Option<(String, HudPalette)> {
         self.shared
             .lock()
             .expect("nav hud shared lock poisoned")
             .flash
             .as_ref()
-            .map(|f| f.text.clone())
+            .map(|f| (f.text.clone(), f.kind))
     }
 
     pub fn flash(&self, text: &str, kind: HudPalette, duration_s: f64) {

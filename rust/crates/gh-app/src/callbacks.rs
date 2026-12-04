@@ -1385,19 +1385,27 @@ mod tests {
 
         let state = make_test_state(&tmp_root);
         let cb = AppServerCallbacks::new(Arc::clone(&state));
-        state
-            .nav_hud
-            .update(Default::default(), None, None, None, None, None, None, 0.0, None, None);
+        // Leave the HUD window unstarted: verify the callback's flash request,
+        // not a render frame that can be missed or overwritten after expiry.
+        let is_collected = || {
+            state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .collected_ids
+                .contains("101")
+        };
+        let warning = gh_hud::nav_hud::HudPalette::Warning;
 
         {
             let mut nav = state.nav_controller.lock().unwrap();
             let pin = NavPin::new("101", "Test Chest", 10.0, 20.0);
             nav.set_pins(vec![pin], true, None);
             nav.mark_collected(Some("101"));
-            assert!(nav.collected_ids.contains("101"));
         }
+        assert!(is_collected());
 
-        // Unmark failure must NOT roll back into collected, and must flash web_unmark_failed.
+        // Only a failed mark should roll back a collected pin.
         let handled_unmark = cb
             .on_action_feedback(&json!({
                 "event_type": "NAV_MARK",
@@ -1408,21 +1416,12 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(handled_unmark, json!(true));
+        assert!(is_collected());
+        assert_eq!(
+            state.nav_hud.flash_request(),
+            Some((t("hud.flash.web_unmark_failed", &[]), warning))
+        );
 
-        let want_unmark = t("hud.flash.web_unmark_failed", &[]);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while std::time::Instant::now() < deadline {
-            if state.nav_hud.last_render_meta().subtitle == want_unmark {
-                break;
-            }
-            let rem = deadline.saturating_duration_since(std::time::Instant::now());
-            state.nav_hud.wait_for_render_meta(rem, |m| m.subtitle == want_unmark);
-        }
-        let meta_unmark = state.nav_hud.last_render_meta();
-        assert_eq!(meta_unmark.subtitle, want_unmark);
-        assert_eq!(meta_unmark.palette, gh_hud::nav_hud::HudPalette::Warning);
-
-        // Mark failure rolls back collected pin and flashes web_failed.
         let handled_mark = cb
             .on_action_feedback(&json!({
                 "event_type": "NAV_MARK",
@@ -1433,27 +1432,11 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(handled_mark, json!(true));
-        assert!(
-            !state
-                .nav_controller
-                .lock()
-                .unwrap()
-                .collected_ids
-                .contains("101")
+        assert!(!is_collected());
+        assert_eq!(
+            state.nav_hud.flash_request(),
+            Some((t("hud.flash.web_failed", &[]), warning))
         );
-
-        let want_mark = t("hud.flash.web_failed", &[]);
-        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while std::time::Instant::now() < deadline2 {
-            if state.nav_hud.last_render_meta().subtitle == want_mark {
-                break;
-            }
-            let rem = deadline2.saturating_duration_since(std::time::Instant::now());
-            state.nav_hud.wait_for_render_meta(rem, |m| m.subtitle == want_mark);
-        }
-        let meta_mark = state.nav_hud.last_render_meta();
-        assert_eq!(meta_mark.subtitle, want_mark);
-        assert_eq!(meta_mark.palette, gh_hud::nav_hud::HudPalette::Warning);
 
         state.nav_hud.close();
         state.hud_toast.close();
