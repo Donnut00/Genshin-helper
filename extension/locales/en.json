@@ -303,6 +303,7 @@
   "popup.hotkeys.nav_guide_title": "Guide card",
   "popup.hotkeys.nav_guide_next_title": "Next guide tip",
   "popup.hotkeys.nav_guide_prev_title": "Previous guide tip",
+  "popup.hotkeys.unassigned": "Unassigned",
   "popup.hotkeys.nav_guide_source_title": "Guide source",
   "popup.hotkeys.nav_next_title": "Next target",
   "popup.hotkeys.nav_layout_title": "Move HUD",

@@ -1851,6 +1851,25 @@ impl ConflictAdvisor for HotkeyConflictAdvisor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn core_canonical_hotkey_matches_hook_normalisation() {
+        for combo in [
+            "shift+alt+n",
+            "Menu+Shift+N",
+            "SHIFT + ALT + N",
+            "alt-shift-n",
+            "alt+shift+alt+n",
+            "control+shift+k",
+            "alt+f11",
+            "",
+        ] {
+            assert_eq!(
+                gh_core::config::canonical_hotkey(combo),
+                normalize_hotkey(combo)
+            );
+        }
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -1814,8 +1814,8 @@ a:focus-visible,
 .recorder-group--compact {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 4px 10px;
+  gap: 2px;
+  padding: 2px 10px;
   min-width: 0;
   border-bottom: 1px solid var(--obs-border);
 }
@@ -1845,7 +1845,7 @@ a:focus-visible,
 }
 
 .recorder-group--compact .recorder-box {
-  height: 22px;
+  height: 20px;
   min-width: 64px;
   padding: 0 7px;
   overflow: hidden;

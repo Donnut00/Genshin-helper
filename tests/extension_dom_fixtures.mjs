@@ -418,7 +418,9 @@ async function main() {
         getURL: (path) => path,
         sendMessage(msg, reply) {
           window.__popupRequests.push(msg);
-          const status = { language: 'en', engine_active: true };
+          // Prev is unassigned because its default is taken by another action.
+          const status = { language: 'en', engine_active: true,
+            hotkey_nav_mark: 'alt+shift+n', hotkey_nav_guide_prev: '' };
           if (msg.kind === 'GET_STATE') reply({ connected: true, engineActive: true, lastStatus: status });
           else if (msg.path === '/status') reply({ ok: true, data: status });
           else if (msg.path === '/set_hotkeys') reply({ ok: true, data: { results: {
@@ -434,6 +436,7 @@ async function main() {
     await page.send('Page.navigate', { url: pathToFileURL(join(ROOT, 'extension', 'popup.html')).href });
     await popupLoad;
     const guideRecorder = await page.eval(`(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300)); // popup init + /status render
       document.getElementById('tab-btn-settings').click();
       const box = document.getElementById('rec-box-nav_guide_source');
       if (!box) return { error: 'Guide source recorder is missing' };
@@ -452,13 +455,16 @@ async function main() {
         page.scrollWidth <= page.clientWidth && page.scrollHeight <= page.clientHeight &&
         viewport.scrollHeight <= viewport.clientHeight && !panel.hidden &&
         panel.scrollWidth <= panel.clientWidth && scrolling.length === 0;
+      const prevDisplayBefore = document.getElementById('rec-display-nav_guide_prev').textContent;
       const save = document.getElementById('btn-save-hotkeys');
       box.click();
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', code: 'KeyJ', altKey: true, bubbles: true }));
       save.click();
       await new Promise((resolve) => setTimeout(resolve, 50));
       const saved = window.__popupRequests.find((req) => req.path === '/set_hotkeys');
-      return { title, defaultKey, layoutOk, viewport: [viewport.scrollHeight, viewport.clientHeight],
+      const prevDisplay = prevDisplayBefore;
+      const prevOmitted = Boolean(saved) && !('hotkey_nav_guide_prev' in saved.body);
+      return { title, defaultKey, layoutOk, prevDisplay, prevOmitted, viewport: [viewport.scrollHeight, viewport.clientHeight],
         scrolling,
         page: [page.scrollWidth, page.scrollHeight, page.clientWidth, page.clientHeight],
         panel: [panel.scrollWidth, panel.scrollHeight, panel.clientWidth, panel.clientHeight],
@@ -467,7 +473,8 @@ async function main() {
     })()`);
     const guideOk = guideRecorder.title === 'Guide source' && guideRecorder.defaultKey === 'Alt + K' &&
       guideRecorder.layoutOk && guideRecorder.savedKey === 'alt+j' && guideRecorder.display === 'Alt + J' &&
-      guideRecorder.buttonIconIntact;
+      guideRecorder.buttonIconIntact &&
+      guideRecorder.prevDisplay === 'Unassigned' && guideRecorder.prevOmitted;
     counts[guideOk ? 'pass' : 'fail']++;
     console.log(`  [${guideOk ? 'pass' : 'fail'}] guide_source_popup_recorder: ${JSON.stringify(guideRecorder)}`);
   } finally {

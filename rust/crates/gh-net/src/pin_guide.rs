@@ -882,20 +882,23 @@ impl PinGuideFetcher {
         let Some(source) = st.community_sources.get(&pid).cloned() else {
             return NextSuggestion::Unavailable;
         };
-        let Some(thread) = st.community_threads.get(&key) else {
-            return NextSuggestion::Unavailable;
-        };
-        match thread.page.comments.len() {
-            0 => return NextSuggestion::Unavailable,
-            1 if thread.index.is_some()
-                && (thread.page.comments[0].image_url.is_empty()
-                    || st.cache.iter().any(|(k, guide)| {
-                        k == &key && guide.image_url == thread.page.comments[0].image_url
-                    })) =>
-            {
-                return NextSuggestion::Single;
-            }
-            _ => {}
+        // Prev may be the first action on a pin: the worker then loads the thread and
+        // starts from the last comment. Next keeps the official Reload fallback.
+        match st.community_threads.get(&key) {
+            None if step == Step::Prev => {}
+            None => return NextSuggestion::Unavailable,
+            Some(thread) => match thread.page.comments.len() {
+                0 => return NextSuggestion::Unavailable,
+                1 if thread.index.is_some()
+                    && (thread.page.comments[0].image_url.is_empty()
+                        || st.cache.iter().any(|(k, guide)| {
+                            k == &key && guide.image_url == thread.page.comments[0].image_url
+                        })) =>
+                {
+                    return NextSuggestion::Single;
+                }
+                _ => {}
+            },
         }
         if st.stopped {
             return NextSuggestion::Unavailable;
@@ -4015,6 +4018,21 @@ mod tests {
         // Prev from "no card shown" (position reset) shows the last comment.
         fetcher.reset_community_position(pid);
         assert_eq!(prev().suggestion, Some((5, 5)));
+        assert_eq!(json_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn prev_as_first_action_shows_the_last_comment() {
+        let json_calls = Arc::new(AtomicUsize::new(0));
+        let fetcher = community_fetcher(Arc::clone(&json_calls));
+        let pid = "appsample:900";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o17", "900").unwrap());
+        // No thread loaded yet: Prev must still queue and start from the last card.
+        let last = wait_guide(|cb| {
+            fetcher.prev_community_suggestion(pid, cb, None) == NextSuggestion::Queued
+        });
+        assert_eq!(last.suggestion, Some((5, 5)));
+        assert_eq!(last.description, "next to the stairs");
         assert_eq!(json_calls.load(Ordering::SeqCst), 1);
     }
 

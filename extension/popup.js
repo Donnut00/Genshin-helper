@@ -322,6 +322,11 @@ document.addEventListener('DOMContentLoaded', () => {
     if (toggleHudCapture) toggleHudCapture.disabled = !enabled;
   }
 
+  function unassignedHotkeyText() {
+    const text = t('popup.hotkeys.unassigned');
+    return text === 'popup.hotkeys.unassigned' ? 'Unassigned' : text; // bundle not loaded yet
+  }
+
   function applyLanguageToPopup() {
     if (window.GHI18n && typeof window.GHI18n.applyDom === 'function') {
       window.GHI18n.applyDom(document);
@@ -335,6 +340,10 @@ document.addEventListener('DOMContentLoaded', () => {
         rec.badge.textContent = t('popup.hotkeys.badge_unsaved');
       } else {
         rec.badge.textContent = t('popup.hotkeys.badge_change');
+      }
+      if (!rec.val && !rec.box.classList.contains('is-recording')) {
+        rec.displayText = unassignedHotkeyText();
+        rec.display.textContent = rec.displayText;
       }
     }
     if (!diagHasCustomStatus) {
@@ -569,7 +578,12 @@ document.addEventListener('DOMContentLoaded', () => {
       const rec = recorders[m.key];
       if (!rec) continue;
       if (m.raw) rec.val = String(m.raw).trim().toLowerCase();
-      if (m.disp) {
+      if (m.key === 'nav_guide_prev' && typeof m.raw === 'string' && !m.raw.trim()) {
+        // The backend left Prev unbound (its default belongs to another action).
+        rec.val = '';
+        rec.displayText = unassignedHotkeyText();
+        rec.display.textContent = rec.displayText;
+      } else if (m.disp) {
         rec.displayText = String(m.disp).trim();
         rec.display.textContent = rec.displayText;
       }
@@ -2060,7 +2074,9 @@ document.addEventListener('DOMContentLoaded', () => {
     for (const act of HOTKEY_ACTIONS) {
       const rec = recorders[act];
       if (!rec) continue;
-      payload[`hotkey_${act}`] = (rec.val || '').trim().toLowerCase();
+      const val = (rec.val || '').trim().toLowerCase();
+      if (act === 'nav_guide_prev' && !val) continue; // unassigned: leave it unbound
+      payload[`hotkey_${act}`] = val;
     }
 
     if (Object.values(payload).some((v) => !v)) {

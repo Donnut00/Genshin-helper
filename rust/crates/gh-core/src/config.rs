@@ -608,7 +608,7 @@ impl AppConfig {
     /// True when another action already holds the previous-comment default.
     fn guide_prev_default_taken(&self) -> bool {
         self.hotkey_in_use(DEFAULT_HOTKEY_NAV_GUIDE_PREV)
-            || normalize_hotkey(&self.hotkey_nav_guide_source) == DEFAULT_HOTKEY_NAV_GUIDE_PREV
+            || canonical_hotkey(&self.hotkey_nav_guide_source) == DEFAULT_HOTKEY_NAV_GUIDE_PREV
     }
 
     /// True when another action is already bound to `key` (used for new-action defaults).
@@ -630,7 +630,7 @@ impl AppConfig {
             &self.hotkey_radar_toggle,
         ]
         .into_iter()
-        .any(|bound| normalize_hotkey(bound) == key)
+        .any(|bound| canonical_hotkey(bound) == canonical_hotkey(key))
     }
 
     /// Normalizes, clamps, and validates fields identically to `src/config.py`.
@@ -829,6 +829,39 @@ impl AppConfig {
 
 fn normalize_hotkey(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
+}
+
+/// Canonical combo (`ctrl+alt+shift+<key>`) for conflict checks.
+///
+/// Mirrors the hotkey hook's `gh_win32::hotkey_conflicts::normalize_hotkey` for keyboard
+/// combos (gh-win32 depends on gh-core, so the hook parser cannot be called from here; a
+/// parity test in gh-win32 pins the two together). Mouse aliases are not resolved.
+pub fn canonical_hotkey(raw: &str) -> String {
+    let lower = normalize_hotkey(raw);
+    let (mut ctrl, mut alt, mut shift) = (false, false, false);
+    let mut key = "";
+    for tok in lower
+        .split(['+', '-'])
+        .flat_map(str::split_whitespace)
+        .filter(|t| !t.is_empty())
+    {
+        match tok {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "menu" => alt = true,
+            "shift" => shift = true,
+            other => key = other,
+        }
+    }
+    let mut parts = Vec::with_capacity(4);
+    for (on, name) in [(ctrl, "ctrl"), (alt, "alt"), (shift, "shift")] {
+        if on {
+            parts.push(name);
+        }
+    }
+    if !key.is_empty() {
+        parts.push(key);
+    }
+    parts.join("+")
 }
 
 fn non_empty_or(raw: &str, fallback: &str) -> String {
@@ -1238,6 +1271,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(explicit.hotkey_nav_guide_source, "alt+i");
+    }
+
+    #[test]
+    fn guide_prev_stays_unbound_for_equivalent_alt_shift_n_spellings() {
+        for taken in [
+            "shift+alt+n",
+            "Menu+Shift+N",
+            "SHIFT + ALT + N",
+            "alt-shift-n",
+            "alt+shift+alt+n",
+        ] {
+            for field in ["hotkey_nav_mark", "hotkey_nav_guide_source"] {
+                let json = format!(r#"{{"{field}":"{taken}","hotkey_profile_version":2}}"#);
+                let cfg = AppConfig::from_json_str(&json).unwrap();
+                assert!(cfg.hotkey_nav_guide_prev.is_empty(), "{json}");
+            }
+        }
+        // A different combo does not block the default.
+        let cfg =
+            AppConfig::from_json_str(r#"{"hotkey_nav_mark":"alt+n","hotkey_profile_version":2}"#)
+                .unwrap();
+        assert_eq!(cfg.hotkey_nav_guide_prev, "alt+shift+n");
+    }
+
+    #[test]
+    fn canonical_hotkey_orders_modifiers_and_resolves_aliases() {
+        assert_eq!(canonical_hotkey("Shift+Menu+N"), "alt+shift+n");
+        assert_eq!(canonical_hotkey(" control + shift - k "), "ctrl+shift+k");
+        assert_eq!(canonical_hotkey("alt+alt+f11"), "alt+f11");
+        assert_eq!(canonical_hotkey(""), "");
     }
 
     #[test]
