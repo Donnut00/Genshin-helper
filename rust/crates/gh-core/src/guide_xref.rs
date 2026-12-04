@@ -362,6 +362,47 @@ mod tests {
     }
 
     #[test]
+    fn guide_xref_matches_kongying_objective_title_to_chest_reward() {
+        // Kongying guest pin 1288 (provider fixture) and HoYoLAB point 2129.
+        let kongying = NavPin {
+            id: "kongying:1288".into(),
+            category: "击败魔物".into(),
+            description: "在此处击败【丘丘人】解锁【精致的宝箱】".into(),
+            map_id: 2,
+            lat: 243.03416172185507,
+            lng: -155.67105709592437,
+            ..Default::default()
+        };
+        let hoyo = NavPin {
+            id: "2129".into(),
+            label_id: Some(44),
+            category: "Exquisite Chest".into(),
+            map_id: 2,
+            lat: 235.00148487165234,
+            lng: -152.0,
+            ..Default::default()
+        };
+        let decoy = NavPin {
+            id: "4095".into(),
+            label_id: Some(55),
+            category: "Hilichurl".into(),
+            lat: 239.3813864499698,
+            lng: -152.89926225455383,
+            ..hoyo.clone()
+        };
+        let reg = CategoryRegistry::embedded();
+        let opts = MatchOptions::default();
+        assert_eq!(
+            find_counterpart(&kongying, &[decoy, hoyo.clone()], reg, opts).map(|p| p.id),
+            Some(hoyo.id.clone()),
+        );
+        assert_eq!(
+            find_counterpart(&hoyo, std::slice::from_ref(&kongying), reg, opts).map(|p| p.id),
+            Some(kongying.id),
+        );
+    }
+
+    #[test]
     fn guide_xref_fallback_requires_nonempty_normalized_categories() {
         let reg = registry();
         let opts = MatchOptions {

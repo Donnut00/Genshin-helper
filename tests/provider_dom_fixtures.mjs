@@ -1091,6 +1091,27 @@ async function main() {
     record('guide_candidates_utf8_and_pin_caps_nearest_first_field_filter_and_marked_inclusion',
       guideProperties.errors.length === 0, JSON.stringify(guideProperties));
 
+    const hiddenGuide = await page.eval(`(async () => {
+      const { store } = window.__ghFixtureHandles;
+      const original = store.getState();
+      try {
+        // Pin 301 remains in the catalog even if the secondary tab has Anemoculus disabled.
+        store.setState({ types: ['o6'], markers: [] });
+        window.__ghSendServerEvent({ type: 'ACTIVE_TARGET_UPDATED', active_target: {
+          id: '76', map_id: 2, lat: -550.8450886389103, lng: -1051
+        } });
+        await new Promise((resolve) => setTimeout(resolve, 420));
+        const body = window.__ghRequests.find((r) => r.path === '/guide_candidates' && r.body.target_id === '76')?.body;
+        return {
+          sent: body?.pins.some((pin) => pin.id === 'appsample:301' && pin.community_guide === true),
+          staysHidden: !window.__GH_BRIDGE__.queryNearbyUncollectedPins().some((pin) => pin.id === 'appsample:301')
+        };
+      } finally {
+        store.setState({ types: original.types, markers: original.markers });
+      }
+    })()`);
+    record('appsample_guide_lookup_ignores_secondary_tab_category_filters', hiddenGuide.sent && hiddenGuide.staysHidden, JSON.stringify(hiddenGuide));
+
     // Honest live-schema check: surface AppSample pins have zoom level=6 and NO layer; underground pins have layer.{groupId,floorId}
     const asUgAccurate = Boolean(
       asPinsRes.surfacePin301Ug && asPinsRes.surfacePin301Ug.is_underground === false &&

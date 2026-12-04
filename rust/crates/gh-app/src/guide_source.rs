@@ -714,6 +714,125 @@ mod tests {
     }
 
     #[test]
+    fn guide_source_browser_timeout_does_not_block_hoyolab_on_next_press() {
+        let root = std::env::temp_dir().join(format!("gh_guide_skip_{}", std::process::id()));
+        let state = make_test_state_with_guide_fetcher(
+            &root,
+            PinGuideFetcher::with_config(PinGuideConfig {
+                fetch_json: Some(Arc::new(|url| {
+                    assert!(url.contains("point_id=76"));
+                    Ok(json!({"retcode":0, "data":{"info":{"content":"HoYoLAB hint"}}}))
+                })),
+                ..Default::default()
+            }),
+        );
+        // AppSample fixture 301 is 0.05 canonical px from HoYoLAB point 76.
+        let target = NavPin {
+            id: "appsample:301".into(),
+            label_id: Some(5),
+            category: "Anemoculus".into(),
+            map_id: 2,
+            lat: -550.8960858442177,
+            lng: -1050.9810838480585,
+            ..Default::default()
+        };
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(vec![target.clone()], true, None);
+            nav.compute_guidance(target.lat, target.lng, None, 2, None, false, "TRACKING", "");
+        }
+        state.nav_hud.set_guide_open(true, None);
+        {
+            let mut session = state.guide_session();
+            session.cycle = Some((
+                target.id.clone(),
+                CycleState {
+                    native: GuideSource::AppSample,
+                    current: GuideSource::Kongying,
+                },
+            ));
+        }
+        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_pts_map2_v1.json"),
+            r#"{"data":{"label_list":[{"id":5,"name":"Anemoculus"}],"point_list":[{"id":76,"label_id":5,"x_pos":-1051,"y_pos":-550.8450886389103}]}}"#,
+        ).unwrap();
+        state.resolve_guide(
+            Lookup {
+                target,
+                source: GuideSource::Kongying,
+                generation: 0,
+            },
+            Found::TimedOut,
+        );
+        dispatch_hotkey_action(&state, "nav_guide_source");
+        let selected = state.guide_session().cycle.as_ref().unwrap().1.current;
+        assert_eq!(selected, GuideSource::HoyoLab);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.guide_session().foreign[GuideSource::HoyoLab as usize].is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "HoYoLAB guide did not resolve: {:?}",
+                state.nav_hud.flash_text()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        close_test_state(&state, &root);
+    }
+
+    #[test]
+    fn guide_source_loads_appsample_community_only_counterpart() {
+        let root = std::env::temp_dir().join(format!("gh_guide_comments_{}", std::process::id()));
+        let state = make_test_state_with_guide_fetcher(
+            &root,
+            PinGuideFetcher::with_config(PinGuideConfig {
+                lang_getter: Arc::new(|| "en".to_owned()),
+                fetch_json: Some(Arc::new(|url| {
+                    assert!(url.contains("collection=o5&docId=301"), "{url}");
+                    Ok(json!({"data": {"summary": {"content": "Above the ledge."}}}))
+                })),
+                ..Default::default()
+            }),
+        );
+        let target = NavPin {
+            id: "76".into(),
+            category: "Anemoculus".into(),
+            label_id: Some(5),
+            map_id: 2,
+            lat: -550.8450886389103,
+            lng: -1051.0,
+            ..Default::default()
+        };
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(vec![target.clone()], true, None);
+            nav.compute_guidance(target.lat, target.lng, None, 2, None, false, "TRACKING", "");
+        }
+        state.guide_session().cycle = Some((
+            target.id.clone(),
+            CycleState {
+                native: GuideSource::HoyoLab,
+                current: GuideSource::AppSample,
+            },
+        ));
+        assert_eq!(state.store_guide_candidates(&json!({
+            "provider_id": "appsample", "target_id": "76", "map_id": 2,
+            "pins": [{"id": "appsample:301", "lat": -550.8960858442177, "lng": -1050.9810838480585,
+                "category": "Anemoculus", "label_id": 5, "type_code": "o5", "community_guide": true}]
+        }))["stored"], 1);
+        let found = state.lookup_guide(&Lookup {
+            target,
+            source: GuideSource::AppSample,
+            generation: 0,
+        });
+        assert!(
+            matches!(found, Found::Guide(ref g) if g.description == "Above the ledge."),
+            "a matched pin with an AppSample comments guide was reported missing"
+        );
+        close_test_state(&state, &root);
+    }
+
+    #[test]
     fn guide_review_real_miss_expires_after_sixty_seconds() {
         let mut session = GuideSourceState::default();
         let missed_at = Instant::now();
