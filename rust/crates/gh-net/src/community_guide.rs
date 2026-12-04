@@ -1,16 +1,8 @@
 //! Community guides for third-party map pins (AppSample).
 //!
-//! An AppSample pin popup shows a short summary and players' screenshots, which come from the
-//! site's public comments cache (`cache-v2.lemonapi.com/comments/v2`), not from the marker data.
-//! This module turns that thread into an ordered list of guide suggestions:
-//!
-//! 1. the official item image (`catalog.markerImageUrl`), when the extension sent one;
-//! 2. player screenshots, highest votes first, the same order the site shows them.
-//!
-//! The player can step through the list with the "next guide suggestion" hotkey to skip memes
-//! and unrelated photos. Only plain junk is dropped up front: comments without a screenshot,
-//! negative votes, malformed image paths, and (after download) images that are too small or
-//! not landscape, which are almost never game screenshots.
+//! The first page of the site's comments cache supplies an ordered list of comments.
+//! Each card contains its own localized or English text and/or a screenshot. The site
+//! summary and official item image are a fallback outside that list.
 //!
 //! Text follows the HoYoLAB guide rules (`pin_guide::fetch_sync_inner`): the player's language,
 //! then English, and never CJK-only text in the English HUD.
@@ -21,8 +13,6 @@ use serde_json::Value;
 pub const APPSAMPLE_COMMENTS_BASE: &str = "https://cache-v2.lemonapi.com/comments/v2";
 /// Host that serves AppSample comment screenshots (`/gim/comments/<type>/<id>/<file>`).
 pub const APPSAMPLE_MEDIA_BASE: &str = "https://game-cdn.appsample.com";
-/// Upper bound on suggestions kept per pin.
-pub const MAX_SUGGESTIONS: usize = 20;
 /// Smallest screenshot accepted, in pixels.
 pub const MIN_SCREENSHOT_W: u32 = 480;
 pub const MIN_SCREENSHOT_H: u32 = 270;
@@ -68,12 +58,16 @@ impl CommunitySource {
 /// One guide the player can see for a pin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuideSuggestion {
-    /// Text shown under the image (summary and/or the comment's own words).
+    /// The comment’s own words, or the summary/official text on a fallback card.
     pub text: String,
     /// Allowlisted HTTPS image URL, or empty for a text-only guide.
     pub image_url: String,
-    /// The site's own item image: exempt from the screenshot shape check.
-    pub official: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CommentPage {
+    pub comments: Vec<GuideSuggestion>,
+    pub fallback: Option<GuideSuggestion>,
 }
 
 /// `true` when more than 30% of the letters are Chinese, Japanese or Korean.
@@ -179,25 +173,14 @@ pub fn comment_image_url(path: &str) -> Option<String> {
         .then(|| format!("{APPSAMPLE_MEDIA_BASE}{p}"))
 }
 
-fn join_text(summary: &str, own: &str) -> String {
-    match (summary.is_empty(), own.is_empty()) {
-        (false, false) if !summary.eq_ignore_ascii_case(own) => format!("{summary}\n\u{201C}{own}\u{201D}"),
-        (false, _) => summary.to_owned(),
-        (true, false) => own.to_owned(),
-        (true, true) => String::new(),
-    }
-}
-
-/// Builds the ordered suggestion list from a comments-cache response.
-///
-/// `lang_tag` is the HUD's HoYoLAB tag (`en-us`). `official_text` / `official_image`
-/// are what the extension already sent for the pin (the image is the site's item picture).
+/// Builds the first-page comment ring and its separate official/summary fallback.
+/// `lang_tag` is the HUD's HoYoLAB tag (`en-us`). The caller allowlists the official image.
 pub fn build_suggestions(
     body: &Value,
     lang_tag: &str,
     official_text: &str,
     official_image: &str,
-) -> Vec<GuideSuggestion> {
+) -> CommentPage {
     let short = lang_tag.split('-').next().unwrap_or("en").to_ascii_lowercase();
     let data = body.get("data").unwrap_or(&Value::Null);
     let summary_raw = data
@@ -207,18 +190,21 @@ pub fn build_suggestions(
         .unwrap_or("");
     // The summary is written in English by the site; it is the English text for the HUD.
     let summary = text_for_hud_lang(&tidy_text(summary_raw), lang_tag);
-    let official_text = text_for_hud_lang(&tidy_text(official_text), lang_tag);
-    let lead_text = if summary.is_empty() { official_text.clone() } else { summary.clone() };
-
-    let mut out: Vec<GuideSuggestion> = Vec::new();
+    let lead_text = if summary.is_empty() {
+        text_for_hud_lang(&tidy_text(official_text), lang_tag)
+    } else {
+        summary
+    };
     let official_image = official_image.trim();
-    if official_image.starts_with("https://") {
-        out.push(GuideSuggestion {
-            text: lead_text.clone(),
-            image_url: official_image.to_owned(),
-            official: true,
-        });
-    }
+    let official_image = if official_image.starts_with("https://") {
+        official_image
+    } else {
+        ""
+    };
+    let fallback = (!lead_text.is_empty() || !official_image.is_empty()).then(|| GuideSuggestion {
+        text: lead_text,
+        image_url: official_image.to_owned(),
+    });
 
     let mut comments: Vec<(i64, usize, &Value)> = data
         .get("comments")
@@ -233,35 +219,20 @@ pub fn build_suggestions(
     // Highest votes first, ties in the site's own order.
     comments.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
 
-    for (vote, _, c) in comments {
-        if out.len() >= MAX_SUGGESTIONS {
-            break;
-        }
-        if vote < 0 {
-            continue;
-        }
-        let Some(url) = c.get("image").and_then(Value::as_str).and_then(comment_image_url) else {
-            continue;
-        };
-        if out.iter().any(|s| s.image_url == url) {
-            continue;
-        }
-        let own = text_for_hud_lang(&comment_text(c, &short), lang_tag);
-        out.push(GuideSuggestion {
-            text: join_text(&summary, &own),
-            image_url: url,
-            official: false,
-        });
-    }
-
-    if out.is_empty() && !lead_text.is_empty() {
-        out.push(GuideSuggestion {
-            text: lead_text,
-            image_url: String::new(),
-            official: false,
-        });
-    }
-    out
+    let comments = comments
+        .into_iter()
+        .filter_map(|(_, _, comment)| {
+            let text = text_for_hud_lang(&comment_text(comment, &short), lang_tag);
+            let image_url = comment
+                .get("image")
+                .and_then(Value::as_str)
+                .and_then(comment_image_url)
+                .unwrap_or_default();
+            (!text.is_empty() || !image_url.is_empty())
+                .then_some(GuideSuggestion { text, image_url })
+        })
+        .collect();
+    CommentPage { comments, fallback }
 }
 
 /// Whether downloaded bytes look like a game screenshot: decodable, at least
@@ -332,72 +303,110 @@ mod tests {
     }
 
     #[test]
-    fn suggestions_follow_votes_and_skip_junk() {
-        let s = build_suggestions(&thread(), "en-us", "", "");
-        let urls: Vec<&str> = s.iter().map(|x| x.image_url.as_str()).collect();
+    fn comments_keep_readable_text_without_media_even_with_negative_votes() {
+        let page = build_suggestions(&thread(), "en-us", "", "");
+        let text: Vec<_> = page
+            .comments
+            .iter()
+            .map(|comment| comment.text.as_str())
+            .collect();
         assert_eq!(
-            urls,
-            vec![
-                "https://game-cdn.appsample.com/gim/comments/o17/900/a1.jpg",
-                "https://game-cdn.appsample.com/gim/comments/o17/900/b2.jpeg",
-                "https://game-cdn.appsample.com/gim/comments/o17/900/c3.jpg",
-                "https://game-cdn.appsample.com/gim/comments/o17/900/e5.png",
-                "https://game-cdn.appsample.com/gim/comments/o17/900/f6.webp",
+            text,
+            [
+                "greetings from my favourite character",
+                "behind the crates",
+                "behind the boxes below",
+                "no picture here",
+                "evil",
+                "dots",
+                "",
+                "ok right here",
+                "spam",
             ]
         );
-        assert!(s.iter().all(|x| !x.official));
-        // Summary first, the comment's own words quoted below it.
-        assert_eq!(
-            s[1].text,
-            "Behind the crates at the bottom of the stairs.\n\u{201C}behind the crates\u{201D}"
+        assert!(
+            page.comments[3..6]
+                .iter()
+                .all(|comment| comment.image_url.is_empty())
         );
+        assert!(page.comments[6].image_url.ends_with("/e5.png"));
     }
 
     #[test]
-    fn text_uses_player_language_then_english_and_never_cjk() {
-        let s = build_suggestions(&thread(), "en-us", "", "");
-        // Russian post: shown through its English translation.
-        assert!(s[2].text.ends_with("\u{201C}behind the boxes below\u{201D}"), "{}", s[2].text);
-        // Chinese-only post: the image stays, its words do not.
-        assert_eq!(s[3].text, "Behind the crates at the bottom of the stairs.");
-        // Emoji stripped from untagged Latin text.
-        assert!(s[4].text.ends_with("\u{201C}ok right here\u{201D}"), "{}", s[4].text);
-
-        let fr_post = json!({"data": {"comments": [
-            {"content": "derrière la caisse en bois", "lang": "fr", "vote": 5, "image": "/gim/comments/o1/1/a.jpg",
-             "trans": {"en": "behind the crate"}}
+    fn localized_comments_keep_site_tie_order_even_with_shared_media() {
+        let body = json!({"data": {"comments": [
+            {"content": "one", "lang": "en", "vote": 2, "image": "/gim/comments/o1/1/a.jpg",
+             "trans": {"fr": "un"}},
+            {"content": "deux", "lang": "fr", "vote": 2, "image": "/gim/comments/o1/1/a.jpg"},
+            {"content": "top", "lang": "en", "vote": 3}
         ]}});
-        assert_eq!(
-            build_suggestions(&fr_post, "en-us", "", "")[0].text,
-            "behind the crate"
-        );
-    }
-
-    #[test]
-    fn official_image_comes_first_and_text_only_needs_a_summary() {
-        let s = build_suggestions(&thread(), "en-us", "", "https://game-cdn.appsample.com/gim/item-imgs/1.jpg");
-        assert!(s[0].official);
-        assert_eq!(s[0].image_url, "https://game-cdn.appsample.com/gim/item-imgs/1.jpg");
-        assert_eq!(s[0].text, "Behind the crates at the bottom of the stairs.");
-        assert_eq!(s.len(), 6);
-
-        let summary_only = json!({"data": {"summary": {"content": "On the roof."}, "comments": []}});
-        assert_eq!(
-            build_suggestions(&summary_only, "en-us", "", ""),
-            vec![GuideSuggestion { text: "On the roof.".into(), image_url: String::new(), official: false }]
-        );
-        assert!(build_suggestions(&json!({"data": {"comments": []}}), "en-us", "", "").is_empty());
-        assert!(build_suggestions(&json!({"oops": 1}), "en-us", "", "").is_empty());
-    }
-
-    #[test]
-    fn suggestion_list_is_capped() {
-        let comments: Vec<Value> = (0..50)
-            .map(|i| json!({"content": "x", "lang": "en", "vote": i, "image": format!("/gim/comments/o1/1/{i}.jpg")}))
+        let comments = build_suggestions(&body, "fr-fr", "", "").comments;
+        let text: Vec<_> = comments
+            .iter()
+            .map(|comment| comment.text.as_str())
             .collect();
-        let s = build_suggestions(&json!({"data": {"comments": comments}}), "en-us", "", "");
-        assert_eq!(s.len(), MAX_SUGGESTIONS);
-        assert!(s[0].image_url.ends_with("/49.jpg"));
+        assert_eq!(text, ["top", "un", "deux"]);
+        assert_eq!(comments[1].image_url, comments[2].image_url);
+    }
+
+    #[test]
+    fn official_image_and_summary_are_not_comments() {
+        let official = "https://game-cdn.appsample.com/gim/item-imgs/1.jpg";
+        let page = build_suggestions(&thread(), "en-us", "", official);
+        assert_eq!(page.comments.len(), 9);
+        let fallback = page.fallback.unwrap();
+        assert_eq!(fallback.image_url, official);
+        assert_eq!(
+            fallback.text,
+            "Behind the crates at the bottom of the stairs."
+        );
+
+        let body = json!({"data": {"summary": {"content": "On the roof."}, "comments": []}});
+        let page = build_suggestions(&body, "en-us", "", "");
+        assert!(page.comments.is_empty());
+        assert_eq!(page.fallback.unwrap().text, "On the roof.");
+        assert!(
+            build_suggestions(&Value::Null, "en-us", "", "")
+                .fallback
+                .is_none()
+        );
+    }
+
+    fn hundred_comment_page() -> Value {
+        let comments: Vec<Value> = (0..100)
+            .map(|i| {
+                json!({"content": "Readable", "lang": "en", "vote": i,
+                           "image": format!("/gim/comments/o1/1/{i}.jpg")})
+            })
+            .collect();
+        json!({"data": {"comments": comments}})
+    }
+
+    #[test]
+    fn readable_comments_are_not_capped_at_twenty() {
+        let page = build_suggestions(&hundred_comment_page(), "en-us", "", "");
+        assert_eq!(page.comments.len(), 100);
+        assert!(page.comments[0].image_url.ends_with("/99.jpg"));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_comment_list_of_100() {
+        use std::{hint::black_box, time::Instant};
+
+        let page = hundred_comment_page();
+        let mut samples = Vec::with_capacity(1001);
+        for _ in 0..1001 {
+            let start = Instant::now();
+            let list = black_box(build_suggestions(black_box(&page), "en-us", "", ""));
+            samples.push(start.elapsed().as_nanos());
+            assert_eq!(list.comments.len(), 100);
+        }
+        samples.sort_unstable();
+        println!(
+            "100-comment builder median: {} ns",
+            samples[samples.len() / 2]
+        );
     }
 
     #[test]

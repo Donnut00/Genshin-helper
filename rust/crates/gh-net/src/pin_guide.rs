@@ -1,7 +1,7 @@
 //! `(lang_tag, pin_id)` `PinGuideFetcher` & `HoYoLABLabelCatalog` (`src/pin_guide.py`).
 
 use crate::community_guide::{
-    CommunitySource, GuideSuggestion, build_suggestions, looks_like_screenshot, text_for_hud_lang,
+    CommentPage, CommunitySource, build_suggestions, looks_like_screenshot, text_for_hud_lang,
 };
 use crate::hd_assets::run_blocking_http;
 use gh_core::guide_xref::GuideSource;
@@ -387,6 +387,7 @@ enum GuideJobKind {
         official_text: String,
         official_image: String,
         advance: bool,
+        epoch: u64,
     },
 }
 
@@ -395,14 +396,21 @@ type PendingJob = (String, String, GuideJobKind, GuideCallback);
 /// Most pins whose community source is remembered; the map is cleared past this and refilled by
 /// the next `/nearby_pins` push.
 const MAX_COMMUNITY_SOURCES: usize = 20_000;
-/// Downloads tried per step before giving up on the rest of a suggestion list.
-const MAX_SUGGESTION_ATTEMPTS: usize = 4;
-
-/// The suggestion list of one pin and which entry is shown.
-#[derive(Debug, Clone, Default)]
+/// The cached first page is independent of which comment (if any) is selected.
+#[derive(Debug, Clone)]
 struct CommunityThread {
-    suggestions: Vec<GuideSuggestion>,
-    index: usize,
+    page: CommentPage,
+    index: Option<usize>,
+}
+
+fn step_comment(current: Option<usize>, len: usize, reset: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match current {
+        Some(i) if !reset && i < len => Some((i + 1) % len),
+        _ => Some(0),
+    }
 }
 
 /// What `next_community_suggestion` did.
@@ -426,6 +434,8 @@ struct PinGuideState {
     stopped: bool,
     community_sources: HashMap<String, CommunitySource>,
     community_threads: HashMap<(String, String), CommunityThread>,
+    community_epoch: u64,
+    inflight_community_epoch: Option<u64>,
 }
 
 #[inline]
@@ -734,20 +744,28 @@ impl PinGuideFetcher {
         st.community_sources.contains_key(pin_id.trim())
     }
 
-    /// `(index, total)` of the suggestion currently shown for `pin_id`, if it has a list.
+    /// One-based position of the selected comment, not the official/summary fallback.
     pub fn community_position(&self, pin_id: &str, lang: Option<&str>) -> Option<(usize, usize)> {
         let key = (self.active_lang_tag(lang).to_owned(), pin_id.trim().to_owned());
         let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.community_threads
-            .get(&key)
-            .filter(|t| !t.suggestions.is_empty())
-            .map(|t| (t.index + 1, t.suggestions.len()))
+        let thread = st.community_threads.get(&key)?;
+        Some((thread.index? + 1, thread.page.comments.len()))
     }
 
-    /// Queues the first community guide of a pin registered with `register_community_source`.
-    /// `official_text` / `official_image` are what the extension sent for the pin; the official
-    /// image becomes the first suggestion. Returns `false` when the pin has no community source,
-    /// is already cached or loading, or the fetcher is offline.
+    /// True only after a page loads with no usable comments (a fallback may still exist).
+    pub fn community_comments_empty(&self, pin_id: &str, lang: Option<&str>) -> bool {
+        let key = (
+            self.active_lang_tag(lang).to_owned(),
+            pin_id.trim().to_owned(),
+        );
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.community_threads
+            .get(&key)
+            .is_some_and(|thread| thread.page.comments.is_empty())
+    }
+
+    /// Queues the current (or first) comment on a registered pin. The extension's official
+    /// text/image is only a fallback. Returns `false` if already loaded/loading or unavailable.
     pub fn request_community_guide<F>(
         &self,
         pin_id: &str,
@@ -769,9 +787,16 @@ impl PinGuideFetcher {
         let Some(source) = st.community_sources.get(&pid).cloned() else {
             return false;
         };
+        let epoch = st.community_epoch;
         if st.stopped
-            || st.cache.iter().any(|(k, _)| k == &cache_key)
-            || st.inflight.as_ref() == Some(&cache_key)
+            || (st.community_threads.contains_key(&cache_key)
+                && st.cache.iter().any(|(k, _)| k == &cache_key))
+            || (st.inflight.as_ref() == Some(&cache_key)
+                && st.inflight_community_epoch == Some(epoch))
+            || st.pending.as_ref().is_some_and(|(lang, id, kind, _)| {
+                lang == &lang_tag && id == &pid
+                    && matches!(kind, GuideJobKind::Community { epoch: pending, .. } if *pending == epoch)
+            })
         {
             return false;
         }
@@ -785,6 +810,7 @@ impl PinGuideFetcher {
             official_text: official_text.to_owned(),
             official_image,
             advance: false,
+            epoch,
         };
         self.enqueue_locked(st, (lang_tag, pid, job, Box::new(on_done)))
     }
@@ -809,14 +835,13 @@ impl PinGuideFetcher {
         let Some(source) = st.community_sources.get(&pid).cloned() else {
             return NextSuggestion::Unavailable;
         };
-        let Some(total) = st.community_threads.get(&key).map(|t| t.suggestions.len()) else {
+        let Some(thread) = st.community_threads.get(&key) else {
             return NextSuggestion::Unavailable;
         };
-        if total == 0 {
-            return NextSuggestion::Unavailable;
-        }
-        if total == 1 {
-            return NextSuggestion::Single;
+        match thread.page.comments.len() {
+            0 => return NextSuggestion::Unavailable,
+            1 if thread.index.is_some() => return NextSuggestion::Single,
+            _ => {}
         }
         if st.stopped {
             return NextSuggestion::Unavailable;
@@ -826,6 +851,7 @@ impl PinGuideFetcher {
             official_text: String::new(),
             official_image: String::new(),
             advance: true,
+            epoch: st.community_epoch,
         };
         if self.enqueue_locked(st, (lang_tag, pid, job, Box::new(on_done))) {
             NextSuggestion::Queued
@@ -857,13 +883,29 @@ impl PinGuideFetcher {
         true
     }
 
-    /// Shows the first community suggestion again after a guide-source switch.
+    /// Invalidates the selected card at a target/source-session boundary, retaining its page.
     pub fn reset_community_position(&self, pin_id: &str) {
-        let key = (self.active_lang_tag(None).to_owned(), pin_id.to_owned());
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(thread) = st.community_threads.get_mut(&key) {
-            thread.index = 0;
+        let pin_id = pin_id.trim();
+        if !st.community_sources.contains_key(pin_id) {
+            return;
         }
+        st.community_epoch = st.community_epoch.wrapping_add(1);
+        for ((_, id), thread) in &mut st.community_threads {
+            if id == pin_id {
+                thread.index = None;
+            }
+        }
+        let mut removed_bytes = 0;
+        st.cache.retain(|((_, id), guide)| {
+            if id == pin_id && guide.suggestion.is_some() {
+                removed_bytes += guide_image_bytes(guide);
+                false
+            } else {
+                true
+            }
+        });
+        st.cache_image_bytes -= removed_bytes;
     }
 
     /// Loads a provider image through the normal allowlist on a dedicated override worker.
@@ -1238,10 +1280,7 @@ fn download_provider_image(inner: &PinGuideInner, url: &str) -> Result<Vec<u8>, 
     Ok(bytes)
 }
 
-/// Loads the community suggestion list of a pin once, then the image of the suggestion to show
-/// (the current one, or the next one when `advance`). Images that download but are not
-/// screenshot-shaped are dropped from the list for good; failed downloads are skipped this time
-/// only. Gives up after `MAX_SUGGESTION_ATTEMPTS` downloads.
+/// Loads the first page once, then resolves media only for the card being shown.
 fn fetch_community_inner(
     inner: &PinGuideInner,
     pin_id: &str,
@@ -1250,92 +1289,82 @@ fn fetch_community_inner(
     official_text: &str,
     official_image: &str,
     advance: bool,
-) -> PinGuide {
+) -> (PinGuide, Option<CommunityThread>) {
     let key = (lang_tag.to_owned(), pin_id.to_owned());
-    let guide = |description: String, image_url: String, image_bytes: Option<Vec<u8>>, ok: bool, pos| PinGuide {
+    let mut guide = PinGuide {
         pin_id: pin_id.to_owned(),
-        description,
-        image_url,
-        image_bytes,
-        ok,
+        description: String::new(),
+        image_url: String::new(),
+        image_bytes: None,
+        ok: true,
         lang: lang_tag.to_owned(),
-        suggestion: pos,
+        suggestion: None,
     };
-
     let existing = {
         let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.community_threads.get(&key).cloned()
     };
     let mut thread = match existing {
-        Some(t) => t,
+        Some(thread) => thread,
         None => {
             let Ok(body) =
                 fetch_json_with_limit(inner, &source.comments_url(), MAX_COMMENT_LIST_JSON_BYTES)
             else {
-                return guide(String::new(), String::new(), None, false, None);
+                guide.ok = false;
+                return (guide, None);
             };
             CommunityThread {
-                suggestions: build_suggestions(&body, lang_tag, official_text, official_image),
-                index: 0,
+                page: build_suggestions(&body, lang_tag, official_text, official_image),
+                index: None,
             }
         }
     };
-
-    let mut idx = if thread.suggestions.is_empty() {
-        0
-    } else if advance {
-        (thread.index + 1) % thread.suggestions.len()
+    let comments = &mut thread.page.comments;
+    let mut index = if advance {
+        step_comment(thread.index, comments.len(), false)
     } else {
-        thread.index.min(thread.suggestions.len() - 1)
+        thread
+            .index
+            .or_else(|| step_comment(None, comments.len(), true))
     };
-    let mut bytes: Option<Vec<u8>> = None;
-    let mut attempts = 0usize;
-    while !thread.suggestions.is_empty() {
-        let cand = thread.suggestions[idx].clone();
-        if cand.image_url.is_empty() {
+    while let Some(i) = index {
+        let comment = &mut comments[i];
+        let bytes = if comment.image_url.is_empty() {
+            None
+        } else {
+            download_provider_image(inner, &comment.image_url)
+                .ok()
+                .filter(|bytes| looks_like_screenshot(bytes))
+        };
+        if bytes.is_some() || !comment.text.is_empty() {
+            if bytes.is_none() {
+                comment.image_url.clear();
+            }
+            guide.description = comment.text.clone();
+            guide.image_url = comment.image_url.clone();
+            guide.image_bytes = bytes;
+            guide.suggestion = Some((i + 1, comments.len()));
             break;
         }
-        if attempts >= MAX_SUGGESTION_ATTEMPTS {
-            break;
-        }
-        attempts += 1;
-        match download_provider_image(inner, &cand.image_url) {
-            Ok(b) if cand.official || looks_like_screenshot(&b) => {
-                bytes = Some(b);
-                break;
-            }
-            Ok(_) => {
-                thread.suggestions.remove(idx);
-                if idx >= thread.suggestions.len() {
-                    idx = 0;
-                }
-            }
-            Err(_) => {
-                idx = (idx + 1) % thread.suggestions.len();
-            }
-        }
+        // Removing the failed image-only card shifts its successor into this slot.
+        comments.remove(i);
+        index = if i < comments.len() {
+            Some(i)
+        } else {
+            step_comment(None, comments.len(), true)
+        };
     }
-    thread.index = idx;
-    let total = thread.suggestions.len();
-    let shown = thread.suggestions.get(idx).cloned();
-
+    thread.index = index;
+    if index.is_none()
+        && let Some(fallback) = &thread.page.fallback
     {
-        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.community_threads.len() >= MAX_CACHE && !st.community_threads.contains_key(&key) {
-            let live: HashSet<(String, String)> = st.cache.iter().map(|(k, _)| k.clone()).collect();
-            st.community_threads.retain(|k, _| live.contains(k));
+        guide.description = fallback.text.clone();
+        if let Ok(bytes) = download_provider_image(inner, &fallback.image_url) {
+            guide.image_url = fallback.image_url.clone();
+            guide.image_bytes = Some(bytes);
         }
-        st.community_threads.insert(key, thread);
     }
-
-    match shown {
-        None => guide(String::new(), String::new(), None, true, None),
-        Some(s) if s.image_url.is_empty() => guide(s.text, String::new(), None, true, Some((idx + 1, total))),
-        Some(s) if bytes.is_some() => guide(s.text, s.image_url, bytes, true, Some((idx + 1, total))),
-        // Every download tried failed: report the image error (not cached, so the next request
-        // retries from here).
-        Some(s) => guide(s.text, s.image_url, None, true, Some((idx + 1, total))),
-    }
+    (guide, Some(thread))
 }
 
 fn worker_loop(inner: Arc<PinGuideInner>) {
@@ -1361,9 +1390,14 @@ fn worker_loop(inner: Arc<PinGuideInner>) {
                 continue;
             };
             st.inflight = Some((lt.clone(), p.clone()));
+            st.inflight_community_epoch = match &kind {
+                GuideJobKind::Community { epoch, .. } => Some(*epoch),
+                _ => None,
+            };
             (lt, p, kind, callback)
         };
 
+        let mut community = None;
         let guide = match job_kind {
             GuideJobKind::Hoyolab { map_id } => fetch_sync_inner(&inner, &pid, map_id, &lang_tag),
             GuideJobKind::Inline {
@@ -1375,15 +1409,20 @@ fn worker_loop(inner: Arc<PinGuideInner>) {
                 official_text,
                 official_image,
                 advance,
-            } => fetch_community_inner(
-                &inner,
-                &pid,
-                &lang_tag,
-                &source,
-                &official_text,
-                &official_image,
-                advance,
-            ),
+                epoch,
+            } => {
+                let (guide, thread) = fetch_community_inner(
+                    &inner,
+                    &pid,
+                    &lang_tag,
+                    &source,
+                    &official_text,
+                    &official_image,
+                    advance,
+                );
+                community = thread.map(|thread| (epoch, thread));
+                guide
+            }
         };
         let cache_key = (lang_tag, pid);
 
@@ -1394,7 +1433,23 @@ fn worker_loop(inner: Arc<PinGuideInner>) {
         {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.inflight = None;
-            if should_cache {
+            st.inflight_community_epoch = None;
+            let mut current = true;
+            if let Some((epoch, mut thread)) = community {
+                current = epoch == st.community_epoch;
+                if !current {
+                    thread.index = None;
+                }
+                if st.community_threads.len() >= MAX_CACHE
+                    && !st.community_threads.contains_key(&cache_key)
+                {
+                    let live: HashSet<(String, String)> =
+                        st.cache.iter().map(|(k, _)| k.clone()).collect();
+                    st.community_threads.retain(|k, _| live.contains(k));
+                }
+                st.community_threads.insert(cache_key.clone(), thread);
+            }
+            if should_cache && current {
                 insert_guide_into_cache(&mut st, cache_key, guide.clone());
             }
         }
@@ -3451,6 +3506,42 @@ mod tests {
         })
     }
 
+    #[test]
+    fn comment_cursor_visits_every_index_before_wrapping() {
+        assert_eq!(step_comment(None, 0, false), None);
+        assert_eq!(step_comment(Some(usize::MAX), 0, true), None);
+        for len in 1..=100 {
+            assert_eq!(step_comment(Some(usize::MAX), len, false), Some(0));
+            assert_eq!(step_comment(Some(len), len, false), Some(0));
+            for i in 0..len {
+                assert_eq!(step_comment(Some(i), len, true), Some(0));
+            }
+            let first = step_comment(None, len, false);
+            assert_eq!(first, Some(0));
+            let mut cursor = first;
+            let mut seen = vec![false; len];
+            for _ in 0..len {
+                let i = cursor.expect("nonempty ring");
+                assert!(i < len && !seen[i]);
+                seen[i] = true;
+                cursor = step_comment(cursor, len, false);
+            }
+            assert!(seen.into_iter().all(|visited| visited));
+            assert_eq!(cursor, first);
+        }
+    }
+
+    #[test]
+    fn community_guide_keeps_text_when_screenshot_is_rejected() {
+        let fetcher = community_fetcher(Arc::new(AtomicUsize::new(0)));
+        let pid = "appsample:900";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o17", "900").unwrap());
+        let guide = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert_eq!(guide.description, "my favourite character");
+        assert!(guide.image_url.is_empty());
+        assert_eq!(guide.suggestion, Some((1, 5)));
+    }
+
     fn wait_guide(f: impl FnOnce(Box<dyn FnOnce(PinGuide) + Send>) -> bool) -> PinGuide {
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(f(Box::new(move |g| {
@@ -3460,58 +3551,75 @@ mod tests {
     }
 
     #[test]
-    fn community_guide_steps_through_vote_ordered_screenshots() {
+    fn community_guide_cycles_text_and_surviving_images_without_refetching() {
         let json_calls = Arc::new(AtomicUsize::new(0));
         let fetcher = community_fetcher(Arc::clone(&json_calls));
         let pid = "appsample:900";
-
-        // Unregistered pins and HoYoLAB ids have no community guide.
         assert!(!fetcher.request_community_guide(pid, "", "", |_| {}, None));
-        assert_eq!(fetcher.next_community_suggestion(pid, |_| {}, None), NextSuggestion::Unavailable);
-        fetcher.register_community_source("107156", CommunitySource::appsample("o17", "107156").unwrap());
-        assert!(!fetcher.has_community_source("107156"));
-
+        assert_eq!(
+            fetcher.next_community_suggestion(pid, |_| {}, None),
+            NextSuggestion::Unavailable
+        );
         fetcher.register_community_source(pid, CommunitySource::appsample("o17", "900").unwrap());
-        assert!(fetcher.has_community_source(pid));
-
-        // The top-voted portrait image is dropped; the first screenshot is shown.
-        let g1 = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
-        assert!(g1.ok);
-        assert!(g1.image_url.ends_with("/good1.jpg"), "{}", g1.image_url);
-        assert!(g1.image_bytes.is_some());
-        assert_eq!(g1.description, "Behind the crates.\n\u{201C}behind the crates\u{201D}");
-        assert_eq!(g1.suggestion, Some((1, 4)));
-        assert_eq!(fetcher.get_cached(pid, None).unwrap().suggestion, Some((1, 4)));
-        assert!(!fetcher.request_community_guide(pid, "", "", |_| {}, None), "cached");
-
-        // Next: the tiny image is dropped, the broken one skipped, the next screenshot shown.
-        let (tx, rx) = std::sync::mpsc::channel();
-        assert_eq!(
-            fetcher.next_community_suggestion(pid, move |g| { let _ = tx.send(g); }, None),
-            NextSuggestion::Queued
-        );
-        let g2 = rx.recv_timeout(Duration::from_secs(5)).expect("next guide");
-        assert!(g2.image_url.ends_with("/good2.jpg"), "{}", g2.image_url);
-        assert_eq!(g2.suggestion, Some((3, 3)));
-        assert_eq!(fetcher.community_position(pid, None), Some((3, 3)));
-        assert!(fetcher.get_cached(pid, None).unwrap().image_url.ends_with("/good2.jpg"));
-
-        // Past the end it wraps to the first suggestion.
-        let (tx, rx) = std::sync::mpsc::channel();
-        assert_eq!(
-            fetcher.next_community_suggestion(pid, move |g| { let _ = tx.send(g); }, None),
-            NextSuggestion::Queued
-        );
-        let g3 = rx.recv_timeout(Duration::from_secs(5)).expect("wrapped guide");
-        assert!(g3.image_url.ends_with("/good1.jpg"), "{}", g3.image_url);
-        assert_eq!(g3.suggestion, Some((1, 3)));
-
-        // The thread was fetched once and reused.
+        let first = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert_eq!(first.suggestion, Some((1, 5)));
+        let next = || {
+            wait_guide(|cb| {
+                fetcher.next_community_suggestion(pid, cb, None) == NextSuggestion::Queued
+            })
+        };
+        for (index, description, suffix) in [
+            (2, "behind the crates", Some("/good1.jpg")),
+            (3, "lol", None),
+            (4, "here", None),
+            (5, "next to the stairs", Some("/good2.jpg")),
+            (1, "my favourite character", None),
+        ] {
+            let guide = next();
+            assert_eq!(guide.description, description);
+            assert_eq!(guide.suggestion, Some((index, 5)));
+            assert_eq!(fetcher.community_position(pid, None), guide.suggestion);
+            assert_eq!(
+                fetcher.get_cached(pid, None).unwrap().suggestion,
+                guide.suggestion
+            );
+            if let Some(suffix) = suffix {
+                assert!(guide.image_url.ends_with(suffix));
+                assert!(guide.image_bytes.is_some());
+            } else {
+                assert!(guide.image_url.is_empty());
+            }
+        }
+        assert_eq!(next().suggestion, Some((2, 5)));
+        fetcher.reset_community_position(pid);
+        assert_eq!(fetcher.community_position(pid, None), None);
+        assert!(fetcher.get_cached(pid, None).is_none());
+        assert_eq!(next().description, first.description);
         assert_eq!(json_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn community_guide_with_one_suggestion_reports_single() {
+    fn failed_image_only_comment_is_removed_before_counting_the_next_card() {
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(|_| {
+                Ok(json!({"data": {"comments": [
+                    {"image": "/gim/comments/o3/5/image.jpg"},
+                    {"content": "By the door", "lang": "en"}
+                ]}}))
+            })),
+            fetch_bytes: Some(Arc::new(|_| Err("unavailable".to_owned()))),
+            ..Default::default()
+        });
+        let pid = "appsample:5";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
+        let guide = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert_eq!(guide.description, "By the door");
+        assert_eq!(guide.suggestion, Some((1, 1)));
+        assert_eq!(fetcher.next_community_suggestion(pid, |_| {}, None), NextSuggestion::Single);
+    }
+
+    #[test]
+    fn community_summary_fallback_has_no_position() {
         let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
             lang_getter: Arc::new(|| "en".to_owned()),
             fetch_json: Some(Arc::new(|_| {
@@ -3522,12 +3630,13 @@ mod tests {
         });
         let pid = "appsample:5";
         fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
-        let g = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
-        // English summary is used for the HUD, like HoYoLAB's en-us tier.
-        assert_eq!(g.description, "On the roof.");
-        assert!(g.image_url.is_empty());
-        assert_eq!(g.suggestion, Some((1, 1)));
-        assert_eq!(fetcher.next_community_suggestion(pid, |_| {}, None), NextSuggestion::Single);
+        let guide = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert_eq!(guide.description, "On the roof.");
+        assert_eq!(guide.suggestion, None);
+        assert_eq!(
+            fetcher.next_community_suggestion(pid, |_| {}, None),
+            NextSuggestion::Unavailable
+        );
     }
 
     const KONGYING_DESCRIPTION: &str =
