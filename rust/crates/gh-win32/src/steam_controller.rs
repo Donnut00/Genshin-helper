@@ -119,15 +119,45 @@ struct ButtonSlotState {
     pending_tap_at_ms: Option<u64>,
 }
 
+impl ButtonSlotState {
+    fn cancel_gesture(&mut self) {
+        self.pending_tap_at_ms = None;
+        if self.is_down {
+            self.suppressed_release = true;
+            self.hold_fired = true;
+        }
+    }
+
+    fn flush_tap(&mut self, now_ms: u64, double_tap_ms: u64, tap: &str, actions: &mut Vec<String>) {
+        if let Some(prev_tap_ms) = self.pending_tap_at_ms
+            && now_ms.saturating_sub(prev_tap_ms) >= double_tap_ms
+        {
+            self.pending_tap_at_ms = None;
+            if !tap.is_empty() {
+                actions.push(tap.to_owned());
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GestureMode {
+    Single,
+    ChordCandidate,
+    Chord,
+}
+
 /// Pure deterministic gesture state machine for the 4 Steam Controller back buttons.
 ///
 /// Supports per-button `tap`, `hold` (fires immediately once `hold_ms` elapses while held,
 /// suppressing release `tap`), and optional `double_tap`. When `double_tap` is empty for a
 /// button, `tap` fires immediately on release with zero extra delay.
+/// If bound, the L5+R5 chord consumes both presses until both buttons are released.
 #[derive(Debug, Clone)]
 pub struct BackButtonGestureEngine {
     config: SteamControllerConfig,
     slots: [ButtonSlotState; 4],
+    chord: ButtonSlotState,
 }
 
 impl BackButtonGestureEngine {
@@ -135,19 +165,17 @@ impl BackButtonGestureEngine {
         Self {
             config,
             slots: [ButtonSlotState::default(); 4],
+            chord: ButtonSlotState::default(),
         }
     }
 
     pub fn update_config(&mut self, config: SteamControllerConfig) {
         self.config = config;
+        // Avoid firing a surprise gesture for presses held across config reload.
         for slot in &mut self.slots {
-            slot.pending_tap_at_ms = None;
-            if slot.is_down {
-                // Avoid firing a surprise gesture on a button already held across config reload.
-                slot.suppressed_release = true;
-                slot.hold_fired = true;
-            }
+            slot.cancel_gesture();
         }
+        self.chord.cancel_gesture();
     }
 
     /// Returns the last observed button state across all 4 back buttons.
@@ -174,84 +202,188 @@ impl BackButtonGestureEngine {
                 slot.suppressed_release = pressed;
                 slot.pending_tap_at_ms = None;
             }
+            // Cancel dispatch, but keep consuming chord presses until both buttons are up.
+            self.chord.is_down &= state.l5 || state.r5;
+            self.chord.cancel_gesture();
             return Vec::new();
         }
 
         let mut actions = Vec::new();
+        let chord_actions = (
+            self.config.l5r5_tap.as_str(),
+            self.config.l5r5_hold.as_str(),
+            self.config.l5r5_double_tap.as_str(),
+        );
+        let chord_enabled = chord_actions != ("", "", "");
+        let chord_was_down = self.chord.is_down;
+        let chord_formed = chord_enabled && !chord_was_down && self.forms_chord(state, now_ms);
         for btn in ALL_BUTTONS {
             let idx = btn as usize;
             let pressed = pressed_arr[idx];
-            let (tap_act, hold_act, dbl_act) = Self::actions_for(&self.config, btn);
+            let bindings = Self::actions_for(&self.config, btn);
             let slot = &mut self.slots[idx];
-
-            if tap_act.is_empty() && hold_act.is_empty() && dbl_act.is_empty() {
+            if idx < 2 && (chord_was_down || chord_formed) {
+                // No single gesture from these presses. An older, completed tap
+                // still gets to expire normally while the chord is active.
+                slot.flush_tap(now_ms, self.config.double_tap_ms, bindings.0, &mut actions);
                 slot.is_down = pressed;
-                slot.hold_fired = false;
-                slot.suppressed_release = false;
-                slot.pending_tap_at_ms = None;
-                continue;
-            }
-
-            let was_down = slot.is_down;
-            match (was_down, pressed) {
-                // Rising edge: button pressed down
-                (false, true) => {
-                    slot.is_down = true;
-                    slot.pressed_at_ms = now_ms;
-                    slot.hold_fired = false;
-                    slot.suppressed_release = false;
-
-                    if let Some(prev_tap_ms) = slot.pending_tap_at_ms.take() {
-                        if !dbl_act.is_empty()
-                            && now_ms.saturating_sub(prev_tap_ms) <= self.config.double_tap_ms
-                        {
-                            slot.suppressed_release = true;
-                            actions.push(dbl_act.to_owned());
-                        } else if !tap_act.is_empty() {
-                            // Previous tap already aged past the double-tap window.
-                            actions.push(tap_act.to_owned());
-                        }
-                    }
-                }
-                // Held down: check hold threshold
-                (true, true) => {
-                    if !slot.hold_fired
-                        && !slot.suppressed_release
-                        && !hold_act.is_empty()
-                        && now_ms.saturating_sub(slot.pressed_at_ms) >= self.config.hold_ms
-                    {
-                        slot.hold_fired = true;
-                        slot.pending_tap_at_ms = None;
-                        actions.push(hold_act.to_owned());
-                    }
-                }
-                // Falling edge: button released
-                (true, false) => {
-                    slot.is_down = false;
-                    if !slot.hold_fired && !slot.suppressed_release && !tap_act.is_empty() {
-                        if dbl_act.is_empty() {
-                            actions.push(tap_act.to_owned());
-                        } else {
-                            slot.pending_tap_at_ms = Some(now_ms);
-                        }
-                    }
-                    slot.hold_fired = false;
-                    slot.suppressed_release = false;
-                }
-                // Idle: flush expired pending single-tap (when double-tap is configured)
-                (false, false) => {
-                    if let Some(prev_tap_ms) = slot.pending_tap_at_ms
-                        && now_ms.saturating_sub(prev_tap_ms) >= self.config.double_tap_ms
-                    {
-                        slot.pending_tap_at_ms = None;
-                        if !tap_act.is_empty() {
-                            actions.push(tap_act.to_owned());
-                        }
-                    }
-                }
+                slot.suppressed_release = pressed;
+                slot.hold_fired = pressed;
+            } else {
+                let mode = if idx < 2 && chord_enabled {
+                    GestureMode::ChordCandidate
+                } else {
+                    GestureMode::Single
+                };
+                Self::step_slot(
+                    slot,
+                    pressed,
+                    bindings,
+                    now_ms,
+                    &self.config,
+                    mode,
+                    &mut actions,
+                );
             }
         }
+        if chord_enabled || chord_was_down {
+            Self::step_slot(
+                &mut self.chord,
+                chord_formed || (chord_was_down && (state.l5 || state.r5)),
+                chord_actions,
+                now_ms,
+                &self.config,
+                GestureMode::Chord,
+                &mut actions,
+            );
+        }
         actions
+    }
+
+    fn forms_chord(&self, state: BackButtonState, now_ms: u64) -> bool {
+        let [l5, r5, ..] = &self.slots;
+        if !state.l5 || !state.r5 {
+            return false;
+        }
+        match (l5.is_down, r5.is_down) {
+            (false, false) => true,
+            (true, false) => {
+                !l5.suppressed_release
+                    && now_ms.saturating_sub(l5.pressed_at_ms) <= self.config.chord_ms
+            }
+            (false, true) => {
+                !r5.suppressed_release
+                    && now_ms.saturating_sub(r5.pressed_at_ms) <= self.config.chord_ms
+            }
+            (true, true) => false,
+        }
+    }
+
+    fn step_slot(
+        slot: &mut ButtonSlotState,
+        pressed: bool,
+        (tap_act, hold_act, dbl_act): (&str, &str, &str),
+        now_ms: u64,
+        config: &SteamControllerConfig,
+        mode: GestureMode,
+        actions: &mut Vec<String>,
+    ) {
+        if tap_act.is_empty() && hold_act.is_empty() && dbl_act.is_empty() {
+            if mode == GestureMode::ChordCandidate && pressed && !slot.is_down {
+                slot.pressed_at_ms = now_ms;
+            }
+            slot.suppressed_release &= pressed && slot.is_down && mode != GestureMode::Single;
+            slot.is_down = pressed;
+            slot.hold_fired = false;
+            slot.pending_tap_at_ms = None;
+            return;
+        }
+
+        let was_down = slot.is_down;
+        if mode == GestureMode::ChordCandidate
+            && was_down
+            && (!pressed || now_ms.saturating_sub(slot.pressed_at_ms) > config.chord_ms)
+            && slot.pending_tap_at_ms.take().is_some()
+        {
+            // Equality is still eligible for a chord (multiple reports can share a timestamp).
+            slot.suppressed_release = true;
+            actions.push(dbl_act.to_owned());
+        }
+        match (was_down, pressed) {
+            // Rising edge: button pressed down
+            (false, true) => {
+                slot.is_down = true;
+                slot.pressed_at_ms = now_ms;
+                slot.hold_fired = false;
+                slot.suppressed_release = false;
+
+                if let Some(prev_tap_ms) = slot.pending_tap_at_ms.take() {
+                    if !dbl_act.is_empty()
+                        && now_ms.saturating_sub(prev_tap_ms) <= config.double_tap_ms
+                    {
+                        if mode == GestureMode::ChordCandidate {
+                            // Keep the earlier tap intact until we can commit the pair.
+                            slot.pending_tap_at_ms = Some(prev_tap_ms);
+                        } else {
+                            slot.suppressed_release = true;
+                            actions.push(dbl_act.to_owned());
+                        }
+                    } else if !tap_act.is_empty() {
+                        // Previous tap already aged past the double-tap window.
+                        actions.push(tap_act.to_owned());
+                    }
+                }
+            }
+            // Held down: check hold threshold
+            (true, true) => {
+                if !slot.hold_fired
+                    && !slot.suppressed_release
+                    && !hold_act.is_empty()
+                    && now_ms.saturating_sub(slot.pressed_at_ms) >= config.hold_ms
+                {
+                    slot.hold_fired = true;
+                    slot.pending_tap_at_ms = None;
+                    actions.push(hold_act.to_owned());
+                }
+            }
+            // Falling edge: button released
+            (true, false) => {
+                slot.is_down = false;
+                if !slot.hold_fired
+                    && !slot.suppressed_release
+                    && (!tap_act.is_empty() || (mode == GestureMode::Chord && !dbl_act.is_empty()))
+                {
+                    if dbl_act.is_empty() {
+                        actions.push(tap_act.to_owned());
+                    } else {
+                        slot.pending_tap_at_ms = Some(now_ms);
+                    }
+                }
+                slot.hold_fired = false;
+                slot.suppressed_release = false;
+            }
+            // Idle: flush expired pending single-tap (when double-tap is configured)
+            (false, false) => {
+                slot.flush_tap(now_ms, config.double_tap_ms, tap_act, actions);
+            }
+        }
+    }
+
+    fn provisional_double_wait_ms(&self, now_ms: u64) -> u32 {
+        if self.chord.is_down {
+            return ACTIVE_WAIT_MS;
+        }
+        // A pending tap on a down slot can only be an uncommitted L5/R5 double tap.
+        self.slots[..2]
+            .iter()
+            .filter(|slot| slot.is_down && slot.pending_tap_at_ms.is_some())
+            .map(|slot| {
+                self.config
+                    .chord_ms
+                    .saturating_add(1)
+                    .saturating_sub(now_ms.saturating_sub(slot.pressed_at_ms))
+            })
+            .fold(u64::from(ACTIVE_WAIT_MS), u64::min) as u32
     }
 
     /// Evaluates hold and double-tap expiration timers using the last observed button state.
@@ -735,7 +867,11 @@ fn hid_worker_loop(
         let wait_ms = if endpoints.is_empty() {
             IDLE_WAIT_MS
         } else {
-            ACTIVE_WAIT_MS
+            let now_ms = origin.elapsed().as_millis() as u64;
+            endpoints
+                .iter()
+                .map(|ep| ep.engine.provisional_double_wait_ms(now_ms))
+                .fold(ACTIVE_WAIT_MS, u32::min)
         };
         // SAFETY: `handles` contains valid kernel event handles (`1..=64`).
         let wait_res = unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
@@ -983,6 +1119,360 @@ mod tests {
         assert!(engine.poll_timers(2100, true).is_empty());
         assert!(engine.update(idle, 2150, true).is_empty());
         assert!(engine.poll_timers(2500, true).is_empty());
+    }
+
+    fn chord_config(json: &str) -> SteamControllerConfig {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn lr(mask: u8) -> BackButtonState {
+        BackButtonState {
+            l5: mask & 1 != 0,
+            r5: mask & 2 != 0,
+            l4: mask & 4 != 0,
+            r4: mask & 8 != 0,
+        }
+    }
+
+    #[test]
+    fn chord_tap_waits_for_both_releases_and_swallows_represses() {
+        for (first, last) in [(0, 1), (1, 2), (2, 1)] {
+            let mut engine = BackButtonGestureEngine::new(chord_config(r#"{"l5r5_tap":"chord"}"#));
+            for (ms, mask) in [(100, first), (180, 3), (200, last), (210, 3), (220, last)] {
+                assert!(engine.update(lr(mask), ms, true).is_empty());
+            }
+            assert_eq!(engine.update(lr(0), 230, true), ["chord"]);
+            assert!(engine.poll_timers(600, true).is_empty());
+        }
+    }
+
+    #[test]
+    fn chord_cancels_both_candidates_but_preserves_their_earlier_taps() {
+        let mut engine = BackButtonGestureEngine::new(chord_config(
+            r#"{"l5r5_tap":"chord","l5_double_tap":"l5_double","r5_double_tap":"r5_double"}"#,
+        ));
+        for (ms, mask) in [(0, 1), (10, 0), (20, 2), (30, 0), (100, 1), (180, 3)] {
+            assert!(engine.update(lr(mask), ms, true).is_empty(), "{ms}");
+        }
+        assert!(engine.update(lr(1), 200, true).is_empty());
+        assert_eq!(engine.poll_timers(310, true), ["nav_mark"]);
+        assert_eq!(engine.poll_timers(330, true), ["nav_guide"]);
+        assert_eq!(engine.update(lr(0), 400, true), ["chord"]);
+        assert!(engine.poll_timers(1000, true).is_empty());
+    }
+
+    #[test]
+    fn single_double_tap_resolves_on_release_or_when_overlap_is_no_longer_possible() {
+        for (next_ms, mask) in [(130, 0), (181, 3)] {
+            let mut engine = BackButtonGestureEngine::new(chord_config(
+                r#"{"l5r5_tap":"chord","l5_double_tap":"l5_double"}"#,
+            ));
+            for (ms, mask) in [(0, 1), (10, 0), (100, 1), (129, 1)] {
+                assert!(engine.update(lr(mask), ms, true).is_empty(), "{ms}");
+            }
+            assert_eq!(engine.update(lr(mask), next_ms, true), ["l5_double"]);
+            let expected: &[&str] = if mask == 3 { &["nav_guide"] } else { &[] };
+            assert_eq!(engine.update(lr(0), 250, true), expected);
+        }
+    }
+
+    #[test]
+    fn double_tap_timeout_wakes_at_first_unambiguous_tick() {
+        let mut engine = BackButtonGestureEngine::new(chord_config(
+            r#"{"l5r5_tap":"chord","l5_double_tap":"l5_double"}"#,
+        ));
+        for (ms, mask) in [(0, 1), (10, 0), (100, 1)] {
+            assert!(engine.update(lr(mask), ms, true).is_empty());
+        }
+        assert_eq!(engine.provisional_double_wait_ms(100), ACTIVE_WAIT_MS);
+        assert_eq!(engine.provisional_double_wait_ms(175), 6);
+        assert!(engine.poll_timers(180, true).is_empty());
+        assert_eq!(engine.provisional_double_wait_ms(180), 1);
+        // A report after the timer tick may still share its timestamp.
+        assert!(engine.update(lr(3), 180, true).is_empty());
+        assert_eq!(engine.provisional_double_wait_ms(181), ACTIVE_WAIT_MS);
+        assert_eq!(engine.update(lr(0), 200, true), ["chord"]);
+    }
+
+    #[test]
+    fn chord_double_tap_only_binding_fires_on_second_formation() {
+        let mut engine = BackButtonGestureEngine::new(chord_config(
+            r#"{"l5r5_double_tap":"chord_double","l5_tap":"","l5_hold":""}"#,
+        ));
+        for (ms, mask) in [(0, 1), (10, 3), (30, 0), (100, 2)] {
+            assert!(engine.update(lr(mask), ms, true).is_empty());
+        }
+        assert_eq!(engine.update(lr(3), 110, true), ["chord_double"]);
+        assert!(engine.update(lr(0), 150, true).is_empty());
+        assert!(engine.poll_timers(500, true).is_empty());
+    }
+
+    #[test]
+    fn resetting_mid_chord_cancels_the_gesture_until_both_buttons_are_up() {
+        let cfg = chord_config(r#"{"l5r5_tap":"chord","l5r5_hold":"chord_hold","hold_ms":120}"#);
+        for reset_config in [false, true] {
+            let mut engine = BackButtonGestureEngine::new(cfg.clone());
+            assert!(engine.update(lr(3), 100, true).is_empty());
+            if reset_config {
+                engine.update_config(cfg.clone());
+            } else {
+                assert!(engine.poll_timers(120, false).is_empty());
+            }
+            for (ms, mask) in [(300, 1), (310, 3), (450, 3), (500, 0), (600, 3)] {
+                assert!(engine.update(lr(mask), ms, true).is_empty(), "{ms}");
+            }
+            assert_eq!(engine.update(lr(0), 650, true), ["chord"]);
+        }
+    }
+
+    #[test]
+    fn unbound_button_held_across_focus_cannot_start_a_chord() {
+        let mut engine = BackButtonGestureEngine::new(chord_config(
+            r#"{"l5r5_tap":"chord","l5_tap":"","l5_hold":""}"#,
+        ));
+        assert!(engine.update(lr(1), 0, false).is_empty());
+        assert!(engine.update(lr(1), 10, true).is_empty());
+        assert!(engine.update(lr(3), 20, true).is_empty());
+        assert_eq!(engine.update(lr(0), 30, true), ["nav_guide"]);
+    }
+
+    // Frozen update logic from 868cf9d. Keep it independent of step_slot / chord arbitration.
+    impl BackButtonGestureEngine {
+        fn legacy_update(
+            &mut self,
+            state: BackButtonState,
+            now_ms: u64,
+            active: bool,
+        ) -> Vec<String> {
+            let pressed_arr = [state.l5, state.r5, state.l4, state.r4];
+            if !active || !self.config.enabled {
+                for (slot, pressed) in self.slots.iter_mut().zip(pressed_arr) {
+                    slot.is_down = pressed;
+                    slot.hold_fired = pressed;
+                    slot.suppressed_release = pressed;
+                    slot.pending_tap_at_ms = None;
+                }
+                return Vec::new();
+            }
+
+            let mut actions = Vec::new();
+            for btn in ALL_BUTTONS {
+                let idx = btn as usize;
+                let pressed = pressed_arr[idx];
+                let (tap_act, hold_act, dbl_act) = Self::actions_for(&self.config, btn);
+                let slot = &mut self.slots[idx];
+
+                if tap_act.is_empty() && hold_act.is_empty() && dbl_act.is_empty() {
+                    slot.is_down = pressed;
+                    slot.hold_fired = false;
+                    slot.suppressed_release = false;
+                    slot.pending_tap_at_ms = None;
+                    continue;
+                }
+
+                let was_down = slot.is_down;
+                match (was_down, pressed) {
+                    // Rising edge: button pressed down
+                    (false, true) => {
+                        slot.is_down = true;
+                        slot.pressed_at_ms = now_ms;
+                        slot.hold_fired = false;
+                        slot.suppressed_release = false;
+
+                        if let Some(prev_tap_ms) = slot.pending_tap_at_ms.take() {
+                            if !dbl_act.is_empty()
+                                && now_ms.saturating_sub(prev_tap_ms) <= self.config.double_tap_ms
+                            {
+                                slot.suppressed_release = true;
+                                actions.push(dbl_act.to_owned());
+                            } else if !tap_act.is_empty() {
+                                // Previous tap already aged past the double-tap window.
+                                actions.push(tap_act.to_owned());
+                            }
+                        }
+                    }
+                    // Held down: check hold threshold
+                    (true, true) => {
+                        if !slot.hold_fired
+                            && !slot.suppressed_release
+                            && !hold_act.is_empty()
+                            && now_ms.saturating_sub(slot.pressed_at_ms) >= self.config.hold_ms
+                        {
+                            slot.hold_fired = true;
+                            slot.pending_tap_at_ms = None;
+                            actions.push(hold_act.to_owned());
+                        }
+                    }
+                    // Falling edge: button released
+                    (true, false) => {
+                        slot.is_down = false;
+                        if !slot.hold_fired && !slot.suppressed_release && !tap_act.is_empty() {
+                            if dbl_act.is_empty() {
+                                actions.push(tap_act.to_owned());
+                            } else {
+                                slot.pending_tap_at_ms = Some(now_ms);
+                            }
+                        }
+                        slot.hold_fired = false;
+                        slot.suppressed_release = false;
+                    }
+                    // Idle: flush expired pending single-tap (when double-tap is configured)
+                    (false, false) => {
+                        if let Some(prev_tap_ms) = slot.pending_tap_at_ms
+                            && now_ms.saturating_sub(prev_tap_ms) >= self.config.double_tap_ms
+                        {
+                            slot.pending_tap_at_ms = None;
+                            if !tap_act.is_empty() {
+                                actions.push(tap_act.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            actions
+        }
+    }
+
+    fn next_word(seed: &mut u64) -> u64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *seed >> 32
+    }
+
+    #[test]
+    fn unbound_chord_matches_legacy_over_generated_reports() {
+        let mut seed = 0x5ca1_ab1e;
+        let bindings = |mask, action: &str| {
+            if mask & 1u64 == 0 {
+                String::new()
+            } else {
+                action.to_owned()
+            }
+        };
+        for trial in 0..96 {
+            let bits = next_word(&mut seed);
+            let cfg = SteamControllerConfig {
+                enabled: trial % 8 != 0,
+                hold_ms: [120, 350, 2000][trial % 3],
+                double_tap_ms: [100, 300, 1000][trial % 3],
+                l5_tap: bindings(bits, "l5_tap"),
+                l5_hold: bindings(bits >> 1, "l5_hold"),
+                l5_double_tap: bindings(bits >> 2, "l5_double"),
+                r5_tap: bindings(bits >> 3, "r5_tap"),
+                r5_hold: bindings(bits >> 4, "r5_hold"),
+                r5_double_tap: bindings(bits >> 5, "r5_double"),
+                l4_tap: bindings(bits >> 6, "l4_tap"),
+                l4_hold: bindings(bits >> 7, "l4_hold"),
+                l4_double_tap: bindings(bits >> 8, "l4_double"),
+                r4_tap: bindings(bits >> 9, "r4_tap"),
+                r4_hold: bindings(bits >> 10, "r4_hold"),
+                r4_double_tap: bindings(bits >> 11, "r4_double"),
+                ..Default::default()
+            };
+            let mut reference = BackButtonGestureEngine::new(cfg.clone());
+            let mut engine = BackButtonGestureEngine::new(cfg);
+            let (mut now, mut mask) = (0, 0);
+            for report in 0..256 {
+                let word = next_word(&mut seed);
+                now += [0, 1, 25, 30, 80, 119, 120, 299, 300, 2000][word as usize % 10];
+                if word & 0x10 == 0 {
+                    mask = (word >> 8) as u8 & 15;
+                }
+                let state = lr(mask);
+                let active = word & 0x60 != 0;
+                assert_eq!(
+                    engine.update(state, now, active),
+                    reference.legacy_update(state, now, active),
+                    "trial {trial}, report {report}, t={now}, mask={mask}, active={active}"
+                );
+                assert_eq!(engine.current_state(), state);
+            }
+        }
+    }
+
+    #[test]
+    fn generated_chords_emit_one_gesture_without_single_button_leaks() {
+        let mut seed = 0x91ce_0080;
+        for trial in 0..512 {
+            let chord_ms = 30 + next_word(&mut seed) % 90;
+            let hold_ms = 120 + next_word(&mut seed) % 150;
+            let mut engine = BackButtonGestureEngine::new(SteamControllerConfig {
+                chord_ms,
+                hold_ms,
+                l5_double_tap: "l5_double".to_owned(),
+                r5_double_tap: "r5_double".to_owned(),
+                l5r5_tap: "chord_tap".to_owned(),
+                l5r5_hold: "chord_hold".to_owned(),
+                ..Default::default()
+            });
+            let mut update = |ms, mask| engine.update(lr(mask), ms, true);
+            let first = 1 + (next_word(&mut seed) % 2) as u8;
+            let delay = match trial % 3 {
+                0 => 0,
+                1 => chord_ms,
+                _ => next_word(&mut seed) % (chord_ms + 1),
+            };
+            let formed = 20 + delay;
+            let long = trial % 2 == 0;
+            if delay != 0 {
+                assert!(update(20, first).is_empty());
+            }
+            assert!(update(formed, 3).is_empty());
+            // No all-up report here, even when either side is released and re-pressed.
+            for dt in [1, hold_ms / 2, hold_ms - 1] {
+                let mask = 1 + (next_word(&mut seed) % 3) as u8;
+                assert!(update(formed + dt, mask).is_empty(), "trial {trial}, +{dt}");
+            }
+            let end = if long {
+                assert_eq!(update(formed + hold_ms, first), ["chord_hold"]);
+                assert!(update(formed + hold_ms + 1, 3).is_empty());
+                formed + hold_ms + 2
+            } else {
+                formed + hold_ms
+            };
+            let expected: &[&str] = if long { &[] } else { &["chord_tap"] };
+            assert_eq!(update(end, 0), expected, "trial {trial}");
+            assert!(update(end + 1500, 0).is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore = "release-only micro-benchmark; run with --ignored --nocapture"]
+    fn bench_gesture_update_per_hid_report() {
+        use std::hint::black_box;
+
+        let mut seed = 0x15c0_ffee;
+        let reports: Vec<_> = (0..32_768)
+            .scan(0, |mask, ms| {
+                // Mostly repeated HID reports, with a randomized transition every 32 ms.
+                if ms % 32 == 0 {
+                    *mask = next_word(&mut seed) as u8 & 3;
+                }
+                Some((ms, lr(*mask)))
+            })
+            .collect();
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..32 {
+            for bound in [round % 2, 1 - round % 2] {
+                let mut engine = BackButtonGestureEngine::new(SteamControllerConfig {
+                    l5_double_tap: "l5_double".to_owned(),
+                    l5r5_tap: if bound == 0 { "" } else { "chord_tap" }.to_owned(),
+                    ..Default::default()
+                });
+                let started = Instant::now();
+                for &(ms, state) in black_box(&reports) {
+                    black_box(engine.update(black_box(state), black_box(ms), true));
+                }
+                let elapsed = started.elapsed();
+                if round != 0 {
+                    samples[bound].push(elapsed.as_secs_f64() * 1e9 / reports.len() as f64);
+                }
+            }
+        }
+        let [unbound, bound] = samples.each_mut().map(|samples| {
+            samples.sort_unstable_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        });
+        println!("median ns/HID report: unbound {unbound:.2}, chord bound {bound:.2}");
     }
 
     #[test]

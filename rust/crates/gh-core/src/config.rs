@@ -49,6 +49,10 @@ pub const DEFAULT_STEAM_CONTROLLER_DOUBLE_TAP_MS: u64 = 300;
 pub const STEAM_CONTROLLER_DOUBLE_TAP_MS_MIN: u64 = 100;
 pub const STEAM_CONTROLLER_DOUBLE_TAP_MS_MAX: u64 = 1000;
 
+pub const DEFAULT_STEAM_CONTROLLER_CHORD_MS: u64 = 80;
+const STEAM_CONTROLLER_CHORD_MS_MIN: u64 = 30;
+const STEAM_CONTROLLER_CHORD_MS_MAX: u64 = STEAM_CONTROLLER_HOLD_MS_MIN - 1;
+
 pub const DEFAULT_INSTRUCTIONS: &str = "Hotkey configuration for Genshin Helper. Supported: mouse4, mouse5, middle, alt+f11, alt+f12, alt+q, f10, alt+mouse4, ctrl+q, etc. You can edit it directly here or click the gear icon on the Web Map.";
 
 /// Native read-only Steam Controller (Triton, 4 back buttons: `L4`, `R4`, `L5`, `R5`) HID
@@ -61,11 +65,17 @@ pub const DEFAULT_INSTRUCTIONS: &str = "Hotkey configuration for Genshin Helper.
 /// - `L5` hold -> `nav_next` (next target)
 /// - `R5` tap  -> `nav_guide` (open/expand guide tooltip)
 /// - `R5` hold -> `nav_prev` (previous target)
+///
+/// The optional `L5` + `R5` chord has no default bindings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SteamControllerConfig {
     pub enabled: bool,
     pub hold_ms: u64,
     pub double_tap_ms: u64,
+    pub chord_ms: u64,
+    pub l5r5_tap: String,
+    pub l5r5_hold: String,
+    pub l5r5_double_tap: String,
     pub l5_tap: String,
     pub l5_hold: String,
     pub l5_double_tap: String,
@@ -86,6 +96,10 @@ impl Default for SteamControllerConfig {
             enabled: true,
             hold_ms: DEFAULT_STEAM_CONTROLLER_HOLD_MS,
             double_tap_ms: DEFAULT_STEAM_CONTROLLER_DOUBLE_TAP_MS,
+            chord_ms: DEFAULT_STEAM_CONTROLLER_CHORD_MS,
+            l5r5_tap: String::new(),
+            l5r5_hold: String::new(),
+            l5r5_double_tap: String::new(),
             l5_tap: "nav_mark".to_owned(),
             l5_hold: "nav_next".to_owned(),
             l5_double_tap: String::new(),
@@ -123,6 +137,10 @@ impl SteamControllerConfig {
         cfg.enabled = parse_bool_or(map.get("enabled"), cfg.enabled);
         cfg.hold_ms = parse_u64_or(map.get("hold_ms"), cfg.hold_ms);
         cfg.double_tap_ms = parse_u64_or(map.get("double_tap_ms"), cfg.double_tap_ms);
+        cfg.chord_ms = parse_u64_or(map.get("chord_ms"), cfg.chord_ms);
+        cfg.l5r5_tap = parse_string_or(map.get("l5r5_tap"), &cfg.l5r5_tap);
+        cfg.l5r5_hold = parse_string_or(map.get("l5r5_hold"), &cfg.l5r5_hold);
+        cfg.l5r5_double_tap = parse_string_or(map.get("l5r5_double_tap"), &cfg.l5r5_double_tap);
         cfg.l5_tap = parse_string_or(map.get("l5_tap"), &cfg.l5_tap);
         cfg.l5_hold = parse_string_or(map.get("l5_hold"), &cfg.l5_hold);
         cfg.l5_double_tap = parse_string_or(map.get("l5_double_tap"), &cfg.l5_double_tap);
@@ -147,7 +165,13 @@ impl SteamControllerConfig {
             STEAM_CONTROLLER_DOUBLE_TAP_MS_MIN,
             STEAM_CONTROLLER_DOUBLE_TAP_MS_MAX,
         );
+        self.chord_ms = self
+            .chord_ms
+            .clamp(STEAM_CONTROLLER_CHORD_MS_MIN, STEAM_CONTROLLER_CHORD_MS_MAX);
         for slot in [
+            &mut self.l5r5_tap,
+            &mut self.l5r5_hold,
+            &mut self.l5r5_double_tap,
             &mut self.l5_tap,
             &mut self.l5_hold,
             &mut self.l5_double_tap,
@@ -1272,6 +1296,28 @@ mod tests {
                 .hotkey_nav_guide_source,
             "alt+k"
         );
+    }
+
+    #[test]
+    fn steam_controller_chord_config_defaults_and_normalizes() {
+        let defaults = serde_json::to_value(SteamControllerConfig::default()).unwrap();
+        assert_eq!(defaults["chord_ms"], 80);
+        for name in ["l5r5_tap", "l5r5_hold", "l5r5_double_tap"] {
+            assert_eq!(defaults[name], "");
+        }
+        let cfg = AppConfig::from_json_str(
+            r#"{"steam_controller":{"hold_ms":1,"chord_ms":999,"l5r5_tap":" Custom_Tap ",
+                "l5r5_hold":" CUSTOM_HOLD ","l5r5_double_tap":" CUSTOM_DOUBLE "}}"#,
+        )
+        .unwrap();
+        let chord = serde_json::to_value(cfg.steam_controller).unwrap();
+        assert_eq!(chord["hold_ms"], 120);
+        assert_eq!(chord["chord_ms"], 119);
+        assert_eq!(chord["l5r5_tap"], "custom_tap");
+        assert_eq!(chord["l5r5_hold"], "custom_hold");
+        assert_eq!(chord["l5r5_double_tap"], "custom_double");
+        let cfg: SteamControllerConfig = serde_json::from_str(r#"{"chord_ms":1}"#).unwrap();
+        assert_eq!(serde_json::to_value(cfg).unwrap()["chord_ms"], 30);
     }
 
     #[test]
