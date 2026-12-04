@@ -59,7 +59,23 @@ fn resolve_category(pin: &NavPin, reg: &CategoryRegistry) -> Option<String> {
             let code = pin.label_id.map(|n| format!("o{n}"));
             reg.resolve_target_category(None, code.as_deref().or(name), name, None, None)
         }
-        _ => reg.resolve_target_category(None, None, name, None, None),
+        Some(GuideSource::Kongying) => reg
+            .resolve_target_category(None, None, name, None, None)
+            .or_else(|| {
+                // An objective title ("defeat monsters") may only name the chest in its guide.
+                let mut rewards =
+                    pin.description
+                        .match_indices("解锁【")
+                        .filter_map(|(i, token)| {
+                            let (reward, _) =
+                                pin.description[i + token.len()..].split_once('】')?;
+                            reg.resolve_target_category(None, None, Some(reward), None, None)
+                                .filter(|category| category.ends_with("_chest"))
+                        });
+                let first = rewards.next()?;
+                rewards.all(|reward| reward == first).then_some(first)
+            }),
+        None => reg.resolve_target_category(None, None, name, None, None),
     }
 }
 

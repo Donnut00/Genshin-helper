@@ -13,6 +13,7 @@ use gh_core::guide_xref::{GuideSource, find_counterpart, find_hoyolab_counterpar
 use gh_core::map_bridge::{CategoryRegistry, MatchOptions};
 use gh_core::nav_controller::{NavPin, normalize_raw_nav_pin};
 use gh_hud::nav_hud::{GuideOverride, HudPalette, guide_source_name};
+use gh_net::community_guide::CommunitySource;
 use gh_net::cross_map_service::{load_cached_hoyolab_points, refresh_hoyolab_points};
 use gh_net::pin_guide::{PinGuide, PinGuideFetcher};
 use serde_json::{Value, json};
@@ -27,7 +28,8 @@ const CANDIDATE_WAIT: Duration = Duration::from_secs(3);
 struct Candidates {
     target_id: String,
     map_id: i32,
-    pins: Arc<Vec<NavPin>>,
+    pins: Vec<NavPin>,
+    community: HashMap<String, CommunitySource>,
     received_at: Instant,
 }
 
@@ -36,8 +38,9 @@ pub struct GuideSourceState {
     cycle: Option<(String, CycleState)>,
     // These maps are scoped to one target (at most three entries each).
     misses: [Option<Instant>; 3],
+    defer_source: Option<GuideSource>,
     foreign: [Option<PinGuide>; 3],
-    candidates: HashMap<GuideSource, Candidates>,
+    candidates: HashMap<GuideSource, Arc<Candidates>>,
     hoyo_pts: HashMap<i32, Arc<Vec<HoyolabPointLite>>>,
     generation: u64,
     // Running lookup workers: (target, source) -> generation of the newest press.
@@ -49,6 +52,7 @@ impl GuideSourceState {
         self.generation = self.generation.wrapping_add(1);
         self.cycle = None;
         self.misses = Default::default();
+        self.defer_source = None;
         self.foreign = Default::default();
         self.candidates
             .retain(|_, entry| keep_candidates_for == Some(entry.target_id.as_str()));
@@ -91,12 +95,12 @@ impl GuideSourceState {
         })
     }
 
-    fn candidates(&self, target: &NavPin, source: GuideSource) -> Option<Arc<Vec<NavPin>>> {
+    fn candidates(&self, target: &NavPin, source: GuideSource) -> Option<Arc<Candidates>> {
         let entry = self.candidates.get(&source)?;
         (entry.target_id == target.id
             && entry.map_id == target.map_id
             && entry.received_at.elapsed() < CANDIDATE_TTL)
-            .then(|| Arc::clone(&entry.pins))
+            .then(|| Arc::clone(entry))
     }
 }
 
@@ -187,6 +191,7 @@ impl AppState {
             .as_i64()
             .and_then(|id| i32::try_from(id).ok());
         let resolver = self.floor_resolver();
+        let mut community = HashMap::new();
         let pins = if let Some(map_id) = map_id {
             payload["pins"]
                 .as_array()
@@ -207,6 +212,15 @@ impl AppState {
                         pin.image_url.clear();
                     }
                     pin.description = gh_net::pin_guide::clean_guide_text(&pin.description);
+                    if source == GuideSource::AppSample
+                        && raw["community_guide"].as_bool() == Some(true)
+                        && let Some(thread) = CommunitySource::appsample(
+                            raw["type_code"].as_str().unwrap_or_default(),
+                            pin.id.strip_prefix(source.prefix()).unwrap_or_default(),
+                        )
+                    {
+                        community.insert(pin.id.clone(), thread);
+                    }
                     Some(pin)
                 })
                 .collect::<Vec<_>>()
@@ -234,12 +248,13 @@ impl AppState {
         let stored = pins.len();
         session.candidates.insert(
             source,
-            Candidates {
+            Arc::new(Candidates {
                 target_id: target_id.to_owned(),
                 map_id: target.map_id,
-                pins: Arc::new(pins),
+                pins,
+                community,
                 received_at: Instant::now(),
-            },
+            }),
         );
         json!({"ok": true, "stored": stored, "provider": provider})
     }
@@ -282,7 +297,17 @@ impl AppState {
         if !self.nav_hud.is_guide_open() {
             self.nav_hud.set_guide_open(true, None);
         }
-        let avail = session.availability(native, Instant::now());
+        let mut avail = session.availability(native, Instant::now());
+        // A non-responding tab must not trap the cycle on the first foreign source.
+        // Only defer it for the next press, and only if there is another source to try.
+        if let Some(deferred) = session.defer_source.take()
+            && session.candidates(&target, deferred).is_none()
+            && GuideSource::ALL.into_iter().any(|source| {
+                source != deferred && source != native && avail[source as usize] != Avail::No
+            })
+        {
+            avail[deferred as usize] = Avail::No;
+        }
         let initial = session.cycle.as_ref().map_or(
             CycleState {
                 native,
@@ -438,7 +463,7 @@ impl AppState {
                 std::thread::sleep(remaining.min(Duration::from_millis(25)));
             };
             (
-                find_counterpart(target, &pins, CategoryRegistry::embedded(), opts),
+                find_counterpart(target, &pins.pins, CategoryRegistry::embedded(), opts),
                 Some(pins),
             )
         };
@@ -449,11 +474,46 @@ impl AppState {
             return Found::Missing;
         }
         let guide = if let Some(pins) = inline_pins {
-            let Some(pin) = pins.iter().find(|pin| pin.id == counterpart.id) else {
+            let Some(pin) = pins.pins.iter().find(|pin| pin.id == counterpart.id) else {
                 return Found::Missing;
             };
-            self.guide_fetcher
-                .load_inline_override(&pin.id, &pin.description, &pin.image_url)
+            let inline =
+                self.guide_fetcher
+                    .load_inline_override(&pin.id, &pin.description, &pin.image_url);
+            if inline.description.is_empty()
+                && inline.image_bytes.is_none()
+                && let Some(thread) = pins.community.get(&pin.id)
+            {
+                if self.guide_fetcher.is_offline() {
+                    return Found::Offline;
+                }
+                if let Some(guide) = self.guide_fetcher.get_cached(&pin.id, None)
+                    && (!guide.description.is_empty() || guide.image_bytes.is_some())
+                {
+                    guide
+                } else {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.guide_fetcher
+                        .register_community_source(&pin.id, thread.clone());
+                    if !self.guide_fetcher.request_community_guide(
+                        &pin.id,
+                        &pin.description,
+                        &pin.image_url,
+                        move |guide| {
+                            let _ = tx.send(guide);
+                        },
+                        None,
+                    ) {
+                        return Found::TimedOut;
+                    }
+                    match rx.recv_timeout(Duration::from_secs(10)) {
+                        Ok(guide) => guide,
+                        Err(_) => return Found::TimedOut,
+                    }
+                }
+            } else {
+                inline
+            }
         } else {
             if !PinGuideFetcher::is_fetchable_id(&counterpart.id) {
                 return Found::Missing;
@@ -556,7 +616,10 @@ impl AppState {
                 session.misses[lookup.source as usize] = Some(Instant::now());
                 self.flash_missing_guide(lookup.source);
             }
-            Found::TimedOut => self.flash_missing_guide(lookup.source),
+            Found::TimedOut => {
+                session.defer_source = Some(lookup.source);
+                self.flash_missing_guide(lookup.source);
+            }
             Found::Offline => self.nav_flash(
                 "hud.flash.guide_source_offline",
                 HudPalette::Warning,
@@ -620,7 +683,7 @@ mod tests {
                 .guide_session()
                 .candidates(&target, GuideSource::Kongying)
                 .unwrap();
-            find_counterpart(&target, &pins, registry, MatchOptions::default())
+            find_counterpart(&target, &pins.pins, registry, MatchOptions::default())
         };
         assert_eq!(store()["stored"], 12);
         assert_eq!(lookup().unwrap().id, "kongying:0");

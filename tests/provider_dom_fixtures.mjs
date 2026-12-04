@@ -1036,8 +1036,9 @@ async function main() {
     record('guide_candidates_debounce_throttle_cache_and_cancellation', Object.values(guideTiming).every(Boolean), JSON.stringify(guideTiming));
 
     const guideProperties = await page.eval(`(async () => {
-      const { store } = window.__ghFixtureHandles;
+      const { store, catalog } = window.__ghFixtureHandles;
       const original = store.getState();
+      const originalCatalog = catalog.allMarkers;
       const CT = window.GHCoordTransform;
       const tf = CT.getTransform('appsample', 2);
       const ref = window.__GH_BRIDGE__.queryNearbyUncollectedPins().find((pin) => pin.id === 'appsample:301');
@@ -1062,6 +1063,7 @@ async function main() {
             const j = rand(n + 1);
             [markers[n], markers[j]] = [markers[j], markers[n]];
           }
+          catalog.allMarkers = markers;
           store.setState({ markers, found: new Set(['700000']) });
           const targetId = String(710000 + trial);
           window.__ghSendServerEvent({ type: 'ACTIVE_TARGET_UPDATED', active_target: {
@@ -1084,6 +1086,7 @@ async function main() {
           errors.push('oversized envelope sent');
         }
       } finally {
+        catalog.allMarkers = originalCatalog;
         store.setState({ markers: original.markers, found: original.found });
       }
       return { errors, counts };

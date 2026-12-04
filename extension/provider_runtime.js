@@ -601,26 +601,28 @@
       const sid = Number(st.sid || 0);
       return `as:${this.getCurrentMapId(ctx)}:${types}:${foundSize}:${sid}`;
     },
-    collectVisiblePins(ctx, tf) {
+    collectVisiblePins(ctx, tf, guideArea) {
       const mapId = this.getCurrentMapId(ctx);
       const st = ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : {};
       const activeTypes = new Set(Array.isArray(st.types) ? st.types : []);
-      if (activeTypes.size === 0) return [];
+      if (!guideArea && activeTypes.size === 0) return [];
       const foundSet = st.found instanceof Set ? st.found : new Set(Array.isArray(st.found) ? st.found : []);
-      const sourceList = (Array.isArray(st.markers) && st.markers.length > 0)
+      // Guide lookup is on a secondary tab: its visual filters do not describe the active target.
+      const catalog = (ctx.catalog && ctx.catalog.allMarkers) || [];
+      const sourceList = (!guideArea && Array.isArray(st.markers) && st.markers.length > 0)
         ? st.markers
-        : ((ctx.catalog && ctx.catalog.allMarkers) || []);
+        : catalog;
       const pins = [];
       for (const m of sourceList) {
         if (!m || m.id === undefined) continue;
         if (m.mapId !== undefined && Number(m.mapId) !== mapId) continue;
         const typeCode = String(m.type || '');
-        if (!activeTypes.has(typeCode) || APPSAMPLE_LANDMARK_TYPES.has(typeCode)) continue;
+        if ((!guideArea && !activeTypes.has(typeCode)) || APPSAMPLE_LANDMARK_TYPES.has(typeCode)) continue;
         const x = m.position && Number(m.position.x);
         const y = m.position && Number(m.position.y);
         if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
         const canon = CT.leafletToCanonical(tf, y, x);
-        if (!canon) continue;
+        if (!canon || (guideArea && Math.hypot(canon.lat - guideArea.lat, canon.lng - guideArea.lng) > guideArea.radius)) continue;
         const rawId = String(m.id);
         const lid = appsampleParseLabelId(typeCode);
         const catName = appsampleCategoryLabel(ctx, typeCode);
@@ -1952,7 +1954,7 @@
     const maxBytes = 64 * 1024;
     let bodyBytes = utf8.encode(JSON.stringify(body)).length;
     if (bodyBytes > maxBytes) return;
-    const nearest = activeAdapter.collectVisiblePins(ctx, tf)
+    const nearest = activeAdapter.collectVisiblePins(ctx, tf, { lat, lng, radius })
       .map((pin) => ({ pin, distance: Math.hypot(pin.lat - lat, pin.lng - lng) }))
       .filter(({ distance }) => distance <= radius)
       .sort((a, b) => a.distance - b.distance)
