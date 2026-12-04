@@ -386,9 +386,18 @@ enum GuideJobKind {
         source: CommunitySource,
         official_text: String,
         official_image: String,
-        advance: bool,
+        step: Step,
         epoch: u64,
     },
+}
+
+/// How a community job moves the comment cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Show the current card again (or the first when none is shown).
+    Reload,
+    Next,
+    Prev,
 }
 
 type PendingJob = (String, String, GuideJobKind, GuideCallback);
@@ -410,6 +419,18 @@ fn step_comment(current: Option<usize>, len: usize, reset: bool) -> Option<usize
     match current {
         Some(i) if !reset && i < len => Some((i + 1) % len),
         _ => Some(0),
+    }
+}
+
+/// Mirror of `step_comment`: the previous index, wrapping to the last. No card shown (`None`),
+/// `reset` or a stale cursor all land on the last comment.
+fn step_comment_back(current: Option<usize>, len: usize, reset: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match current {
+        Some(i) if !reset && 0 < i && i <= len => Some(i - 1),
+        _ => Some(len - 1),
     }
 }
 
@@ -809,7 +830,7 @@ impl PinGuideFetcher {
             source,
             official_text: official_text.to_owned(),
             official_image,
-            advance: false,
+            step: Step::Reload,
             epoch,
         };
         self.enqueue_locked(st, (lang_tag, pid, job, Box::new(on_done)))
@@ -821,6 +842,32 @@ impl PinGuideFetcher {
         pin_id: &str,
         on_done: F,
         lang: Option<&str>,
+    ) -> NextSuggestion
+    where
+        F: FnOnce(PinGuide) + Send + 'static,
+    {
+        self.step_community_suggestion(pin_id, on_done, lang, Step::Next)
+    }
+
+    /// Moves a pin's guide to its previous community suggestion (wrapping to the last).
+    pub fn prev_community_suggestion<F>(
+        &self,
+        pin_id: &str,
+        on_done: F,
+        lang: Option<&str>,
+    ) -> NextSuggestion
+    where
+        F: FnOnce(PinGuide) + Send + 'static,
+    {
+        self.step_community_suggestion(pin_id, on_done, lang, Step::Prev)
+    }
+
+    fn step_community_suggestion<F>(
+        &self,
+        pin_id: &str,
+        on_done: F,
+        lang: Option<&str>,
+        step: Step,
     ) -> NextSuggestion
     where
         F: FnOnce(PinGuide) + Send + 'static,
@@ -857,7 +904,7 @@ impl PinGuideFetcher {
             source,
             official_text: String::new(),
             official_image: String::new(),
-            advance: true,
+            step,
             epoch: st.community_epoch,
         };
         if self.enqueue_locked(st, (lang_tag, pid, job, Box::new(on_done))) {
@@ -1295,7 +1342,7 @@ fn fetch_community_inner(
     source: &CommunitySource,
     official_text: &str,
     official_image: &str,
-    advance: bool,
+    step: Step,
 ) -> (PinGuide, Option<CommunityThread>) {
     let key = (lang_tag.to_owned(), pin_id.to_owned());
     let mut guide = PinGuide {
@@ -1327,12 +1374,12 @@ fn fetch_community_inner(
         }
     };
     let comments = &mut thread.page.comments;
-    let mut index = if advance {
-        step_comment(thread.index, comments.len(), false)
-    } else {
-        thread
+    let mut index = match step {
+        Step::Next => step_comment(thread.index, comments.len(), false),
+        Step::Prev => step_comment_back(thread.index, comments.len(), false),
+        Step::Reload => thread
             .index
-            .or_else(|| step_comment(None, comments.len(), true))
+            .or_else(|| step_comment(None, comments.len(), true)),
     };
     thread.index = None;
     // Visit each card at most once: unavailable image-only cards stay in the ring.
@@ -1364,11 +1411,15 @@ fn fetch_community_inner(
         index = if comment.image_url.is_empty() {
             // Removing a rejected image-only card shifts its successor into this slot.
             comments.remove(i);
-            if i < comments.len() {
+            if step == Step::Prev {
+                step_comment_back(Some(i), comments.len(), false)
+            } else if i < comments.len() {
                 Some(i)
             } else {
                 step_comment(None, comments.len(), true)
             }
+        } else if step == Step::Prev {
+            step_comment_back(Some(i), comments.len(), false)
         } else {
             step_comment(Some(i), comments.len(), false)
         };
@@ -1426,7 +1477,7 @@ fn worker_loop(inner: Arc<PinGuideInner>) {
                 source,
                 official_text,
                 official_image,
-                advance,
+                step,
                 epoch,
             } => {
                 let (guide, thread) = fetch_community_inner(
@@ -1436,7 +1487,7 @@ fn worker_loop(inner: Arc<PinGuideInner>) {
                     &source,
                     &official_text,
                     &official_image,
-                    advance,
+                    step,
                 );
                 community = thread.map(|thread| (epoch, thread));
                 guide
@@ -3878,5 +3929,127 @@ mod tests {
         fetcher.register_community_source("appsample:7", CommunitySource::appsample("o3", "7").unwrap());
         fetcher.register_inline_guide("appsample:7", "text", "", None);
         assert!(fetcher.get_cached("appsample:7", None).is_none());
+    }
+
+    #[test]
+    fn comment_cursor_back_table_and_wrap() {
+        assert_eq!(step_comment_back(None, 0, false), None);
+        assert_eq!(step_comment_back(Some(0), 0, true), None);
+        for len in 1..=100 {
+            // No card shown / reset: previous shows the last comment.
+            assert_eq!(step_comment_back(None, len, false), Some(len - 1));
+            assert_eq!(step_comment_back(Some(0), len, true), Some(len - 1));
+            // Stale cursor past the end: last comment.
+            assert_eq!(step_comment_back(Some(len), len, false), Some(len - 1));
+            assert_eq!(
+                step_comment_back(Some(usize::MAX), len, false),
+                Some(len - 1)
+            );
+            // Wrap from the first to the last.
+            assert_eq!(step_comment_back(Some(0), len, false), Some(len - 1));
+            for i in 1..len {
+                assert_eq!(step_comment_back(Some(i), len, false), Some(i - 1));
+            }
+        }
+    }
+
+    #[test]
+    fn comment_cursor_back_and_forward_are_inverse_and_in_range() {
+        for len in 1..=64 {
+            for i in 0..len {
+                let fwd = step_comment(Some(i), len, false);
+                assert_eq!(
+                    step_comment_back(fwd, len, false),
+                    Some(i),
+                    "len {len} i {i}"
+                );
+                let back = step_comment_back(Some(i), len, false);
+                assert!(back.is_some_and(|b| b < len));
+                assert_eq!(step_comment(back, len, false), Some(i), "len {len} i {i}");
+            }
+            // len steps forward then len steps back returns to the start.
+            let mut cursor = Some(0);
+            for _ in 0..len {
+                cursor = step_comment(cursor, len, false);
+            }
+            for _ in 0..len {
+                cursor = step_comment_back(cursor, len, false);
+            }
+            assert_eq!(cursor, Some(0));
+        }
+    }
+
+    #[test]
+    fn prev_comment_wraps_and_inverts_next_without_refetching() {
+        let json_calls = Arc::new(AtomicUsize::new(0));
+        let fetcher = community_fetcher(Arc::clone(&json_calls));
+        let pid = "appsample:900";
+        assert_eq!(
+            fetcher.prev_community_suggestion(pid, |_| {}, None),
+            NextSuggestion::Unavailable
+        );
+        fetcher.register_community_source(pid, CommunitySource::appsample("o17", "900").unwrap());
+        let first = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert_eq!(first.suggestion, Some((1, 5)));
+        let prev = || {
+            wait_guide(|cb| {
+                fetcher.prev_community_suggestion(pid, cb, None) == NextSuggestion::Queued
+            })
+        };
+        let next = || {
+            wait_guide(|cb| {
+                fetcher.next_community_suggestion(pid, cb, None) == NextSuggestion::Queued
+            })
+        };
+        // 1 -> wraps to 5 (with image), then 4.
+        let last = prev();
+        assert_eq!(last.suggestion, Some((5, 5)));
+        assert_eq!(last.description, "next to the stairs");
+        assert!(last.image_url.ends_with("/good2.jpg") && last.image_bytes.is_some());
+        assert_eq!(prev().suggestion, Some((4, 5)));
+        // Next after Prev returns to the same card.
+        let back = next();
+        assert_eq!(back.suggestion, Some((5, 5)));
+        assert_eq!(back.description, last.description);
+        assert_eq!(fetcher.community_position(pid, None), Some((5, 5)));
+        // Prev from "no card shown" (position reset) shows the last comment.
+        fetcher.reset_community_position(pid);
+        assert_eq!(prev().suggestion, Some((5, 5)));
+        assert_eq!(json_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn prev_removes_rejected_image_only_comment_walking_backwards() {
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(|_| {
+                Ok(json!({"data": {"comments": [
+                    {"content": "A", "lang": "en"},
+                    {"image": "/gim/comments/o3/5/image.jpg"},
+                    {"content": "C", "lang": "en"}
+                ]}}))
+            })),
+            fetch_bytes: Some(Arc::new(|_| Ok(png_bytes(32, 32)))),
+            ..Default::default()
+        });
+        let pid = "appsample:5";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
+        let first = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert_eq!(first.description, "A");
+        let prev = || {
+            wait_guide(|cb| {
+                fetcher.prev_community_suggestion(pid, cb, None) == NextSuggestion::Queued
+            })
+        };
+        let last = prev();
+        assert_eq!(
+            (last.description.as_str(), last.suggestion),
+            ("C", Some((3, 3)))
+        );
+        // The rejected card is dropped and the walk continues backwards to "A".
+        let back = prev();
+        assert_eq!(
+            (back.description.as_str(), back.suggestion),
+            ("A", Some((1, 2)))
+        );
     }
 }
