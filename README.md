@@ -56,13 +56,19 @@
 
 ---
 
+## What's new in 5.8.11
+
+- Alt+Shift+N goes back to the previous AppSample comment. From the first comment it jumps to the last one. You can change the key in the extension popup, which shows "Unassigned" if the key is already used by something else.
+- It only moves through AppSample comments: while a HoYoLAB or Kongying source is showing it just flashes, like Alt+N. Alt+Shift is also the Windows input-language switch on some keyboard setups; rebind it in the extension if that bothers you. If Alt+Shift+N was already bound to something else it stays unbound. On the Steam Controller, bind `nav_guide_prev` to any button gesture.
+- New Steam Controller chord: press L5 and R5 together. It has its own tap, hold and double tap, which you can bind in the config (`steam_controller.l5r5_tap`, `l5r5_hold`, `l5r5_double_tap`), e.g. `l5r5_tap = "nav_guide_prev"`.
+- The two buttons count as pressed together if the second one comes within `chord_ms` (default 80 ms).
+- The chord never triggers the single L5/R5 actions. Single taps and holds are not slowed down; a single L5/R5 double tap can wait up to `chord_ms` when a chord is bound.
+
 ## What's new in 5.8.10
 
 - Alt+N now goes through every AppSample comment on a pin, one at a time, sorted by votes (up to 100, text-only comments included). The HUD shows which one you are on, like "Comment 3/12", and after the last comment it starts again from the first.
 - On the Steam Controller you can bind it to a double tap on a back button, e.g. `steam_controller.l5_double_tap = "nav_guide_next"`. A double-tap binding delays the single tap on that button by `double_tap_ms`.
-- **L5+R5 chord (opt-in):** set `steam_controller.l5r5_tap`, `l5r5_hold`, or `l5r5_double_tap` to an action name (all empty by default). Press both buttons within `chord_ms` (default 80 ms, clamped to 30–119 ms). The chord consumes those presses until both buttons are up and uses the same hold and double-tap timings as individual buttons. Single taps and holds add no delay; an L5 or R5 double tap may wait out the chord window before firing.
 - If a comment's picture fails to load, its text is still shown.
-- Alt+Shift+N steps back to the previous comment (wrapping to the last). It only moves through AppSample comments: while a HoYoLAB or Kongying source is showing it just flashes, like Alt+N. Alt+Shift is also the Windows input-language switch on some keyboard setups; rebind it in the extension if that bothers you. If Alt+Shift+N was already bound to something else it stays unbound. On the Steam Controller, bind `nav_guide_prev` to any button gesture.
 
 ## What's new in 5.8.9
 

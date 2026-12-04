@@ -7,8 +7,8 @@
         return;
     }
 
-    const SCRIPT_VERSION = 'v5.8.10';
-    const SCRIPT_BUILD = '5.8.10-r1';
+    const SCRIPT_VERSION = 'v5.8.11';
+    const SCRIPT_BUILD = '5.8.11-r1';
 
     function bootGenshinHelper() {
     if (window.__gh_booted_build === SCRIPT_BUILD) return;
@@ -644,7 +644,7 @@
     }
 
     function setLog(msg, color) {
-        console.log('[Genshin Helper v5.8.10]', msg);
+        console.log('[Genshin Helper v5.8.11]', msg);
         if (document.hidden) {
             return;
         }
@@ -2981,7 +2981,7 @@
             const errEl = overlay.querySelector('#gh-note-error');
 
             const formatModalDiscordTemplate = () => {
-                const appVer = summary.app_version || '5.8.10';
+                const appVer = summary.app_version || '5.8.11';
                 const osStr = summary.os_label || 'Windows';
                 const resStr = summary.resolution_label || 'N/A';
                 const dpiStr = summary.dpi_scale_pct ? `${summary.dpi_scale_pct}%` : 'N/A';
