@@ -1081,6 +1081,91 @@ mod tests {
         close_test_state(&state, &root);
     }
 
+    fn foreign_comment_test_state(
+        name: &str,
+        official: &str,
+        comments: &[&str],
+    ) -> (Arc<AppState>, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
+        let comments: Vec<_> = comments
+            .iter()
+            .map(|text| json!({"content": text, "lang": "en"}))
+            .collect();
+        let state = make_test_state_with_guide_fetcher(
+            &root,
+            PinGuideFetcher::with_config(PinGuideConfig {
+                fetch_json: Some(Arc::new(move |url| {
+                    assert!(url.contains("collection=o5&docId=301&"), "{url}");
+                    Ok(json!({"data": {"comments": comments}}))
+                })),
+                ..Default::default()
+            }),
+        );
+        let target = NavPin {
+            id: "76".into(),
+            description: "Native hint".into(),
+            category: "Anemoculus".into(),
+            label_id: Some(5),
+            map_id: 2,
+            lat: -550.8450886389103,
+            lng: -1051.0,
+            ..Default::default()
+        };
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(vec![target.clone()], true, None);
+            nav.compute_guidance(target.lat, target.lng, None, 2, None, false, "TRACKING", "");
+        }
+        assert_eq!(state.store_guide_candidates(&json!({
+            "provider_id": "appsample", "target_id": "76", "map_id": 2,
+            "pins": [{"id": "appsample:301", "lat": -550.8960858442177, "lng": -1050.9810838480585,
+                "category": "Anemoculus", "label_id": 5, "type_code": "o5", "community_guide": true,
+                "description": official}]
+        }))["stored"], 1);
+        dispatch_hotkey_action(&state, "nav_guide_source");
+        wait_flash(
+            &state,
+            &format!("Guide source: AppSample (2/{})", GuideSource::ALL.len()),
+        );
+        (state, root)
+    }
+
+    #[test]
+    fn foreign_appsample_comments_cycle_from_the_comments_only_preview() {
+        let (state, root) =
+            foreign_comment_test_state("gh_foreign_ring", "", &["one", "two", "three"]);
+        for (action, position) in [
+            ("nav_guide_next", "Comment 2/3"),
+            ("nav_guide_next", "Comment 3/3"),
+            ("nav_guide_next", "Comment 1/3"),
+            ("nav_guide_prev", "Comment 3/3"),
+        ] {
+            dispatch_hotkey_action(&state, action);
+            wait_flash(&state, position);
+            let target = state.build_active_target_payload();
+            assert_eq!(target["id"], "76");
+            assert_eq!(target["description"], "Native hint");
+        }
+        close_test_state(&state, &root);
+    }
+
+    #[test]
+    fn foreign_appsample_comments_cold_prev_opens_last_and_source_switch_resets_cursor() {
+        let (state, root) = foreign_comment_test_state(
+            "gh_foreign_cold",
+            "Official hint",
+            &["one", "two", "three"],
+        );
+        dispatch_hotkey_action(&state, "nav_guide_prev");
+        wait_flash(&state, "Comment 3/3");
+        for _ in 0..GuideSource::ALL.len() {
+            dispatch_hotkey_action(&state, "nav_guide_source");
+        }
+        dispatch_hotkey_action(&state, "nav_guide_next");
+        wait_flash(&state, "Comment 1/3");
+        close_test_state(&state, &root);
+    }
+
     fn prev_test_state(
         name: &str,
         comments: &[&str],
