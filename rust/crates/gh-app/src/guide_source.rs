@@ -1174,11 +1174,24 @@ mod tests {
         official: &str,
         comments: &[&str],
     ) -> (Arc<AppState>, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
-        let comments: Vec<_> = comments
+        let comments = comments
             .iter()
             .map(|text| json!({"content": text, "lang": "en"}))
             .collect();
+        foreign_comment_page_test_state(name, official, comments)
+    }
+
+    fn foreign_comment_page_test_state(
+        name: &str,
+        official: &str,
+        comments: Vec<Value>,
+    ) -> (Arc<AppState>, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(640, 360)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let bytes = png.into_inner();
         let state = make_test_state_with_guide_fetcher(
             &root,
             PinGuideFetcher::with_config(PinGuideConfig {
@@ -1186,6 +1199,7 @@ mod tests {
                     assert!(url.contains("collection=o5&docId=301&"), "{url}");
                     Ok(json!({"data": {"comments": comments}}))
                 })),
+                fetch_bytes: Some(Arc::new(move |_| Ok(bytes.clone()))),
                 ..Default::default()
             }),
         );
@@ -1219,9 +1233,37 @@ mod tests {
     }
 
     #[test]
+    fn foreign_appsample_preview_opens_on_the_first_picture() {
+        let (state, root) = foreign_comment_page_test_state(
+            "gh_foreign_picture",
+            "",
+            vec![
+                json!({"content": "Top text", "lang": "en", "vote": 300}),
+                json!({"image": "/gim/comments/o5/301/image.png", "vote": 100}),
+            ],
+        );
+        let first = state
+            .guide_fetcher
+            .get_cached("appsample:301", None)
+            .unwrap();
+        assert_eq!(first.suggestion, Some((2, 2)));
+        assert!(first.image_bytes.is_some());
+        dispatch_hotkey_action(&state, "nav_guide_prev");
+        wait_flash(&state, "Comment 1/2");
+        assert_eq!(state.build_active_target_payload()["id"], "76");
+        close_test_state(&state, &root);
+    }
+
+    #[test]
     fn foreign_appsample_comments_cycle_from_the_comments_only_preview() {
         let (state, root) =
             foreign_comment_test_state("gh_foreign_ring", "", &["one", "two", "three"]);
+        assert_eq!(
+            state
+                .guide_fetcher
+                .community_position("appsample:301", None),
+            Some((1, 3))
+        );
         for (action, position, description) in [
             ("nav_guide_next", "Comment 2/3", "two"),
             ("nav_guide_next", "Comment 3/3", "three"),

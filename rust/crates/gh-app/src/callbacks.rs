@@ -2348,7 +2348,7 @@ mod tests {
         state.handle_nav_guide_next_hotkey();
         assert!(state.nav_hud.is_guide_open());
         wait_card("selfie time", "Comment 1/3");
-        assert!(target_pin(&state).image_url.is_empty());
+        assert!(target_pin(&state).image_url.ends_with("/selfie.jpg"));
         state.handle_nav_guide_next_hotkey();
         wait_card("between the boxes", "Comment 2/3");
         state.handle_nav_guide_next_hotkey();
@@ -2373,7 +2373,7 @@ mod tests {
         assert_eq!(target_pin(&state).image_url, SHOT2);
         state.handle_nav_guide_next_hotkey();
         wait_card("selfie time", "Comment 1/3");
-        assert!(target_pin(&state).image_url.is_empty());
+        assert!(target_pin(&state).image_url.ends_with("/selfie.jpg"));
         state.handle_nav_guide_next_hotkey();
         wait_card("between the boxes", "Comment 2/3");
 

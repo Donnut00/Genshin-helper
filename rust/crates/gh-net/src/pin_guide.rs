@@ -1352,7 +1352,7 @@ fn download_provider_image(inner: &PinGuideInner, url: &str) -> Result<Vec<u8>, 
     Ok(bytes)
 }
 
-/// Loads the first page once, then resolves media only for the card being shown.
+/// Loads the first page once and starts a fresh thread on its highest-voted usable picture.
 fn fetch_community_inner(
     inner: &PinGuideInner,
     pin_id: &str,
@@ -1392,6 +1392,8 @@ fn fetch_community_inner(
         }
     };
     let comments = &mut thread.page.comments;
+    let prefer_image = thread.index.is_none() && step != Step::Prev;
+    let mut first_text = None;
     let mut index = match step {
         Step::Next => step_comment(thread.index, comments.len(), false),
         Step::Prev => step_comment_back(thread.index, comments.len(), false),
@@ -1416,7 +1418,11 @@ fn fetch_community_inner(
                 Err(_) => None,
             }
         };
-        if bytes.is_some() || !comment.text.is_empty() {
+        let has_text = !comment.text.is_empty();
+        if prefer_image && has_text {
+            first_text.get_or_insert(i);
+        }
+        if bytes.is_some() || (!prefer_image && has_text) {
             guide.description = comment.text.clone();
             if bytes.is_some() {
                 guide.image_url = comment.image_url.clone();
@@ -1426,7 +1432,17 @@ fn fetch_community_inner(
             thread.index = Some(i);
             break;
         }
-        index = if comment.image_url.is_empty() {
+        let remove = !has_text && comment.image_url.is_empty();
+        index = if prefer_image {
+            // Scan in vote order, without wrapping or downloading any card twice.
+            let next = if remove {
+                comments.remove(i);
+                i
+            } else {
+                i + 1
+            };
+            (next < comments.len()).then_some(next)
+        } else if remove {
             // Removing a rejected image-only card shifts its successor into this slot.
             comments.remove(i);
             if step == Step::Prev {
@@ -1441,6 +1457,13 @@ fn fetch_community_inner(
         } else {
             step_comment(Some(i), comments.len(), false)
         };
+    }
+    if thread.index.is_none()
+        && let Some(i) = first_text
+    {
+        thread.index = Some(i);
+        guide.description = comments[i].text.clone();
+        guide.suggestion = Some((i + 1, comments.len()));
     }
     if thread.index.is_none()
         && let Some(fallback) = &thread.page.fallback
@@ -3570,7 +3593,7 @@ mod tests {
                 Ok(json!({"data": {
                     "summary": {"content": "Behind the crates."},
                     "comments": [
-                        {"content": "my favourite character", "lang": "en", "vote": 90, "image": "/gim/comments/o17/900/portrait.jpg"},
+                        {"content": "my favourite character", "lang": "en", "vote": 90, "image": "/gim/comments/o17/900/banner.jpg"},
                         {"content": "behind the crates", "lang": "en", "vote": 80, "image": "/gim/comments/o17/900/good1.jpg"},
                         {"content": "lol", "lang": "en", "vote": 70, "image": "/gim/comments/o17/900/tiny.jpg"},
                         {"content": "here", "lang": "en", "vote": 60, "image": "/gim/comments/o17/900/broken.jpg"},
@@ -3579,8 +3602,8 @@ mod tests {
                 }}))
             })),
             fetch_bytes: Some(Arc::new(|url| {
-                if url.ends_with("/portrait.jpg") {
-                    Ok(png_bytes(885, 1080))
+                if url.ends_with("/banner.jpg") {
+                    Ok(png_bytes(800, 200))
                 } else if url.ends_with("/tiny.jpg") {
                     Ok(png_bytes(250, 154))
                 } else if url.ends_with("/broken.jpg") {
@@ -3718,7 +3741,11 @@ mod tests {
         let fetcher = community_fetcher(Arc::new(AtomicUsize::new(0)));
         let pid = "appsample:900";
         fetcher.register_community_source(pid, CommunitySource::appsample("o17", "900").unwrap());
-        let guide = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        let first = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert_eq!(first.suggestion, Some((2, 5)));
+        let guide = wait_guide(|cb| {
+            fetcher.prev_community_suggestion(pid, "", "", cb, None) == NextSuggestion::Queued
+        });
         assert_eq!(guide.description, "my favourite character");
         assert!(guide.image_url.is_empty());
         assert_eq!(guide.suggestion, Some((1, 5)));
@@ -3744,18 +3771,18 @@ mod tests {
         );
         fetcher.register_community_source(pid, CommunitySource::appsample("o17", "900").unwrap());
         let first = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
-        assert_eq!(first.suggestion, Some((1, 5)));
+        assert_eq!(first.suggestion, Some((2, 5)));
         let next = || {
             wait_guide(|cb| {
                 fetcher.next_community_suggestion(pid, cb, None) == NextSuggestion::Queued
             })
         };
         for (index, description, suffix) in [
-            (2, "behind the crates", Some("/good1.jpg")),
             (3, "lol", None),
             (4, "here", None),
             (5, "next to the stairs", Some("/good2.jpg")),
             (1, "my favourite character", None),
+            (2, "behind the crates", Some("/good1.jpg")),
         ] {
             let guide = next();
             assert_eq!(guide.description, description);
@@ -3772,12 +3799,36 @@ mod tests {
                 assert!(guide.image_url.is_empty());
             }
         }
-        assert_eq!(next().suggestion, Some((2, 5)));
+        assert_eq!(next().suggestion, Some((3, 5)));
         fetcher.reset_community_position(pid);
         assert_eq!(fetcher.community_position(pid, None), None);
         assert!(fetcher.get_cached(pid, None).is_none());
         assert_eq!(next().description, first.description);
         assert_eq!(json_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn community_first_visit_picks_the_first_accepted_image_without_reordering_votes() {
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(|_| {
+                Ok(json!({"data": {"comments": [
+                    {"content": "Top text", "lang": "en", "vote": 300},
+                    {"image": "/gim/comments/o3/5/image.png", "vote": 100}
+                ]}}))
+            })),
+            fetch_bytes: Some(Arc::new(|_| Ok(png_bytes(640, 360)))),
+            ..Default::default()
+        });
+        let pid = "appsample:5";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
+        let first = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert_eq!(first.suggestion, Some((2, 2)));
+        assert!(first.image_bytes.is_some());
+        let next = wait_guide(|cb| {
+            fetcher.next_community_suggestion(pid, cb, None) == NextSuggestion::Queued
+        });
+        assert_eq!(next.suggestion, Some((1, 2)));
+        assert_eq!(next.description, "Top text");
     }
 
     #[test]
@@ -4025,7 +4076,7 @@ mod tests {
         );
         fetcher.register_community_source(pid, CommunitySource::appsample("o17", "900").unwrap());
         let first = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
-        assert_eq!(first.suggestion, Some((1, 5)));
+        assert_eq!(first.suggestion, Some((2, 5)));
         let prev = || {
             wait_guide(|cb| {
                 fetcher.prev_community_suggestion(pid, "", "", cb, None) == NextSuggestion::Queued
@@ -4036,6 +4087,7 @@ mod tests {
                 fetcher.next_community_suggestion(pid, cb, None) == NextSuggestion::Queued
             })
         };
+        assert_eq!(prev().suggestion, Some((1, 5)));
         // 1 -> wraps to 5 (with image), then 4.
         let last = prev();
         assert_eq!(last.suggestion, Some((5, 5)));
@@ -4104,8 +4156,6 @@ mod tests {
         });
         let pid = "appsample:5";
         fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
-        let first = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
-        assert_eq!(first.description, "A");
         let prev = || {
             wait_guide(|cb| {
                 fetcher.prev_community_suggestion(pid, "", "", cb, None) == NextSuggestion::Queued
