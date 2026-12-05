@@ -161,7 +161,7 @@ fn comment_text(comment: &Value, short_lang: &str) -> String {
     tidy_text(&picked)
 }
 
-/// `https://game-cdn.appsample.com/gim/comments/...` for a well-formed comment image path.
+/// AppSample CDN URL for a well-formed comment image path.
 pub fn comment_image_url(path: &str) -> Option<String> {
     let p = path.trim();
     let lower = p.to_ascii_lowercase();
@@ -169,7 +169,17 @@ pub fn comment_image_url(path: &str) -> Option<String> {
     let ok_chars = p
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'));
-    (p.starts_with("/gim/comments/") && !p.contains("..") && !p.contains("//") && ok_ext && ok_chars)
+    let item_image = p
+        .strip_prefix("/gim/item-imgs/")
+        .and_then(|name| name.split_once('.'))
+        .is_some_and(|(id, ext)| {
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && !ext.contains('.')
+        });
+    ((p.starts_with("/gim/comments/") || item_image)
+        && !p.contains("..")
+        && !p.contains("//")
+        && ok_ext
+        && ok_chars)
         .then(|| format!("{APPSAMPLE_MEDIA_BASE}{p}"))
 }
 
@@ -275,7 +285,7 @@ mod tests {
                 {"content": "greetings from my favourite character", "lang": "en", "vote": 300,
                  "image": "/gim/comments/o17/900/a1.jpg", "trans": {"ru": "привет"}},
                 {"content": "behind the crates", "lang": "en", "vote": 120,
-                 "image": "/gim/comments/o17/900/b2.jpeg", "trans": {}},
+                 "image": "/gim/item-imgs/11790.jpg", "trans": {}},
                 {"content": "за ящиками внизу", "lang": "ru", "vote": 80,
                  "image": "/gim/comments/o17/900/c3.jpg", "trans": {"en": "behind the boxes below"}},
                 {"content": "https://youtu.be/xyz", "lang": "en", "vote": 70, "image": ""},
@@ -330,6 +340,32 @@ mod tests {
                 .all(|comment| comment.image_url.is_empty())
         );
         assert!(page.comments[6].image_url.ends_with("/e5.png"));
+    }
+
+    #[test]
+    fn item_image_paths_keep_their_image_in_the_comment_ring() {
+        let path = "/gim/item-imgs/11790.jpg";
+        let url = format!("{APPSAMPLE_MEDIA_BASE}{path}");
+        assert_eq!(comment_image_url(path).as_deref(), Some(url.as_str()));
+        assert_eq!(
+            build_suggestions(&thread(), "en-us", "", "").comments[1].image_url,
+            url
+        );
+        for path in [
+            "/gim/item-imgs/../x.jpg",
+            "/gim/item-imgs//1.jpg",
+            "/gim/item-imgs/.jpg",
+            "/gim/item-imgs/a1.jpg",
+            "/gim/item-imgs/1/2.jpg",
+            "/gim/item-imgs/1.svg",
+            "/gim/item-imgs/1.jpg?x=y",
+            "/gim/other/1.jpg",
+        ] {
+            assert_eq!(comment_image_url(path), None, "{path}");
+        }
+        for ext in ["jpeg", "png", "webp"] {
+            assert!(comment_image_url(&format!("/gim/item-imgs/11790.{ext}")).is_some());
+        }
     }
 
     #[test]
