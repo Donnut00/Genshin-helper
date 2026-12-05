@@ -1333,6 +1333,8 @@ fn fetch_inline_image_inner(
     }
 }
 
+const IMAGE_RETRY_DELAY: Duration = Duration::from_millis(250);
+
 fn download_provider_image(inner: &PinGuideInner, url: &str) -> Result<Vec<u8>, String> {
     if !is_allowed_provider_image_url(url) {
         return Err("image host not allowlisted".to_owned());
@@ -1342,9 +1344,17 @@ fn download_provider_image(inner: &PinGuideInner, url: &str) -> Result<Vec<u8>, 
         .saturating_mul(3)
         .min(Duration::from_secs(25))
         .max(inner.timeout);
-    let bytes = match &inner.fetch_bytes {
-        Some(hook) => hook(url)?,
-        None => http_get_bytes_with_timeouts(url, inner.timeout, img_total_timeout, MAX_IMAGE_BYTES)?,
+    let fetch = || match &inner.fetch_bytes {
+        Some(hook) => hook(url),
+        None => http_get_bytes_with_timeouts(url, inner.timeout, img_total_timeout, MAX_IMAGE_BYTES),
+    };
+    // One retry for transient failures; a 4xx answer will not change.
+    let bytes = match fetch() {
+        Err(e) if !e.starts_with("HTTP 4") => {
+            std::thread::sleep(IMAGE_RETRY_DELAY);
+            fetch()?
+        }
+        res => res?,
     };
     if bytes.is_empty() {
         return Err("empty image response".to_owned());
@@ -1361,7 +1371,7 @@ fn fetch_community_inner(
     official_text: &str,
     official_image: &str,
     step: Step,
-) -> (PinGuide, Option<CommunityThread>) {
+) -> (PinGuide, Option<CommunityThread>, bool) {
     let key = (lang_tag.to_owned(), pin_id.to_owned());
     let mut guide = PinGuide {
         pin_id: pin_id.to_owned(),
@@ -1383,7 +1393,7 @@ fn fetch_community_inner(
                 fetch_json_with_limit(inner, &source.comments_url(), MAX_COMMENT_LIST_JSON_BYTES)
             else {
                 guide.ok = false;
-                return (guide, None);
+                return (guide, None, false);
             };
             CommunityThread {
                 page: build_suggestions(&body, lang_tag, official_text, official_image),
@@ -1474,7 +1484,17 @@ fn fetch_community_inner(
             guide.image_bytes = Some(bytes);
         }
     }
-    (guide, Some(thread))
+    // A chosen card whose image is still set but has no bytes failed to download (an
+    // invalid image would have been cleared); keep the thread but do not cache the guide.
+    let incomplete = thread.index.is_some_and(|i| {
+        thread
+            .page
+            .comments
+            .get(i)
+            .is_some_and(|c| !c.image_url.is_empty())
+            && guide.image_bytes.is_none()
+    });
+    (guide, Some(thread), incomplete)
 }
 
 fn worker_loop(inner: Arc<PinGuideInner>) {
@@ -1508,6 +1528,7 @@ fn worker_loop(inner: Arc<PinGuideInner>) {
         };
 
         let mut community = None;
+        let mut incomplete = false;
         let guide = match job_kind {
             GuideJobKind::Hoyolab { map_id } => fetch_sync_inner(&inner, &pid, map_id, &lang_tag),
             GuideJobKind::Inline {
@@ -1521,7 +1542,7 @@ fn worker_loop(inner: Arc<PinGuideInner>) {
                 step,
                 epoch,
             } => {
-                let (guide, thread) = fetch_community_inner(
+                let (guide, thread, failed_image) = fetch_community_inner(
                     &inner,
                     &pid,
                     &lang_tag,
@@ -1531,12 +1552,14 @@ fn worker_loop(inner: Arc<PinGuideInner>) {
                     step,
                 );
                 community = thread.map(|thread| (epoch, thread));
+                incomplete = failed_image;
                 guide
             }
         };
         let cache_key = (lang_tag, pid);
 
         let should_cache = guide.ok
+            && !incomplete
             && (guide.image_url.is_empty()
                 || guide.image_bytes.as_ref().is_some_and(|b| !b.is_empty()));
 
@@ -3788,10 +3811,18 @@ mod tests {
             assert_eq!(guide.description, description);
             assert_eq!(guide.suggestion, Some((index, 5)));
             assert_eq!(fetcher.community_position(pid, None), guide.suggestion);
-            assert_eq!(
-                fetcher.get_cached(pid, None).unwrap().suggestion,
-                guide.suggestion
-            );
+            if index == 4 {
+                // The 503 card is incomplete: it is shown but not cached.
+                assert_ne!(
+                    fetcher.get_cached(pid, None).and_then(|g| g.suggestion),
+                    guide.suggestion
+                );
+            } else {
+                assert_eq!(
+                    fetcher.get_cached(pid, None).unwrap().suggestion,
+                    guide.suggestion
+                );
+            }
             if let Some(suffix) = suffix {
                 assert!(guide.image_url.ends_with(suffix));
                 assert!(guide.image_bytes.is_some());
@@ -3879,7 +3910,8 @@ mod tests {
                 ]}}))
             })),
             fetch_bytes: Some(Arc::new(move |_| {
-                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Fails the first attempt and its in-request retry.
+                if calls.fetch_add(1, Ordering::SeqCst) < 2 {
                     Err("unavailable".to_owned())
                 } else {
                     Ok(png_bytes(640, 360))
@@ -3909,7 +3941,8 @@ mod tests {
                 ]}}))
             })),
             fetch_bytes: Some(Arc::new(move |_| {
-                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Fails the first attempt and its in-request retry.
+                if calls.fetch_add(1, Ordering::SeqCst) < 2 {
                     Err("unavailable".to_owned())
                 } else {
                     Ok(png_bytes(640, 360))
@@ -3923,16 +3956,66 @@ mod tests {
         assert_eq!(guide.description, "By the door");
         assert!(guide.image_url.is_empty());
         assert!(guide.image_bytes.is_none());
-        let guide = wait_guide(|cb| {
-            fetcher.next_community_suggestion(pid, cb, None) == NextSuggestion::Queued
-        });
+        // The incomplete text-only guide must not be cached: the pin is requested again.
+        assert!(fetcher.get_cached(pid, None).is_none());
+        let guide = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
         assert_eq!(guide.suggestion, Some((1, 1)));
         assert_eq!(guide.description, "By the door");
         assert!(guide.image_bytes.is_some());
+        assert!(fetcher.get_cached(pid, None).is_some());
         assert_eq!(
             fetcher.next_community_suggestion(pid, |_| {}, None),
             NextSuggestion::Single
         );
+    }
+
+    fn single_image_comment_fetcher(
+        fetch: impl Fn(&str) -> Result<Vec<u8>, String> + Send + Sync + 'static,
+    ) -> PinGuideFetcher {
+        PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(|_| {
+                Ok(json!({"data": {"comments": [
+                    {"content": "By the door", "lang": "en", "image": "/gim/comments/o3/5/image.jpg"}
+                ]}}))
+            })),
+            fetch_bytes: Some(Arc::new(fetch)),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn image_download_is_retried_once_within_one_request() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = Arc::clone(&calls);
+        let fetcher = single_image_comment_fetcher(move |_| {
+            if hook_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err("connection reset".to_owned())
+            } else {
+                Ok(png_bytes(640, 360))
+            }
+        });
+        let pid = "appsample:5";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
+        let guide = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert!(guide.image_bytes.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(fetcher.get_cached(pid, None).is_some());
+    }
+
+    #[test]
+    fn image_download_http_4xx_is_not_retried() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = Arc::clone(&calls);
+        let fetcher = single_image_comment_fetcher(move |_| {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            Err("HTTP 404 Not Found".to_owned())
+        });
+        let pid = "appsample:5";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
+        let guide = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert_eq!(guide.description, "By the door");
+        assert!(guide.image_bytes.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
