@@ -1344,22 +1344,26 @@ fn download_provider_image(inner: &PinGuideInner, url: &str) -> Result<Vec<u8>, 
         .saturating_mul(3)
         .min(Duration::from_secs(25))
         .max(inner.timeout);
-    let fetch = || match &inner.fetch_bytes {
-        Some(hook) => hook(url),
-        None => http_get_bytes_with_timeouts(url, inner.timeout, img_total_timeout, MAX_IMAGE_BYTES),
+    let fetch = || {
+        let bytes = match &inner.fetch_bytes {
+            Some(hook) => hook(url),
+            None => {
+                http_get_bytes_with_timeouts(url, inner.timeout, img_total_timeout, MAX_IMAGE_BYTES)
+            }
+        }?;
+        if bytes.is_empty() {
+            return Err("empty image response".to_owned());
+        }
+        Ok(bytes)
     };
-    // One retry for transient failures; a 4xx answer will not change.
-    let bytes = match fetch() {
+    // One retry for transient failures (including an empty body); a 4xx answer will not change.
+    match fetch() {
         Err(e) if !e.starts_with("HTTP 4") => {
             std::thread::sleep(IMAGE_RETRY_DELAY);
-            fetch()?
+            fetch()
         }
-        res => res?,
-    };
-    if bytes.is_empty() {
-        return Err("empty image response".to_owned());
+        res => res,
     }
-    Ok(bytes)
 }
 
 /// Loads the first page once and starts a fresh thread on its highest-voted usable picture.
@@ -1584,6 +1588,16 @@ fn worker_loop(inner: Arc<PinGuideInner>) {
             }
             if should_cache && current {
                 insert_guide_into_cache(&mut st, cache_key, guide.clone());
+            } else if incomplete && current {
+                // The thread moved to a card whose image failed: drop the stale previous card
+                // so the next reload requests this one instead of re-showing the old card.
+                if let Some(pos) = st.cache.iter().position(|(k, _)| k == &cache_key)
+                    && let Some((_, old)) = st.cache.remove(pos)
+                {
+                    st.cache_image_bytes = st
+                        .cache_image_bytes
+                        .saturating_sub(guide_image_bytes(&old));
+                }
             }
         }
 
@@ -4000,6 +4014,89 @@ mod tests {
         assert!(guide.image_bytes.is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(fetcher.get_cached(pid, None).is_some());
+    }
+
+    #[test]
+    fn empty_image_body_is_retried_within_one_request() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = Arc::clone(&calls);
+        let fetcher = single_image_comment_fetcher(move |_| {
+            if hook_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(Vec::new())
+            } else {
+                Ok(png_bytes(640, 360))
+            }
+        });
+        let pid = "appsample:5";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
+        let guide = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert!(guide.image_bytes.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn single_card_image_failure_recovers_via_next_suggestion() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = Arc::clone(&calls);
+        let fetcher = single_image_comment_fetcher(move |_| {
+            // Fails the first attempt and its in-request retry.
+            if hook_calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err("unavailable".to_owned())
+            } else {
+                Ok(png_bytes(640, 360))
+            }
+        });
+        let pid = "appsample:5";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
+        let guide = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert!(guide.image_bytes.is_none());
+        let guide = wait_guide(|cb| {
+            fetcher.next_community_suggestion(pid, cb, None) == NextSuggestion::Queued
+        });
+        assert_eq!(guide.suggestion, Some((1, 1)));
+        assert!(guide.image_bytes.is_some());
+        assert_eq!(
+            fetcher.next_community_suggestion(pid, |_| {}, None),
+            NextSuggestion::Single
+        );
+    }
+
+    #[test]
+    fn failed_card_image_invalidates_previous_cached_card_so_reload_requests_it() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = Arc::clone(&calls);
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(|_| {
+                Ok(json!({"data": {"comments": [
+                    {"content": "First", "lang": "en", "image": "/gim/comments/o3/5/image.jpg"},
+                    {"content": "Second", "lang": "en", "image": "/gim/comments/o3/5/image2.jpg"}
+                ]}}))
+            })),
+            fetch_bytes: Some(Arc::new(move |url| {
+                // The second card's image fails twice (attempt + retry), then recovers.
+                if url.contains("image2") && hook_calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err("unavailable".to_owned())
+                } else {
+                    Ok(png_bytes(640, 360))
+                }
+            })),
+            ..Default::default()
+        });
+        let pid = "appsample:5";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
+        let guide = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert_eq!(guide.description, "First");
+        let guide = wait_guide(|cb| {
+            fetcher.next_community_suggestion(pid, cb, None) == NextSuggestion::Queued
+        });
+        assert_eq!(guide.description, "Second");
+        assert!(guide.image_bytes.is_none());
+        // The stale first card must not stay cached for the reload path.
+        assert!(fetcher.get_cached(pid, None).is_none());
+        let guide = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert_eq!(guide.description, "Second");
+        assert_eq!(guide.suggestion, Some((2, 2)));
+        assert!(guide.image_bytes.is_some());
     }
 
     #[test]
