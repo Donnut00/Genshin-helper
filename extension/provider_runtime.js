@@ -1913,8 +1913,8 @@
 
   function scheduleGuideCandidates(target, id) {
     clearTimeout(guideCandidatesTimer);
-    const eligible = ['appsample', 'kongying'].includes(activeAdapter.id) && id &&
-      !id.startsWith(`${activeAdapter.id}:`) && Number.isInteger(target.map_id) &&
+    const eligible = activeAdapter.id === 'appsample' && /^[0-9]+$/.test(id) &&
+      Number.isInteger(target.map_id) &&
       Number.isFinite(target.lat) && Number.isFinite(target.lng);
     const key = eligible ? `${target.map_id}:${id}` : '';
     // The app uses the same event for Alt+K refreshes: an unchanged target is a re-broadcast.

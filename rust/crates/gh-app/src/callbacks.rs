@@ -1985,13 +1985,19 @@ mod tests {
                 json!({"ok":true, "stored":0, "ignored":"target_mismatch"})
             );
         }
+        let mut kongying = payload.clone();
+        kongying["provider_id"] = json!("kongying");
+        kongying["pins"] = json!([]);
+        let (code, body) = post("/guide_candidates", kongying).await;
+        assert_eq!(code, 200);
+        assert_eq!(body["ignored"], "unsupported_provider");
         let (code, body) = post("/guide_candidates", payload.clone()).await;
         assert_eq!(code, 200);
         assert_eq!(body, json!({"ok":true, "stored":1, "provider":"appsample"}));
         assert_eq!(state.server.active_provider(), "hoyolab");
         dispatch_hotkey_action(&state, "nav_guide_source");
         let deadline = Instant::now() + Duration::from_secs(3);
-        while state.nav_hud.flash_text().as_deref() != Some("Guide source: AppSample (2/3)") {
+        while state.nav_hud.flash_text().as_deref() != Some("Guide source: AppSample (2/2)") {
             assert!(
                 Instant::now() < deadline,
                 "foreign guide never shown: {:?}",
@@ -2008,11 +2014,10 @@ mod tests {
             state.nav_hud.flash_text(),
             Some(t("hud.flash.guide_single", &[]))
         );
-        dispatch_hotkey_action(&state, "nav_guide_source"); // Kongying, pending.
-        dispatch_hotkey_action(&state, "nav_guide_source"); // Return to HoYoLAB before it resolves.
+        dispatch_hotkey_action(&state, "nav_guide_source"); // Return directly to HoYoLAB.
         assert_eq!(
             state.nav_hud.flash_text().as_deref(),
-            Some("Guide source: HoYoLAB (1/3)")
+            Some("Guide source: HoYoLAB (1/2)")
         );
         dispatch_hotkey_action(&state, "nav_guide");
         dispatch_hotkey_action(&state, "nav_guide");
@@ -2372,17 +2377,12 @@ mod tests {
         state.handle_nav_guide_next_hotkey();
         wait_card("between the boxes", "Comment 2/3");
 
-        let (code, stored) = post(
-            "/guide_candidates",
-            json!({
-                "provider_id":"kongying", "target_id":"appsample:107156", "map_id":2,
-                "pins":[{"id":"kongying:1", "lat":100.0, "lng":200.3,
-                         "category":"Common Chest", "description":"Foreign hint"}]
-            }),
-        )
-        .await;
-        assert_eq!(code, 200);
-        assert_eq!(stored["stored"], 1);
+        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_pts_map2_v1.json"),
+            r#"{"data":{"label_list":[{"id":99999,"name":"Common Chest"}],"point_list":[{"id":4321,"label_id":99999,"x_pos":200.3,"y_pos":100.0}]}}"#,
+        ).unwrap();
+
         delayed.store(true, Ordering::Release);
         state.handle_nav_guide_next_hotkey();
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2393,7 +2393,7 @@ mod tests {
                 state
                     .nav_hud
                     .flash_text()
-                    .is_some_and(|text| text.starts_with("Guide source: Kongying"))
+                    .is_some_and(|text| text.starts_with("Guide source: HoYoLAB"))
             }),
         );
         state.handle_nav_guide_next_hotkey();
@@ -2419,21 +2419,6 @@ mod tests {
         assert_ne!(target_pin(&state).description, "under the snow");
         assert_eq!(state.nav_hud.flash_text(), foreign_flash);
 
-        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
-        std::fs::write(
-            state.paths.cache_dir.join("crossmap_hoyo_pts_map2_v1.json"),
-            r#"{"data":{"label_list":[{"id":99999,"name":"Common Chest"}],"point_list":[{"id":4321,"label_id":99999,"x_pos":200.3,"y_pos":100.0}]}}"#,
-        ).unwrap();
-        state.handle_nav_guide_source_hotkey();
-        wait_until(
-            "HoYoLAB guide",
-            Box::new(|| {
-                state
-                    .nav_hud
-                    .flash_text()
-                    .is_some_and(|text| text.starts_with("Guide source: HoYoLAB"))
-            }),
-        );
         state.handle_nav_guide_source_hotkey();
         wait_until(
             "native first comment after source switch",

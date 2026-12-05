@@ -59,7 +59,7 @@
 ## What's new in 5.8.11
 
 - Alt+Shift+N goes back to the previous AppSample comment. From the first comment it jumps to the last one. You can change the key in the extension popup, which shows "Unassigned" if the key is already used by something else.
-- It only moves through AppSample comments: while a HoYoLAB or Kongying source is showing it just flashes, like Alt+N. Alt+Shift is also the Windows input-language switch on some keyboard setups; rebind it in the extension if that bothers you. If Alt+Shift+N was already bound to something else it stays unbound. On the Steam Controller, bind `nav_guide_prev` to any button gesture.
+- It only moves through AppSample comments, whether AppSample is the native guide or selected with Alt+K. Alt+Shift is also the Windows input-language switch on some keyboard setups; rebind it in the extension if that bothers you. If Alt+Shift+N was already bound to something else it stays unbound. On the Steam Controller, bind `nav_guide_prev` to any button gesture.
 - New Steam Controller chord: press L5 and R5 together. It has its own tap, hold and double tap, which you can bind in the config (`steam_controller.l5r5_tap`, `l5r5_hold`, `l5r5_double_tap`), e.g. `l5r5_tap = "nav_guide_prev"`.
 - The two buttons count as pressed together if the second one comes within `chord_ms` (default 80 ms).
 - The chord never triggers the single L5/R5 actions. Single taps and holds are not slowed down; a single L5/R5 double tap can wait up to `chord_ms` when a chord is bound.
@@ -73,22 +73,22 @@
 ## What's new in 5.8.9
 
 - Alt+K (or double-tap R5) now finds guides on other maps instead of saying "No guide on ... for this pin" every time. AppSample guides are found even when the map hides the pin with a filter or the guide is only in the community comments.
-- If a map tab takes too long to answer, you can still switch to HoYoLAB.
-- Kongying chests are matched by their reward. Guides with just a picture or with Chinese text are shown as they are.
+- If the AppSample map tab takes too long to answer, you can still return to the original guide.
+- Guides with just a picture are shown as they are.
 
 ## What's new in 5.8.8
 
-- New optional setting `"open_maps_on_start": true` in `%APPDATA%\GenshinHelper\config.json`: when Genshin Helper starts, the browser extension opens the HoYoLAB, AppSample and Kongying maps in background tabs.
+- New optional setting `"open_maps_on_start": true` in `%APPDATA%\GenshinHelper\config.json`: when Genshin Helper starts, the browser extension opens the HoYoLAB and AppSample maps in background tabs.
 - Only maps that are not already open are opened, and only once per app start.
 - Off by default.
 
 ## What's new in 5.8.7
 
-- **Alt+K switches the guide source.** While you follow a pin, Alt+K flips the Alt+H guide description between the interactive maps: HoYoLAB, AppSample and Kongying.
-- **From an AppSample or Kongying pin**, Alt+K shows the matching HoYoLAB description, even if HoYoLAB is not open.
-- **From a HoYoLAB pin**, AppSample and Kongying descriptions appear when that map is open in your browser with the extension.
-- **The HUD shows which source you are reading.** Alt+N still cycles community tips.
-- **Alt+N** cycles readable comments on a native AppSample pin (first page only); bind L5 double-tap to `nav_guide_next` for the same action.
+- **Alt+K switches the guide source.** While you follow a pin, Alt+K flips the Alt+H guide description between HoYoLAB and AppSample.
+- **From an AppSample pin**, Alt+K shows the matching HoYoLAB description, even if HoYoLAB is not open.
+- **From a HoYoLAB pin**, the AppSample guide appears when the AppSample map is open in your browser with the extension.
+- **The HUD shows which source you are reading.** Kongying pins still work for navigation and their original guide, but do not switch guide sources.
+- **Alt+N** cycles readable comments on the current AppSample guide (first page only), even when navigating a HoYoLAB pin; bind L5 double-tap to `nav_guide_next` for the same action.
 - **Steam Controller:** a double tap on R5 can do the same. Add this to your config: `"steam_controller": {"r5_double_tap": "nav_guide_source", "double_tap_ms": 250}`. A double-tap binding delays that button's single tap by `double_tap_ms`.
 - **English only:** the app, the extension and the installer are now English-only.
 - **Map data refresh:** if you downloaded map data in another language, it is replaced in the background with the English data and used from the next launch. The old data stays until the new set is complete and verified.
@@ -123,7 +123,7 @@ Launch `GenshinHelper.exe` directly (auto-prompts UAC; pass `--no-elevate` or `G
 
 - **CLI Flags:** `--sync-data`, `--no-tray`, `--standby`, `--minimized`, `--record-minimap <SECONDS>`, `--port <PORT>`, `--lan-port <LAN_PORT>`, `--config <PATH>`, `--no-mutex`, `--no-elevate`.
 - **`hoyolab_sync` (`config.json`):** Auto-checks HoYoLAB `map_version` on startup (`"auto_check_on_startup": true`, `"auto_update_mode": "auto_download"` | `"notify_only"` | `"off"`).
-- **`open_maps_on_start` (`config.json`, default `false`):** when `true`, the browser extension opens any missing HoYoLAB / AppSample / Kongying map tab in the background once per app run.
+- **`open_maps_on_start` (`config.json`, default `false`):** when `true`, the browser extension opens any missing HoYoLAB or AppSample map tab in the background once per app run.
 
 </details>
 
@@ -137,7 +137,7 @@ Shift/Ctrl-free left-hand `Alt` combos — fully customizable in **Extension Pop
 | --- | --- | --- |
 | **Mark / Undo HUD Target** | `Alt + F` / `Alt + T` | Marks active target on Desktop App & HoYoLAB Web Map (>25 m asks double-tap) / reverts last mark. |
 | **Guide Card / Next Target** | `Alt + H` / `Alt + E` | Toggles HoYoLAB community tips & screenshot card / cycles to next nearby pin. |
-| **Guide Source / Next Suggestion** | `Alt + K` / `Alt + N` | Cycles guide providers without changing the target / advances suggestions on native AppSample guides. |
+| **Guide Source / Next Suggestion** | `Alt + K` / `Alt + N` | Cycles guide providers without changing the target / advances comments whenever the AppSample guide is selected. |
 | **Previous Target / Reset Selection** | `Alt + R` / `Alt + F8` | Goes back to the previous nearby pin / drops any manual choice and re-picks the nearest pins from your current position. |
 | **Live Radar / Mini-HUD** | ``Alt + ` `` / `Alt + X` | Toggles 60 fps Floating Live Radar (default OFF) / shows or hides Mini-HUD. |
 | **Edit Layout / Cancel Lock** | `Alt + F7` / `Alt + F6` | Drag/resize Mini-HUD & Radar layout / clears manually locked target. |

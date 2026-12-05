@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use gh_core::cross_map_import::HoyolabPointLite;
 use gh_core::guide_cycle::{
-    Avail, AvailMap, CycleState, FlashIntent, badge_position, cycle_next, cycle_resolved,
+    Avail, AvailMap, CycleState, FlashIntent, SWITCHABLE_SOURCES, badge_position, cycle_next,
+    cycle_resolved,
 };
 use gh_core::guide_xref::{GuideSource, find_counterpart, find_hoyolab_counterpart};
 use gh_core::map_bridge::{CategoryRegistry, MatchOptions};
@@ -40,10 +41,9 @@ pub struct GuideSourceState {
     native_preview: Option<(String, String)>,
     comment_feedback: bool,
     cycle: Option<(String, CycleState)>,
-    // These maps are scoped to one target (at most three entries each).
-    misses: [Option<Instant>; 3],
-    defer_source: Option<GuideSource>,
-    foreign: [Option<ForeignGuide>; 3],
+    // These maps are scoped to one target.
+    misses: [Option<Instant>; SWITCHABLE_SOURCES.len()],
+    foreign: [Option<ForeignGuide>; SWITCHABLE_SOURCES.len()],
     // Also tracks a comments-only lookup that has queued its initial card but not published it.
     foreign_comment_id: Option<String>,
     candidates: HashMap<GuideSource, Arc<Candidates>>,
@@ -59,7 +59,6 @@ impl GuideSourceState {
         self.cycle = None;
         self.target_id = keep_candidates_for.map(str::to_owned);
         self.misses = Default::default();
-        self.defer_source = None;
         self.foreign = Default::default();
         self.candidates
             .retain(|_, entry| keep_candidates_for == Some(entry.target_id.as_str()));
@@ -90,7 +89,7 @@ impl GuideSourceState {
     }
 
     fn availability(&self, native: GuideSource, now: Instant) -> AvailMap {
-        GuideSource::ALL.map(|source| {
+        SWITCHABLE_SOURCES.map(|source| {
             let index = source as usize;
             if source == native || self.foreign[index].is_some() {
                 Avail::Yes
@@ -422,11 +421,10 @@ impl AppState {
             return ignored("engine_inactive");
         }
         let provider = payload["provider_id"].as_str().unwrap_or_default();
-        let source = match provider {
-            "appsample" => GuideSource::AppSample,
-            "kongying" => GuideSource::Kongying,
-            _ => return ignored("unsupported_provider"),
-        };
+        if provider != "appsample" {
+            return ignored("unsupported_provider");
+        }
+        let source = GuideSource::AppSample;
         let Some(target_id) = payload["target_id"].as_str() else {
             return ignored("target_mismatch");
         };
@@ -455,8 +453,7 @@ impl AppState {
                         pin.image_url.clear();
                     }
                     pin.description = gh_net::pin_guide::clean_guide_text(&pin.description);
-                    if source == GuideSource::AppSample
-                        && raw["community_guide"].as_bool() == Some(true)
+                    if raw["community_guide"].as_bool() == Some(true)
                         && let Some(thread) = CommunitySource::appsample(
                             raw["type_code"].as_str().unwrap_or_default(),
                             pin.id.strip_prefix(source.prefix()).unwrap_or_default(),
@@ -478,8 +475,10 @@ impl AppState {
         let Some(target) = nav.current_target_peek().filter(|pin| pin.id == target_id) else {
             return ignored("target_mismatch");
         };
-        if GuideSource::of_pin_id(&target.id) == Some(source) {
-            return ignored("provider_same_as_target");
+        match GuideSource::of_pin_id(&target.id) {
+            Some(GuideSource::HoyoLab) => {}
+            Some(GuideSource::AppSample) => return ignored("provider_same_as_target"),
+            _ => return ignored("unsupported_target"),
         }
         if map_id != Some(target.map_id) {
             return ignored("target_mismatch");
@@ -523,6 +522,15 @@ impl AppState {
             );
             return;
         };
+        if !SWITCHABLE_SOURCES.contains(&native) {
+            self.nav_flash(
+                "hud.flash.guide_source_unsupported",
+                HudPalette::Info,
+                2.6,
+                &[],
+            );
+            return;
+        }
         self.sync_guide_source_target(&mut nav, Some(&target.id));
         let mut session = self.guide_session();
         if !self.engine_active.load(Ordering::Acquire) {
@@ -531,17 +539,7 @@ impl AppState {
         if !self.nav_hud.is_guide_open() {
             self.nav_hud.set_guide_open(true, None);
         }
-        let mut avail = session.availability(native, Instant::now());
-        // A non-responding tab must not trap the cycle on the first foreign source.
-        // Only defer it for the next press, and only if there is another source to try.
-        if let Some(deferred) = session.defer_source.take()
-            && session.candidates(&target, deferred).is_none()
-            && GuideSource::ALL.into_iter().any(|source| {
-                source != deferred && source != native && avail[source as usize] != Avail::No
-            })
-        {
-            avail[deferred as usize] = Avail::No;
-        }
+        let avail = session.availability(native, Instant::now());
         let initial = session.cycle.as_ref().map_or(
             CycleState {
                 native,
@@ -927,10 +925,7 @@ impl AppState {
                 session.misses[lookup.source as usize] = Some(Instant::now());
                 self.flash_missing_guide(lookup.source);
             }
-            Found::TimedOut => {
-                session.defer_source = Some(lookup.source);
-                self.flash_missing_guide(lookup.source);
-            }
+            Found::TimedOut => self.flash_missing_guide(lookup.source),
             Found::Offline => self.nav_flash(
                 "hud.flash.guide_source_offline",
                 HudPalette::Warning,
@@ -975,14 +970,14 @@ mod tests {
         let pins: Vec<_> = (0..12)
             .map(|i| {
                 json!({
-                    "id": format!("kongying:{i}"), "map_id": 2, "lat": 100.0, "lng": 201.0 + f64::from(i),
+                    "id": format!("appsample:{i}"), "map_id": 2, "lat": 100.0, "lng": 201.0 + f64::from(i),
                     "category": "Mint", "description": "<p>Guide text with a little markup</p>",
                     "image_url": "https://example.invalid/guide.png"
                 })
             })
             .collect();
         let body = serde_json::to_vec(&json!({
-            "provider_id":"kongying", "target_id":"100", "map_id":2, "pins":pins
+            "provider_id":"appsample", "target_id":"100", "map_id":2, "pins":pins
         }))
         .unwrap();
         let registry = CategoryRegistry::embedded();
@@ -993,12 +988,12 @@ mod tests {
         let lookup = || {
             let pins = state
                 .guide_session()
-                .candidates(&target, GuideSource::Kongying)
+                .candidates(&target, GuideSource::AppSample)
                 .unwrap();
             find_counterpart(&target, &pins.pins, registry, MatchOptions::default())
         };
         assert_eq!(store()["stored"], 12);
-        assert_eq!(lookup().unwrap().id, "kongying:0");
+        assert_eq!(lookup().unwrap().id, "appsample:0");
         for _ in 0..32 {
             black_box(store());
             black_box(lookup());
@@ -1033,7 +1028,7 @@ mod tests {
 
     fn session_with_pending_lookup(state: &Arc<AppState>, source: GuideSource) -> Lookup {
         let target = NavPin {
-            id: "kongying:9".into(),
+            id: "9".into(),
             category: "Cache test chest".into(),
             map_id: 2,
             lat: 100.0,
@@ -1051,7 +1046,7 @@ mod tests {
         session.cycle = Some((
             target.id.clone(),
             CycleState {
-                native: GuideSource::Kongying,
+                native: GuideSource::HoyoLab,
                 current: source,
             },
         ));
@@ -1089,70 +1084,36 @@ mod tests {
     }
 
     #[test]
-    fn guide_source_browser_timeout_does_not_block_hoyolab_on_next_press() {
-        let root = std::env::temp_dir().join(format!("gh_guide_skip_{}", std::process::id()));
+    fn kongying_keeps_its_native_guide_without_switching_sources() {
+        let root = std::env::temp_dir().join(format!("gh_guide_kongying_{}", std::process::id()));
         let state = make_test_state_with_guide_fetcher(
             &root,
-            PinGuideFetcher::with_config(PinGuideConfig {
-                fetch_json: Some(Arc::new(|url| {
-                    assert!(url.contains("point_id=76"));
-                    Ok(json!({"retcode":0, "data":{"info":{"content":"HoYoLAB hint"}}}))
-                })),
-                ..Default::default()
-            }),
+            PinGuideFetcher::new_offline(Arc::new(|| "en".to_owned())),
         );
-        // AppSample fixture 301 is 0.05 canonical px from HoYoLAB point 76.
-        let target = NavPin {
-            id: "appsample:301".into(),
-            label_id: Some(5),
-            category: "Anemoculus".into(),
-            map_id: 2,
-            lat: -550.8960858442177,
-            lng: -1050.9810838480585,
-            ..Default::default()
-        };
         {
             let mut nav = state.nav_controller.lock().unwrap();
-            nav.set_pins(vec![target.clone()], true, None);
-            nav.compute_guidance(target.lat, target.lng, None, 2, None, false, "TRACKING", "");
-        }
-        state.nav_hud.set_guide_open(true, None);
-        {
-            let mut session = state.guide_session();
-            session.target_id = Some(target.id.clone());
-            session.cycle = Some((
-                target.id.clone(),
-                CycleState {
-                    native: GuideSource::AppSample,
-                    current: GuideSource::Kongying,
-                },
-            ));
-        }
-        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
-        std::fs::write(
-            state.paths.cache_dir.join("crossmap_hoyo_pts_map2_v1.json"),
-            r#"{"data":{"label_list":[{"id":5,"name":"Anemoculus"}],"point_list":[{"id":76,"label_id":5,"x_pos":-1051,"y_pos":-550.8450886389103}]}}"#,
-        ).unwrap();
-        state.resolve_guide(
-            Lookup {
-                target,
-                source: GuideSource::Kongying,
-                generation: 0,
-            },
-            Found::TimedOut,
-        );
-        dispatch_hotkey_action(&state, "nav_guide_source");
-        let selected = state.guide_session().cycle.as_ref().unwrap().1.current;
-        assert_eq!(selected, GuideSource::HoyoLab);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while state.guide_session().foreign[GuideSource::HoyoLab as usize].is_none() {
-            assert!(
-                Instant::now() < deadline,
-                "HoYoLAB guide did not resolve: {:?}",
-                state.nav_hud.flash_text()
+            nav.set_pins(
+                vec![NavPin {
+                    id: "kongying:9".into(),
+                    description: "Native guide".into(),
+                    map_id: 2,
+                    lat: 100.0,
+                    lng: 200.0,
+                    ..Default::default()
+                }],
+                true,
+                None,
             );
-            std::thread::sleep(Duration::from_millis(5));
+            nav.compute_guidance(100.0, 200.5, None, 2, None, false, "TRACKING", "");
         }
+        dispatch_hotkey_action(&state, "nav_guide_source");
+        assert!(state.guide_session().cycle.is_none());
+        dispatch_hotkey_action(&state, "nav_guide");
+        assert!(state.nav_hud.is_guide_open());
+        assert_eq!(
+            state.build_active_target_payload()["description"],
+            "Native guide"
+        );
         close_test_state(&state, &root);
     }
 
@@ -1252,7 +1213,7 @@ mod tests {
         dispatch_hotkey_action(&state, "nav_guide_source");
         wait_flash(
             &state,
-            &format!("Guide source: AppSample (2/{})", GuideSource::ALL.len()),
+            &format!("Guide source: AppSample (2/{})", SWITCHABLE_SOURCES.len()),
         );
         (state, root)
     }
@@ -1293,7 +1254,7 @@ mod tests {
         );
         dispatch_hotkey_action(&state, "nav_guide_prev");
         wait_flash(&state, "Comment 3/3");
-        for _ in 0..GuideSource::ALL.len() {
+        for _ in 0..SWITCHABLE_SOURCES.len() {
             dispatch_hotkey_action(&state, "nav_guide_source");
         }
         dispatch_hotkey_action(&state, "nav_guide_next");
@@ -1324,7 +1285,7 @@ mod tests {
         let (state, root) =
             foreign_comment_test_state("gh_foreign_stale", "Official hint", &["one"]);
         let old_generation = state.guide_session().generation;
-        for _ in 0..GuideSource::ALL.len() {
+        for _ in 0..SWITCHABLE_SOURCES.len() {
             dispatch_hotkey_action(&state, "nav_guide_source");
         }
         let current_generation = state.guide_session().generation;
@@ -1488,7 +1449,7 @@ mod tests {
         let missed_at = Instant::now();
         session.misses[GuideSource::AppSample as usize] = Some(missed_at);
         let at = |secs| {
-            session.availability(GuideSource::Kongying, missed_at + Duration::from_secs(secs))
+            session.availability(GuideSource::HoyoLab, missed_at + Duration::from_secs(secs))
         };
         assert_eq!(at(59)[GuideSource::AppSample as usize], Avail::No);
         assert_eq!(at(60)[GuideSource::AppSample as usize], Avail::Unknown);
@@ -1697,7 +1658,7 @@ mod tests {
     #[test]
     fn guide_review_same_lookup_is_not_spawned_twice_and_adopts_the_newest_press() {
         let mut session = GuideSourceState::default();
-        let key = ("kongying:9".to_owned(), GuideSource::AppSample);
+        let key = ("9".to_owned(), GuideSource::AppSample);
         let mut lookup = Lookup {
             target: NavPin {
                 id: key.0.clone(),
@@ -1748,7 +1709,7 @@ mod tests {
             let mut nav = state.nav_controller.lock().unwrap();
             nav.set_pins(
                 vec![NavPin {
-                    id: "kongying:9".into(),
+                    id: "appsample:9".into(),
                     description: "Native hint".into(),
                     category: "Cache test chest".into(),
                     map_id: 2,
@@ -1763,7 +1724,7 @@ mod tests {
         }
         assert_eq!(
             state.store_guide_candidates(&json!({
-                "provider_id":"kongying", "target_id":"kongying:9", "map_id":2, "pins":[]
+                "provider_id":"appsample", "target_id":"appsample:9", "map_id":2, "pins":[]
             }))["ignored"],
             "provider_same_as_target"
         );
@@ -1780,17 +1741,12 @@ mod tests {
             }
         };
         dispatch_hotkey_action(&state, "nav_guide_source");
-        await_flash("Guide source: HoYoLAB (1/3)");
+        await_flash("Guide source: HoYoLAB (1/2)");
         assert_eq!(requests.load(Ordering::Relaxed), 1);
-        state.store_guide_candidates(&json!({
-            "provider_id":"appsample", "target_id":"kongying:9", "map_id":2, "pins":[]
-        }));
         dispatch_hotkey_action(&state, "nav_guide_source");
-        await_flash("No guide on AppSample for this pin");
+        await_flash("Guide source: AppSample (2/2)");
         dispatch_hotkey_action(&state, "nav_guide_source");
         await_flash("Guide source: HoYoLAB (1/2)");
-        dispatch_hotkey_action(&state, "nav_guide_source");
-        await_flash("Guide source: Kongying (2/2)");
         assert_eq!(requests.load(Ordering::Relaxed), 1);
         assert_eq!(
             state.build_active_target_payload()["description"],

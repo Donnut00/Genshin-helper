@@ -19,7 +19,7 @@
   function planOpenMaps(status, lastHandledId, openTabUrls, registry) {
     if (sessionToHandle(status, lastHandledId) === null) return [];
     const urls = Array.isArray(openTabUrls) ? openTabUrls : [];
-    return registry.PROVIDER_ORDER.filter((id) => {
+    return ['hoyolab', 'appsample'].filter((id) => {
       const provider = registry.PROVIDERS[id];
       return !urls.some((u) => provider.matchesUrl(u));
     }).map((id) => registry.PROVIDERS[id].defaultUrl);

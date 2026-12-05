@@ -3120,10 +3120,7 @@ async fn handle_guide_candidates(State(inner): State<Arc<SyncInner>>, body: Byte
     if !inner.engine_active.load(Ordering::Acquire) {
         return ignored("engine_inactive");
     }
-    if !matches!(
-        req.get("provider_id").and_then(Value::as_str),
-        Some("appsample" | "kongying")
-    ) {
+    if req.get("provider_id").and_then(Value::as_str) != Some("appsample") {
         return ignored("unsupported_provider");
     }
     let callback = inner
@@ -4728,7 +4725,7 @@ mod tests {
         // No callbacks registered: a valid request must not claim a target mismatch.
         let no_callbacks: Value = cli
             .post(&candidates_url)
-            .json(&json!({"provider_id": "kongying", "pins": []}))
+            .json(&json!({"provider_id": "appsample", "pins": []}))
             .send()
             .await
             .unwrap()

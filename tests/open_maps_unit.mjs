@@ -10,14 +10,14 @@ const require = createRequire(import.meta.url);
 const registry = require(join(ROOT, 'extension', 'providers_registry.js'));
 const { planOpenMaps, sessionToHandle } = require(join(ROOT, 'extension', 'open_maps.js'));
 
-const ALL = registry.PROVIDER_ORDER.map((id) => registry.PROVIDERS[id].defaultUrl);
+const ALL = ['hoyolab', 'appsample'].map((id) => registry.PROVIDERS[id].defaultUrl);
 const on = (id) => ({ open_maps_on_start: true, app_session_id: id });
 let pass = 0;
 function t(name, fn) {
   try { fn(); pass++; } catch (e) { console.error('FAIL', name, e.message); process.exitCode = 1; }
 }
 
-t('opens all three when nothing is open', () => assert.deepEqual(planOpenMaps(on(5), null, [], registry), ALL));
+t('opens only HoYoLAB and AppSample when nothing is open', () => assert.deepEqual(planOpenMaps(on(5), null, [], registry), ALL));
 t('skips providers already open (any host pattern/path)', () => {
   const open = ['https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/7', 'https://yuanshen.site/x'];
   assert.deepEqual(planOpenMaps(on(5), null, open, registry), ['https://genshin-impact-map.appsample.com/']);

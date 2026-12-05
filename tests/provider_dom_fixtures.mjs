@@ -1714,13 +1714,9 @@ async function main() {
       const skippedWrongMap = requests().length === 0;
       emit(2);
       await wait();
-      const req = requests()[0];
-      const emitted = requests().length === 1 && req?.body.provider_id === 'kongying' &&
-        req.body.target_id === 'appsample:301' && req.body.pins[0]?.id === pin.id &&
-        req.body.pins[0]?.description === pin.description && req.body.pins[0]?.image_url === pin.image_url;
-      return { skippedWrongMap, emitted };
+      return { skippedWrongMap, skippedSameMap: requests().length === 0 };
     })()`);
-    record('kongying_pushes_only_for_same_map_foreign_target', kyGuide.skippedWrongMap && kyGuide.emitted, JSON.stringify(kyGuide));
+    record('kongying_does_not_push_guide_candidates', kyGuide.skippedWrongMap && kyGuide.skippedSameMap, JSON.stringify(kyGuide));
 
     // Kongying target lock clearing + routing isolation + mark/unmark in localStorage
     const kyMarkAndLockRes = await page.eval(`(async () => {

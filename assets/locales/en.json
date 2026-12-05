@@ -56,6 +56,7 @@
   "hud.flash.guide_no_comments": "No readable comments on the first page",
   "hud.flash.guide_source": "Guide source: {source} ({index}/{total})",
   "hud.flash.guide_source_pending": "Loading {source} guide…",
+  "hud.flash.guide_source_unsupported": "Guide switching is available for HoYoLAB and AppSample pins",
   "hud.flash.guide_source_none": "No guide on {source} for this pin",
   "hud.flash.guide_source_offline": "Offline: can't load the {source} guide",
   "hud.guide.source_badge": "{source} {index}/{total}",
