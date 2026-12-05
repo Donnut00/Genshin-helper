@@ -43,7 +43,9 @@ pub struct GuideSourceState {
     // These maps are scoped to one target (at most three entries each).
     misses: [Option<Instant>; 3],
     defer_source: Option<GuideSource>,
-    foreign: [Option<PinGuide>; 3],
+    foreign: [Option<ForeignGuide>; 3],
+    // Also tracks a comments-only lookup that has queued its initial card but not published it.
+    foreign_comment_id: Option<String>,
     candidates: HashMap<GuideSource, Arc<Candidates>>,
     hoyo_pts: HashMap<i32, Arc<Vec<HoyolabPointLite>>>,
     generation: u64,
@@ -100,6 +102,15 @@ impl GuideSourceState {
         })
     }
 
+    fn active_foreign_thread(&self) -> Option<(&str, &ForeignThread)> {
+        let (_, cycle) = self.cycle.as_ref()?;
+        if cycle.native == cycle.current || cycle.current != GuideSource::AppSample {
+            return None;
+        }
+        let guide = self.foreign[GuideSource::AppSample as usize].as_ref()?;
+        Some((&guide.preview.pin_id, guide.thread.as_deref()?))
+    }
+
     fn candidates(&self, target: &NavPin, source: GuideSource) -> Option<Arc<Candidates>> {
         let entry = self.candidates.get(&source)?;
         (entry.target_id == target.id
@@ -126,8 +137,19 @@ impl Lookup {
     }
 }
 
+struct ForeignGuide {
+    preview: PinGuide,
+    thread: Option<Box<ForeignThread>>,
+}
+
+struct ForeignThread {
+    source: CommunitySource,
+    official_text: String,
+    official_image: String,
+}
+
 enum Found {
-    Guide(PinGuide),
+    Guide(ForeignGuide),
     /// Definitive miss: negative-cached.
     Missing,
     /// Candidates never arrived in time: not cached, so the next press asks again.
@@ -191,50 +213,62 @@ impl AppState {
         if advance && !self.nav_hud.is_guide_open() {
             self.nav_hud.set_guide_open(true, None);
         }
-        if session
+        let foreign = session
             .cycle
             .as_ref()
-            .is_some_and(|(_, cycle)| cycle.native != cycle.current)
-        {
-            if advance {
+            .is_some_and(|(_, cycle)| cycle.native != cycle.current);
+        let (pin_id, official_text, official_image) = if foreign {
+            if !advance {
+                return;
+            }
+            let Some((id, thread)) = session.active_foreign_thread() else {
                 self.nav_flash("hud.flash.guide_single", HudPalette::Info, 2.2, &[]);
+                return;
+            };
+            let args = (
+                id.to_owned(),
+                thread.official_text.clone(),
+                thread.official_image.clone(),
+            );
+            let source = thread.source.clone();
+            self.activate_foreign_thread(&mut session, &args.0, source);
+            args
+        } else {
+            if !self.guide_fetcher.has_community_source(&target.id) {
+                if advance {
+                    self.nav_flash("hud.flash.guide_no_suggestions", HudPalette::Info, 2.2, &[]);
+                }
+                return;
             }
-            return;
-        }
-        if !self.guide_fetcher.has_community_source(&target.id) {
-            if advance {
-                self.nav_flash("hud.flash.guide_no_suggestions", HudPalette::Info, 2.2, &[]);
-            }
-            return;
-        }
-
-        let (official_text, official_image) = session
-            .native_preview
-            .clone()
-            .unwrap_or_else(|| (target.description.clone(), target.image_url.clone()));
+            let (text, image) = session
+                .native_preview
+                .clone()
+                .unwrap_or_else(|| (target.description.clone(), target.image_url.clone()));
+            (target.id.clone(), text, image)
+        };
         let generation = session.generation;
         let on_done = || {
             let weak = Arc::downgrade(self);
+            let target_id = target.id.clone();
             move |guide: PinGuide| {
                 if let Some(state) = weak.upgrade() {
-                    state.finish_native_comment(generation, guide);
+                    state.finish_comment(generation, &target_id, foreign, guide);
                 }
             }
         };
         if advance {
             session.comment_feedback = true;
             let queued = if step == Step::Prev {
-                self.guide_fetcher
-                    .prev_community_suggestion(
-                        &target.id,
-                        &official_text,
-                        &official_image,
-                        on_done(),
-                        None,
-                    )
+                self.guide_fetcher.prev_community_suggestion(
+                    &pin_id,
+                    &official_text,
+                    &official_image,
+                    on_done(),
+                    None,
+                )
             } else {
                 self.guide_fetcher
-                    .next_community_suggestion(&target.id, on_done(), None)
+                    .next_community_suggestion(&pin_id, on_done(), None)
             };
             match queued {
                 NextSuggestion::Queued => {
@@ -251,49 +285,57 @@ impl AppState {
         }
 
         if self.guide_fetcher.request_community_guide(
-            &target.id,
+            &pin_id,
             &official_text,
             &official_image,
             on_done(),
             None,
         ) {
-            self.nav_hud.set_guide_status("loading");
+            if !foreign {
+                self.nav_hud.set_guide_status("loading");
+            }
             if advance {
                 self.nav_flash("hud.flash.guide_next_loading", HudPalette::Info, 1.6, &[]);
             }
-        } else if let Some(guide) = self.guide_fetcher.get_cached(&target.id, None) {
-            self.present_native_comment(&mut nav, &mut session, &guide);
-            if advance
-                && self
-                    .guide_fetcher
-                    .community_comments_empty(&target.id, None)
-            {
+        } else if let Some(guide) = self.guide_fetcher.get_cached(&pin_id, None) {
+            self.present_comment(&mut nav, &mut session, &target.id, foreign, &guide);
+            if advance && self.guide_fetcher.community_comments_empty(&pin_id, None) {
                 session.comment_feedback = false;
                 self.nav_flash("hud.flash.guide_no_comments", HudPalette::Info, 2.2, &[]);
             }
         }
     }
 
-    fn finish_native_comment(&self, generation: u64, guide: PinGuide) {
+    fn finish_comment(&self, generation: u64, target_id: &str, foreign: bool, guide: PinGuide) {
         let mut nav = self
             .nav_controller
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut session = self.guide_session();
         if generation != session.generation
-            || session.target_id.as_deref() != Some(&guide.pin_id)
+            || session.target_id.as_deref() != Some(target_id)
             || !self.engine_active.load(Ordering::Acquire)
             || nav
                 .current_target_peek()
-                .is_none_or(|pin| pin.id != guide.pin_id)
-            || session
-                .cycle
-                .as_ref()
-                .is_some_and(|(_, cycle)| cycle.native != cycle.current)
+                .is_none_or(|pin| pin.id != target_id)
         {
             return;
         }
-        self.present_native_comment(&mut nav, &mut session, &guide);
+        let matches_source = if foreign {
+            session
+                .active_foreign_thread()
+                .is_some_and(|(id, _)| id == guide.pin_id)
+        } else {
+            guide.pin_id == target_id
+                && !session
+                    .cycle
+                    .as_ref()
+                    .is_some_and(|(_, cycle)| cycle.native != cycle.current)
+        };
+        if !matches_source {
+            return;
+        }
+        self.present_comment(&mut nav, &mut session, target_id, foreign, &guide);
         if std::mem::take(&mut session.comment_feedback) && self.nav_hud.is_guide_open() {
             if let Some((index, total)) = guide.suggestion {
                 self.flash_comment_position(index, total);
@@ -303,7 +345,35 @@ impl AppState {
         }
         drop(session);
         drop(nav);
-        self.broadcast_active_target();
+        if !foreign {
+            self.broadcast_active_target();
+        }
+    }
+
+    fn present_comment(
+        &self,
+        nav: &mut NavigationController,
+        session: &mut GuideSourceState,
+        target_id: &str,
+        foreign: bool,
+        guide: &PinGuide,
+    ) {
+        if !foreign {
+            self.present_native_comment(nav, session, guide);
+        } else if guide.ok
+            && (!guide.description.is_empty() || guide.image_bytes.is_some())
+            && let Some((_, cycle)) = &session.cycle
+        {
+            if let Some(bytes) = &guide.image_bytes {
+                self.nav_hud.put_guide_image(&guide.image_url, bytes);
+            }
+            let (index, total) = badge_position(
+                cycle.native,
+                cycle.current,
+                &session.availability(cycle.native, Instant::now()),
+            );
+            self.set_foreign_guide(target_id, cycle.current, Some(guide), index, total);
+        }
     }
 
     fn present_native_comment(
@@ -493,7 +563,9 @@ impl AppState {
                 self.apply_foreign_guide(
                     &target.id,
                     source,
-                    session.foreign[source as usize].as_ref(),
+                    session.foreign[source as usize]
+                        .as_ref()
+                        .map(|guide| &guide.preview),
                     index,
                     total,
                 );
@@ -562,6 +634,18 @@ impl AppState {
     ) {
         self.nav_hud.set_guide_suggestion(None);
         session.comment_feedback = false;
+        if let Some(id) = session.foreign_comment_id.take() {
+            self.guide_fetcher.reset_community_position(&id);
+            let foreign = &mut session.foreign[GuideSource::AppSample as usize];
+            // A comments-only guide must load its first card again to restore the cursor
+            // when reselected. Inline previews are independent of comment position.
+            if foreign
+                .as_ref()
+                .is_some_and(|guide| guide.preview.suggestion.is_some())
+            {
+                *foreign = None;
+            }
+        }
         let preview = session.native_preview.take();
         if let Some(id) = &session.target_id {
             if let Some((description, image_url)) = preview
@@ -571,6 +655,19 @@ impl AppState {
                 pin.image_url = image_url;
             }
             self.guide_fetcher.reset_community_position(id);
+        }
+    }
+
+    fn activate_foreign_thread(
+        &self,
+        session: &mut GuideSourceState,
+        id: &str,
+        source: CommunitySource,
+    ) {
+        self.guide_fetcher.register_community_source(id, source);
+        if session.foreign_comment_id.as_deref() != Some(id) {
+            self.guide_fetcher.reset_community_position(id);
+            session.foreign_comment_id = Some(id.to_owned());
         }
     }
 
@@ -591,15 +688,7 @@ impl AppState {
         index: usize,
         total: usize,
     ) {
-        self.nav_hud
-            .set_guide_override(guide.map(|guide| GuideOverride {
-                target_id: target_id.to_owned(),
-                source,
-                description: guide.description.clone(),
-                image_url: guide.image_url.clone(),
-                index,
-                total,
-            }));
+        self.set_foreign_guide(target_id, source, guide, index, total);
         self.nav_flash(
             "hud.flash.guide_source",
             HudPalette::Info,
@@ -610,6 +699,25 @@ impl AppState {
                 ("total", &total.to_string()),
             ],
         );
+    }
+
+    fn set_foreign_guide(
+        &self,
+        target_id: &str,
+        source: GuideSource,
+        guide: Option<&PinGuide>,
+        index: usize,
+        total: usize,
+    ) {
+        self.nav_hud
+            .set_guide_override(guide.map(|guide| GuideOverride {
+                target_id: target_id.to_owned(),
+                source,
+                description: guide.description.clone(),
+                image_url: guide.image_url.clone(),
+                index,
+                total,
+            }));
     }
 
     fn lookup_guide(&self, lookup: &Lookup) -> Found {
@@ -657,52 +765,64 @@ impl AppState {
         if !lookup.is_current(&self.guide_session()) {
             return Found::Missing;
         }
-        let guide = if let Some(pins) = inline_pins {
+        let (preview, thread) = if let Some(pins) = inline_pins {
             let Some(pin) = pins.pins.iter().find(|pin| pin.id == counterpart.id) else {
                 return Found::Missing;
             };
-            let inline =
+            let mut inline =
                 self.guide_fetcher
                     .load_inline_override(&pin.id, &pin.description, &pin.image_url);
-            if inline.description.is_empty()
+            // Reused image bytes may have come from a numbered cached comment.
+            inline.suggestion = None;
+            let thread = pins.community.get(&pin.id).map(|source| {
+                Box::new(ForeignThread {
+                    source: source.clone(),
+                    official_text: pin.description.clone(),
+                    official_image: pin.image_url.clone(),
+                })
+            });
+            let preview = if inline.description.is_empty()
                 && inline.image_bytes.is_none()
-                && let Some(thread) = pins.community.get(&pin.id)
+                && let Some(thread) = &thread
             {
                 if self.guide_fetcher.is_offline() {
                     return Found::Offline;
                 }
-                if let Some(guide) = self.guide_fetcher.get_cached(&pin.id, None)
-                    && (!guide.description.is_empty() || guide.image_bytes.is_some())
-                {
-                    guide
-                } else {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    self.guide_fetcher
-                        .register_community_source(&pin.id, thread.clone());
-                    if !self.guide_fetcher.request_community_guide(
-                        &pin.id,
-                        &pin.description,
-                        &pin.image_url,
-                        move |guide| {
-                            let _ = tx.send(guide);
-                        },
-                        None,
-                    ) {
-                        return Found::TimedOut;
-                    }
+                let mut session = self.guide_session();
+                if !lookup.is_current(&session) {
+                    return Found::Missing;
+                }
+                self.activate_foreign_thread(&mut session, &pin.id, thread.source.clone());
+                let (tx, rx) = std::sync::mpsc::channel();
+                if self.guide_fetcher.request_community_guide(
+                    &pin.id,
+                    &thread.official_text,
+                    &thread.official_image,
+                    move |guide| {
+                        let _ = tx.send(guide);
+                    },
+                    None,
+                ) {
+                    drop(session);
                     match rx.recv_timeout(Duration::from_secs(10)) {
                         Ok(guide) => guide,
                         Err(_) => return Found::TimedOut,
                     }
+                } else if let Some(guide) = self.guide_fetcher.get_cached(&pin.id, None) {
+                    guide
+                } else {
+                    return Found::TimedOut;
                 }
             } else {
                 inline
-            }
+            };
+            (preview, thread)
         } else {
             if !PinGuideFetcher::is_fetchable_id(&counterpart.id) {
                 return Found::Missing;
             }
-            if let Some(guide) = self.guide_fetcher.get_cached(&counterpart.id, None) {
+            let preview = if let Some(guide) = self.guide_fetcher.get_cached(&counterpart.id, None)
+            {
                 guide
             } else if self.guide_fetcher.is_offline() {
                 return Found::Offline;
@@ -711,10 +831,11 @@ impl AppState {
                 // native HUD fetcher's single pending job slot.
                 self.guide_fetcher
                     .fetch_sync(&counterpart.id, target.map_id, None)
-            }
+            };
+            (preview, None)
         };
-        if guide.ok && (!guide.description.is_empty() || guide.image_bytes.is_some()) {
-            Found::Guide(guide)
+        if preview.ok && (!preview.description.is_empty() || preview.image_bytes.is_some()) {
+            Found::Guide(ForeignGuide { preview, thread })
         } else {
             Found::Missing
         }
@@ -757,9 +878,10 @@ impl AppState {
 
     fn resolve_guide(&self, lookup: Lookup, result: Found) {
         if let Found::Guide(guide) = &result
-            && let Some(bytes) = &guide.image_bytes
+            && let Some(bytes) = &guide.preview.image_bytes
         {
-            self.nav_hud.put_guide_image(&guide.image_url, bytes);
+            self.nav_hud
+                .put_guide_image(&guide.preview.image_url, bytes);
         }
         let nav = self
             .nav_controller
@@ -780,6 +902,11 @@ impl AppState {
         };
         let (next, _) = cycle_resolved(*cycle, lookup.source, matches!(result, Found::Guide(_)));
         *cycle = next;
+        if next.current != lookup.source
+            && let Some(id) = session.foreign_comment_id.take()
+        {
+            self.guide_fetcher.reset_community_position(&id);
+        }
         match result {
             Found::Guide(guide) => {
                 let (index, total) = badge_position(
@@ -790,7 +917,7 @@ impl AppState {
                 self.apply_foreign_guide(
                     &lookup.target.id,
                     lookup.source,
-                    Some(&guide),
+                    Some(&guide.preview),
                     index,
                     total,
                 );
@@ -1075,7 +1202,7 @@ mod tests {
             generation: 0,
         });
         assert!(
-            matches!(found, Found::Guide(ref g) if g.description == "Above the ledge."),
+            matches!(found, Found::Guide(ref g) if g.preview.description == "Above the ledge."),
             "a matched pin with an AppSample comments guide was reported missing"
         );
         close_test_state(&state, &root);
@@ -1134,14 +1261,22 @@ mod tests {
     fn foreign_appsample_comments_cycle_from_the_comments_only_preview() {
         let (state, root) =
             foreign_comment_test_state("gh_foreign_ring", "", &["one", "two", "three"]);
-        for (action, position) in [
-            ("nav_guide_next", "Comment 2/3"),
-            ("nav_guide_next", "Comment 3/3"),
-            ("nav_guide_next", "Comment 1/3"),
-            ("nav_guide_prev", "Comment 3/3"),
+        for (action, position, description) in [
+            ("nav_guide_next", "Comment 2/3", "two"),
+            ("nav_guide_next", "Comment 3/3", "three"),
+            ("nav_guide_next", "Comment 1/3", "one"),
+            ("nav_guide_prev", "Comment 3/3", "three"),
         ] {
             dispatch_hotkey_action(&state, action);
             wait_flash(&state, position);
+            assert_eq!(
+                state
+                    .guide_fetcher
+                    .get_cached("appsample:301", None)
+                    .unwrap()
+                    .description,
+                description
+            );
             let target = state.build_active_target_payload();
             assert_eq!(target["id"], "76");
             assert_eq!(target["description"], "Native hint");
@@ -1163,6 +1298,60 @@ mod tests {
         }
         dispatch_hotkey_action(&state, "nav_guide_next");
         wait_flash(&state, "Comment 1/3");
+        close_test_state(&state, &root);
+    }
+
+    #[test]
+    fn foreign_appsample_comments_keep_official_fallback_on_cold_prev() {
+        let (state, root) = foreign_comment_test_state("gh_foreign_fallback", "Official hint", &[]);
+        dispatch_hotkey_action(&state, "nav_guide_prev");
+        wait_flash(&state, &t("hud.flash.guide_no_comments", &[]));
+        let guide = state
+            .guide_fetcher
+            .get_cached("appsample:301", None)
+            .unwrap();
+        assert_eq!(guide.description, "Official hint");
+        assert_eq!(guide.suggestion, None);
+        assert_eq!(
+            state.build_active_target_payload()["description"],
+            "Native hint"
+        );
+        close_test_state(&state, &root);
+    }
+
+    #[test]
+    fn foreign_appsample_comments_reject_stale_or_mismatched_completions() {
+        let (state, root) =
+            foreign_comment_test_state("gh_foreign_stale", "Official hint", &["one"]);
+        let old_generation = state.guide_session().generation;
+        for _ in 0..GuideSource::ALL.len() {
+            dispatch_hotkey_action(&state, "nav_guide_source");
+        }
+        let current_generation = state.guide_session().generation;
+        let before = state.nav_hud.flash_text();
+        for (generation, target_id, pin_id) in [
+            (old_generation, "76", "appsample:301"),
+            (current_generation, "77", "appsample:301"),
+            (current_generation, "76", "appsample:302"),
+        ] {
+            state.guide_session().comment_feedback = true;
+            state.finish_comment(
+                generation,
+                target_id,
+                true,
+                PinGuide {
+                    pin_id: pin_id.to_owned(),
+                    description: "Stale comment".to_owned(),
+                    image_url: String::new(),
+                    image_bytes: None,
+                    ok: true,
+                    lang: "en".to_owned(),
+                    suggestion: Some((1, 1)),
+                },
+            );
+            assert_eq!(state.nav_hud.flash_text(), before);
+            assert!(state.guide_session().comment_feedback);
+        }
         close_test_state(&state, &root);
     }
 

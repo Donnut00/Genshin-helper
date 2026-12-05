@@ -2517,7 +2517,7 @@ impl AppState {
         }
     }
 
-    /// Opens the guide and advances the current native AppSample comment ring.
+    /// Opens the guide and advances the AppSample comments for the selected guide source.
     pub fn handle_nav_guide_next_hotkey(self: &Arc<Self>) {
         if !self.engine_active.load(Ordering::Acquire) {
             return;
@@ -2535,7 +2535,7 @@ impl AppState {
         self.show_native_comments(&pin, Step::Next);
     }
 
-    /// Opens the guide and steps the current native AppSample comment ring backwards.
+    /// Opens the guide and steps the selected AppSample comments backwards.
     pub fn handle_nav_guide_prev_hotkey(self: &Arc<Self>) {
         if !self.engine_active.load(Ordering::Acquire) {
             return;
