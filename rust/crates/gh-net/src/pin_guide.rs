@@ -3781,6 +3781,23 @@ mod tests {
     }
 
     #[test]
+    fn square_comment_image_reaches_the_guide() {
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(|_| {
+                Ok(json!({"data": {"comments": [
+                    {"image": "/gim/comments/o3/5/image.png"}
+                ]}}))
+            })),
+            fetch_bytes: Some(Arc::new(|_| Ok(png_bytes(1080, 1080)))),
+            ..Default::default()
+        });
+        let pid = "appsample:5";
+        fetcher.register_community_source(pid, CommunitySource::appsample("o3", "5").unwrap());
+        let guide = wait_guide(|cb| fetcher.request_community_guide(pid, "", "", cb, None));
+        assert!(guide.image_bytes.is_some());
+    }
+
+    #[test]
     fn rejected_image_only_comment_is_removed_before_counting_the_next_card() {
         let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
             fetch_json: Some(Arc::new(|_| {

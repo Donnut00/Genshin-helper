@@ -14,11 +14,11 @@ pub const APPSAMPLE_COMMENTS_BASE: &str = "https://cache-v2.lemonapi.com/comment
 /// Host that serves AppSample comment screenshots (`/gim/comments/<type>/<id>/<file>`).
 pub const APPSAMPLE_MEDIA_BASE: &str = "https://game-cdn.appsample.com";
 /// Smallest screenshot accepted, in pixels.
-pub const MIN_SCREENSHOT_W: u32 = 480;
-pub const MIN_SCREENSHOT_H: u32 = 270;
-/// Accepted width / height range: 4:3 game captures up to ultrawide phone screenshots.
-pub const MIN_SCREENSHOT_ASPECT: f64 = 1.2;
-pub const MAX_SCREENSHOT_ASPECT: f64 = 2.6;
+pub const MIN_SCREENSHOT_W: u32 = 200;
+pub const MIN_SCREENSHOT_H: u32 = 200;
+/// Accepted width / height range, including cropped and stacked guides.
+pub const MIN_SCREENSHOT_ASPECT: f64 = 0.5;
+pub const MAX_SCREENSHOT_ASPECT: f64 = 3.5;
 
 /// Where a pin's community thread lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,7 +236,7 @@ pub fn build_suggestions(
 }
 
 /// Whether downloaded bytes look like a game screenshot: decodable, at least
-/// `MIN_SCREENSHOT_W` x `MIN_SCREENSHOT_H`, and landscape within the accepted aspect range.
+/// `MIN_SCREENSHOT_W` x `MIN_SCREENSHOT_H`, and within the accepted aspect range.
 /// Only the image header is read.
 pub fn looks_like_screenshot(bytes: &[u8]) -> bool {
     let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() else {
@@ -415,9 +415,14 @@ mod tests {
         assert!(looks_like_screenshot(&png(800, 600)));
         assert!(looks_like_screenshot(&png(2400, 1080)));
         assert!(!looks_like_screenshot(&png(250, 154)), "tiny reaction image");
-        assert!(!looks_like_screenshot(&png(885, 1080)), "portrait");
-        assert!(!looks_like_screenshot(&png(1000, 1000)), "square");
-        assert!(!looks_like_screenshot(&png(3000, 1000)), "banner");
+        assert!(looks_like_screenshot(&png(885, 1080)), "portrait");
+        assert!(looks_like_screenshot(&png(1000, 1000)), "square");
+        assert!(looks_like_screenshot(&png(3000, 1000)), "3:1 crop");
+        assert!(looks_like_screenshot(&png(700, 200)), "upper boundary");
+        assert!(looks_like_screenshot(&png(200, 400)), "lower boundary");
+        assert!(!looks_like_screenshot(&png(199, 262)), "short side");
+        assert!(!looks_like_screenshot(&png(200, 401)), "too tall");
+        assert!(!looks_like_screenshot(&png(3501, 1000)), "too wide");
         assert!(!looks_like_screenshot(b"not an image"));
     }
 
