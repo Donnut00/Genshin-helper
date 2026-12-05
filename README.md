@@ -56,6 +56,13 @@
 
 ---
 
+## What's new in 5.8.12
+
+- Comment scrolling now works when you follow a HoYoLAB pin with the AppSample guide picked via Alt+K or an R5 double tap. It used to stop at one comment.
+- Many more AppSample comment pictures are shown. On 300 AppSample pins, lost pictures went from about 18% to about 1%. Only tiny or oddly shaped images are skipped.
+- Comments open on the first one that has a picture, and a picture that fails to download is retried.
+- Guide source switching and open-maps-on-start now use only HoYoLAB and AppSample. Kongying is removed there, but Kongying navigation and its own guides still work.
+
 ## What's new in 5.8.11
 
 - Alt+Shift+N goes back to the previous AppSample comment. From the first comment it jumps to the last one. You can change the key in the extension popup, which shows "Unassigned" if the key is already used by something else.

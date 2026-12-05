@@ -1197,7 +1197,7 @@ function forwardCommandToMapTab(cmdType, payload = {}, broadcastAll = false, opt
 }
 
 function getSanitizedExtensionInfo(extra = {}) {
-  let extVersion = '5.8.11';
+  let extVersion = '5.8.12';
   try {
     const manifest = chrome.runtime && typeof chrome.runtime.getManifest === 'function'
       ? chrome.runtime.getManifest()
